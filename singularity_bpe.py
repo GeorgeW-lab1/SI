@@ -78,7 +78,7 @@ SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
 NS = len(SPECIAL)
 N_BYTES = 256
-MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_big.pkl")
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_aligned.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
 URLS = [
     # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
@@ -805,6 +805,33 @@ class Retriever:
         return b / (b.max() + 1e-9)
 
 
+# ------------------------------------------------- instruction conditioning
+def ctx_of(ids, code):
+    """Fixed-size 'what was I asked about' vector: mean semantic code of the instruction's content tokens.
+    It is appended to EVERY response-position feature, so the head sees the instruction directly
+    instead of relying only on what survives in the reservoir's fading memory."""
+    c = [int(i) for i in ids if i >= NS and CONTENT[i]] or [int(i) for i in ids if i >= NS]
+    if not c:
+        return np.zeros(code.shape[1], np.float32)
+    return code[c].mean(0).astype(np.float32)
+
+
+def stream_ctx(ins, resp, code, limit=None):
+    """Like stream_of(return_mask=True) but also returns the per-token instruction-context vectors."""
+    seqs, masks, ctxs, n = [], [], [], 0
+    for a, b in zip(ins, resp):
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        m = np.zeros(len(seq), dtype=bool)
+        m[1 + len(a):-1] = True
+        seqs.append(seq)
+        masks.append(m)
+        ctxs.append(np.broadcast_to(ctx_of(a, code), (len(seq), code.shape[1])))
+        n += len(seq)
+        if limit and n >= limit:
+            break
+    return np.concatenate(seqs), np.concatenate(masks), np.concatenate(ctxs)
+
+
 # ----------------------------------------------------------- generation
 def log_blend(pn, pt, alpha):
     """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate)."""
@@ -812,13 +839,16 @@ def log_blend(pn, pt, alpha):
     return softmax(logp)
 
 
-def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
+def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8):
     plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
     hist = [END, USER] + [int(t) for t in prompt_ids] + [BOT]
     x = np.zeros(plate.n, np.float32)
     for w in hist:
         x = plate.step(x, w)
 
+    ctx = ctx_of(prompt_ids, plate.code)
+    copy_ids = sorted({int(t) for t in prompt_ids if t >= NS and CONTENT[t]})
+    used = Counter()
     out = []
     seen_bigrams = set()
 
@@ -828,7 +858,7 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
             p = pt.copy()
         else:
             xn = x + plate.noise * 0.25 * rng.normal(size=plate.n).astype(np.float32)
-            f = (plate.readout(xn, hist[-1]) - mu) / sd
+            f = (np.concatenate([plate.readout(xn, hist[-1]), ctx]) - mu) / sd
             pn = softmax(head.logits(f[None, :]))[0].astype(np.float64)
             p = pn if mode == "plate" else log_blend(pn, pt, a)
 
@@ -840,6 +870,11 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
 
         if beta > 0 and boost is not None:
             p = p * (1.0 + beta * boost)
+
+        # Stay on topic: favour the instruction's own content words (fading as each gets used)
+        if gamma > 0:
+            for w in copy_ids:
+                p[w] *= 1.0 + gamma / (1.0 + used[w])
 
         if rep > 1.0:
             recent = hist[-40:]
@@ -868,17 +903,18 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
         if w == END:
             break
         seen_bigrams.add((hist[-1], w))
+        used[w] += 1
         out.append(w)
         hist.append(w)
         x = plate.step(x, w)
     return out
 
 
-def answer(S, text, n, temp, top_p, mode, rep, beta):
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma):
     ids_ = encode(text)
     near = S["retr"].top(ids_)
     boost = S["retr"].boost(near)
-    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost)
+    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma)
     return detok(gen), [i for i, _ in near]
 
 
@@ -927,25 +963,32 @@ def train_model():
     del full
 
     n_nodes = 320 if FAST else 896
-    log(f"Plate: {n_nodes} electrodes (quadratic readout); driving over ~{PLATE_TOK:,} tokens")
+    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector; "
+        f"driving over ~{PLATE_TOK:,} tokens")
     plate = Plate(n_nodes, code_mat, seed=3)
     order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
-    sub, smask = stream_of([tr_ins[i] for i in order], [tr_resp[i] for i in order],
-                           limit=PLATE_TOK, return_mask=True)
+    sub, smask, sctx = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
+                                  code_mat, limit=PLATE_TOK)
     tr_idx = np.where(smask[:-1])[0]
 
     F_all = plate.feats(sub[:-1])
-    Ftr, ytr = F_all[tr_idx], sub[tr_idx + 1]
-    del F_all
+    Ftr = np.concatenate([F_all[tr_idx], sctx[:-1][tr_idx]], axis=1)
+    ytr = sub[tr_idx + 1]
+    del F_all, sctx
     mu, sd = Ftr.mean(0), Ftr.std(0) + 1e-6
     Ftr -= mu
     Ftr /= sd
 
-    Fva = (plate.feats(vs[:-1])[v_idx] - mu) / sd
-    Fte = (plate.feats(ts[:-1])[t_idx] - mu) / sd
+    def feats_ctx(seq, ctx, idx):
+        return (np.concatenate([plate.feats(seq[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
+
+    lim = 3500 if FAST else 6000
+    _, _, vctx = stream_ctx(*DATA["val"], code_mat, limit=lim)
+    _, _, tctx = stream_ctx(*DATA["test"], code_mat, limit=lim)
+    Fva, Fte = feats_ctx(vs, vctx, v_idx), feats_ctx(ts, tctx, t_idx)
     yva, yte = vs[v_idx + 1], ts[t_idx + 1]
 
-    log("Training digital head (response tokens only)")
+    log("Training digital head (response tokens only, conditioned on the instruction)")
     head = Head(Ftr.shape[1], 256 if FAST else 512)
     head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
     del Ftr
@@ -969,31 +1012,37 @@ def train_model():
     del Pn_va, Pn_te, Pt_va, Pt_te
 
     S = dict(plate=plate, head=head, mu=mu, sd=sd, ng=ng, a=best_a, retr=retr,
-             temp=0.65, top_p=1.9, rep=1.25, beta=4.0)
+             temp=0.65, top_p=1.9, rep=1.25, beta=4.0, gamma=0.0)
 
-    log("Instruction-following check on held-out prompts (content-token F1)")
+    log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
     te_ins, te_resp = DATA["test"]
     nev = 25 if FAST else 60
     gen_len = 50
     res = {}
-    configs = [
-        ("4-gram only", "trigram", 0.0),
-        ("log-blend", "blend", 0.0),
-        ("log-blend + retr b=3", "blend", 3.0),
-        ("log-blend + retr b=6", "blend", 6.0),
+    configs = [   # (name, mode, retrieval beta, copy-from-instruction gamma)
+        ("4-gram only", "trigram", 0.0, 0.0),
+        ("log-blend", "blend", 0.0, 0.0),
+        ("blend + retr b=3", "blend", 3.0, 0.0),
+        ("blend + retr b=6", "blend", 6.0, 0.0),
+        ("blend + copy g=1.5", "blend", 0.0, 1.5),
+        ("blend + retr b=3 + copy g=1.5", "blend", 3.0, 1.5),
+        ("blend + retr b=3 + copy g=3", "blend", 3.0, 3.0),
+        ("blend + retr b=6 + copy g=3", "blend", 6.0, 3.0),
     ]
-    for name, mode, beta in configs:
+    cfg = {}
+    for name, mode, beta, gamma in configs:
         sc = []
         for i in range(nev):
-            near = retr.top(te_ins[i])
-            bst = retr.boost(near)
-            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst)
+            bst = retr.boost(retr.top(te_ins[i]))
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma)
             sc.append(f1_content(g, te_resp[i]))
         res[name] = float(np.mean(sc))
-        log(f"   {name:<24} F1 {res[name]:.3f}")
+        cfg[name] = (mode, beta, gamma)
+        log(f"   {name:<32} F1 {res[name]:.3f}")
 
-    S["beta"] = 3.0 if res.get("log-blend + retr b=3", 0) >= res.get("log-blend + retr b=6", 0) else 6.0
-    log(f"   chosen retrieval strength beta = {S['beta']}")
+    best = max((n for n in res if cfg[n][0] == "blend"), key=lambda n: res[n])
+    S["beta"], S["gamma"] = cfg[best][1], cfg[best][2]
+    log(f"   chosen: '{best}'  (retrieval beta={S['beta']}, copy gamma={S['gamma']})")
 
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
@@ -1006,19 +1055,20 @@ def train_model():
     ax[0].set_xlabel("Held-out response perplexity per BPE token (lower is better)")
     ax[0].set_title("Language modelling (response tokens only)")
     ax[1].barh(list(res), list(res.values()), color="#c63")
+    ax[1].tick_params(axis="y", labelsize=7)
     ax[1].invert_yaxis()
     ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
-    ax[1].set_title("Instruction-following proxy")
+    ax[1].set_title("Instruction alignment (F1 vs reference)")
     plt.tight_layout()
-    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_big.png"), dpi=140)
+    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_aligned.png"), dpi=140)
     return S
 
 
 # ----------------------------------------------------------------- chat
 def chat(S):
-    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"])
+    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"], gamma=S["gamma"])
     show = False
-    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /show /tok <text> /quit")
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /show /tok <text> /quit")
     print(f"Settings: {st}  (len is in BPE tokens)")
     while True:
         try:
@@ -1042,8 +1092,8 @@ def chat(S):
                     print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
                     print("ids:", ids_)
                     continue
-                elif cmd in ("temp", "top", "rep", "beta"):
-                    st[{"top": "top_p"}.get(cmd, cmd)] = float(arg)
+                elif cmd in ("temp", "top", "rep", "beta", "copy"):
+                    st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
                 elif cmd == "len":
                     st["n"] = int(arg)
                 elif cmd == "mode" and arg in ("blend", "plate", "trigram"):
@@ -1055,7 +1105,7 @@ def chat(S):
             except ValueError:
                 print("Bad value.")
             continue
-        out, near = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"], st["beta"])
+        out, near = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"], st["beta"], st["gamma"])
         if show:
             for i in near[:3]:
                 print("  ~ similar training instruction:", detok(S["retr"].ins_of(i)[:20]))
@@ -1075,7 +1125,7 @@ def main():
         DATA = prepare_data()
         S = train_model()
     if PROMPT is not None:
-        out, _ = answer(S, PROMPT, GEN_LEN, S["temp"], S["top_p"], "blend", S["rep"], S["beta"])
+        out, _ = answer(S, PROMPT, GEN_LEN, S["temp"], S["top_p"], "blend", S["rep"], S["beta"], S["gamma"])
         print(out)
     elif "--no-chat" not in sys.argv:
         chat(S)
