@@ -24,6 +24,8 @@ Flags
   --workers N          tokenizer processes (default: min(8, CPUs))
   --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
   --plate-tokens N     tokens that drive the reservoir (default 250,000)
+  --ctx N              chat context window in BPE tokens (default 512): earlier turns + prompt + reply must fit;
+                       the oldest turns are dropped first. 0 = no memory (every question stands alone)
   --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
 Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
 """
@@ -67,9 +69,10 @@ PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
 VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
 WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
 NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
+CTX_TOK = int(flag("--ctx", 512))
 PPMI_TOK = 20_000_000
 BPE_SAMPLE = 30000
-VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens")
+VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -839,15 +842,40 @@ def log_blend(pn, pt, alpha):
     return softmax(logp)
 
 
-def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8):
+# --------------------------------------------------------- context window
+def turn_tokens(u, b):
+    return [USER] + [int(t) for t in u] + [BOT] + [int(t) for t in b] + [END]
+
+
+def build_window(turns, prompt_len, n_gen, budget):
+    """Sliding context window. Keeps the most recent whole turns such that
+    history + current prompt + generated reply <= budget tokens. Oldest turns fall out first.
+    Returns (flat_token_list, number_of_turns_kept)."""
+    room = budget - prompt_len - n_gen - 3          # -3: the USER / BOT / END markers of this turn
+    kept, used = [], 0
+    for u, b in reversed(turns):
+        t = turn_tokens(u, b)
+        if used + len(t) > room:
+            break
+        kept.append(t)
+        used += len(t)
+    kept.reverse()
+    return [x for t in kept for x in t], len(kept)
+
+
+def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8,
+             context=None, topic_ids=None):
+    """context  : flat token list of earlier turns (from build_window); primes the reservoir and n-gram history.
+    topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself)."""
     plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
-    hist = [END, USER] + [int(t) for t in prompt_ids] + [BOT]
+    hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
     x = np.zeros(plate.n, np.float32)
     for w in hist:
         x = plate.step(x, w)
 
-    ctx = ctx_of(prompt_ids, plate.code)
-    copy_ids = sorted({int(t) for t in prompt_ids if t >= NS and CONTENT[t]})
+    topic = prompt_ids if topic_ids is None else topic_ids
+    ctx = ctx_of(topic, plate.code)
+    copy_ids = sorted({int(t) for t in topic if t >= NS and CONTENT[t]})
     used = Counter()
     out = []
     seen_bigrams = set()
@@ -910,12 +938,22 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
     return out
 
 
-def answer(S, text, n, temp, top_p, mode, rep, beta, gamma):
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False):
+    """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless)."""
     ids_ = encode(text)
-    near = S["retr"].top(ids_)
+    context, topic = None, ids_
+    if turns and window > 0:
+        ids_ = ids_[-max(16, window - n - 3):]       # an over-long prompt keeps its tail
+        context, _ = build_window(turns, len(ids_), n, window)
+        # A short follow-up ("why?", "give an example") carries little topic by itself: borrow the
+        # previous question's content words for retrieval, the context vector and copy-boosting.
+        if sum(1 for t in ids_ if t >= NS and CONTENT[t]) < 3:
+            topic = list(turns[-1][0]) + list(ids_)
+    near = S["retr"].top(topic)
     boost = S["retr"].boost(near)
-    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma)
-    return detok(gen), [i for i, _ in near]
+    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic)
+    out = (detok(gen), [i for i, _ in near])
+    return out + (gen, ids_) if return_ids else out
 
 
 def f1_content(gen, ref):
@@ -1066,10 +1104,12 @@ def train_model():
 
 # ----------------------------------------------------------------- chat
 def chat(S):
-    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"], gamma=S["gamma"])
+    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
+              gamma=S["gamma"], ctx=CTX_TOK)
     show = False
-    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /show /tok <text> /quit")
-    print(f"Settings: {st}  (len is in BPE tokens)")
+    turns = []          # [(user_ids, bot_ids)] - the conversation so far (trimmed by the window when used)
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /ctx N /clear /window /show /tok <text> /quit")
+    print(f"Settings: {st}  (len and ctx are in BPE tokens)")
     while True:
         try:
             line = input("\nyou> ").strip()
@@ -1087,6 +1127,15 @@ def chat(S):
                     show = not show
                     print(f"show nearest training instructions: {show}")
                     continue
+                elif cmd == "clear":
+                    turns.clear()
+                    print("conversation cleared")
+                    continue
+                elif cmd == "window":
+                    ctx_, k = build_window(turns, 0, st["n"], st["ctx"]) if st["ctx"] > 0 else ([], 0)
+                    print(f"{len(turns)} turns stored, {k} fit in the {st['ctx']}-token window "
+                          f"({len(ctx_)} history tokens; reply budget {st['n']})")
+                    continue
                 elif cmd == "tok":
                     ids_ = encode(arg)
                     print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
@@ -1096,6 +1145,8 @@ def chat(S):
                     st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
                 elif cmd == "len":
                     st["n"] = int(arg)
+                elif cmd == "ctx":
+                    st["ctx"] = max(0, int(arg))
                 elif cmd == "mode" and arg in ("blend", "plate", "trigram"):
                     st["mode"] = arg
                 else:
@@ -1105,7 +1156,11 @@ def chat(S):
             except ValueError:
                 print("Bad value.")
             continue
-        out, near = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"], st["beta"], st["gamma"])
+        out, near, gen, pids = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"],
+                                      st["beta"], st["gamma"], turns=turns, window=st["ctx"], return_ids=True)
+        if st["ctx"] > 0:
+            turns.append((pids, gen))
+            del turns[:-200]                       # hard cap on stored turns; the window trims further
         if show:
             for i in near[:3]:
                 print("  ~ similar training instruction:", detok(S["retr"].ins_of(i)[:20]))
