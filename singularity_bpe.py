@@ -1,28 +1,43 @@
 """
-Singularity Computer - Tuned Instruct Model (BPE tokenizer edition)
-===================================================================
-Changes vs. the word-level version:
-  * Byte-level BPE tokenizer (GPT-2 / Llama style), trained from your dataset, in pure Python.
-      - 256 raw byte tokens as the base alphabet -> no <unk> ever; any text round-trips exactly
-      - learned merges build subword pieces ("tokenization" -> "token" + "ization")
-      - case-sensitive, real newlines/whitespace, leading-space-attached words, single-digit numbers
-      - detokenisation is just bytes -> UTF-8 (no hand-written capitalisation/spacing rules)
-  * Content-word logic (retrieval boost, repetition penalty, F1) now uses a learned "content token"
-    mask instead of assuming the first 45 vocab ids are stop-words.
-  * /tok command in chat to see how text is split into tokens.
+Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition)
+==================================================================================
+Usage
+  python singularity_bpe.py                           # no file given: auto-downloads WizardLM Evol-Instruct V2
+                                                      #   (WizardLMTeam/WizardLM_evol_instruct_V2_196k, ~375 MB)
+  python singularity_bpe.py big.jsonl                 # train on a large file (JSON / JSONL / .gz)
+  python singularity_bpe.py a.jsonl b.json folder/    # several files or a folder
+  python singularity_bpe.py --prompt "Explain gravity."
 
-Everything else (PPMI-SVD codes, quadratic reservoir, masked-loss MLP head, 4-gram PoE blend,
-cosine LR, label smoothing, repetition penalty) is unchanged.
-Note: perplexity is now PER SUBWORD TOKEN, so it is not comparable with the old per-word numbers.
+Large-data pipeline (built for ~500 MB inputs)
+  * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
+    Understands Alpaca-style (instruction/input/output) and chat-style (conversations / messages,
+    ShareGPT + OpenAI roles) records.
+  * Two passes: (1) reservoir-sample ~30k examples to LEARN the byte-level BPE merges,
+    (2) stream every example through the tokenizer in PARALLEL worker processes.
+  * Tokenised data is CACHED to singularity_tokens_<hash>.npz, so re-runs skip the slow step
+    (use --retokenize to force it).
+  * Memory caps for the heavy stages (see flags) so the 4-gram LM / PPMI don't need the whole corpus.
+
+Flags
+  --max-examples N     random subset of N examples (reservoir sampled); 0 = use everything
+  --vocab N            BPE vocab size (default 4096; 8192 is good for 500 MB)
+  --workers N          tokenizer processes (default: min(8, CPUs))
+  --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
+  --plate-tokens N     tokens that drive the reservoir (default 250,000)
+  --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
+Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
 """
 import os
 import re
 import sys
 import json
+import gzip
 import time
+import random
 import pickle
+import hashlib
 import numpy as np
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -50,7 +65,11 @@ GEN_LEN = int(flag("--len", 100))
 MAX_EX = int(flag("--max-examples", 8000 if FAST else 0))
 PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
 VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
-VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab")
+WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
+NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
+PPMI_TOK = 20_000_000
+BPE_SAMPLE = 30000
+VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -59,16 +78,18 @@ SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
 NS = len(SPECIAL)
 N_BYTES = 256
-MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe.pkl")
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_big.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
 URLS = [
+    # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
+    "https://huggingface.co/datasets/WizardLMTeam/WizardLM_evol_instruct_V2_196k/resolve/main/WizardLM_evol_instruct_V2_143k.json",
+    # small fallbacks (~45 MB)
     "https://huggingface.co/datasets/llm-wizard/alpaca-gpt4-data/resolve/main/data/alpaca_gpt4_data.json",
     "https://raw.githubusercontent.com/Instruction-Tuning-with-GPT-4/GPT-4-LLM/main/data/alpaca_gpt4_data.json",
 ]
+DEFAULT_FILE = URLS[0].rsplit("/", 1)[-1]
 
 # --------------------------------------------------------------- BPE tokenizer
-# GPT-2-style pre-tokenizer (stdlib `re` version): contractions, letter runs, single digits,
-# symbol runs, whitespace. A leading space stays attached to the word that follows it.
 PRETOK = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+""")
 
 
@@ -88,7 +109,7 @@ class BPE:
     """Byte-level Byte-Pair-Encoding tokenizer."""
 
     def __init__(self, merges):
-        self.merges = [tuple(m) for m in merges]
+        self.merges = [tuple(int(x) for x in m) for m in merges]
         self.rank = {p: i for i, p in enumerate(self.merges)}
         self.tok_bytes = [b""] * NS + [bytes([i]) for i in range(N_BYTES)]
         for a, b in self.merges:
@@ -155,6 +176,8 @@ class BPE:
                 break
             w = merge_word(w, best[0], best[1], NS + N_BYTES + best_rank)
         r = tuple(w)
+        if len(self.cache) > 400_000:      # bound memory on huge corpora
+            self.cache.clear()
         self.cache[chunk] = r
         return r
 
@@ -168,11 +191,10 @@ class BPE:
         return b"".join(self.tok_bytes[i] for i in ids if i >= NS).decode("utf-8", errors="replace")
 
 
-# Globals filled by set_vocab()
 bpe = None
 V = 0
-CONTENT = None     # bool[V]: "content" subword tokens (alphabetic, len>=3, not super-common)
-PUNCT_IDS = None   # ids of pure-punctuation tokens
+CONTENT = None
+PUNCT_IDS = None
 
 
 def set_vocab(b, content=None):
@@ -195,7 +217,7 @@ def build_content_mask(counts, n_common=40):
 
 
 def encode(text):
-    """Text -> token ids. A dummy leading space makes the first word tokenise like every other word."""
+    """Text -> ids. A dummy leading space makes the first word tokenise like every other word."""
     return bpe.encode(" " + text)
 
 
@@ -203,93 +225,320 @@ def detok(ids):
     return bpe.decode(ids).lstrip(" ")
 
 
-# ------------------------------------------------------------- dataset
-def find_dataset():
-    paths = [p for p in ARGS if os.path.exists(p)]
-    if paths:
-        return paths
-    for name in ("alpaca_gpt4_data.json", "instruct.json", "instruct.jsonl"):
-        p = os.path.join(HERE, name)
-        if os.path.exists(p):
-            return [p]
-    import urllib.request
-    dest = os.path.join(HERE, "alpaca_gpt4_data.json")
-    for url in URLS:
-        try:
-            log(f"Downloading dataset: {url}")
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
-                while True:
-                    chunk = r.read(1 << 20)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-            log(f"Saved {os.path.getsize(dest) / 1e6:.1f} MB to {dest}")
-            return [dest]
-        except Exception as e:
-            log(f"  failed ({e})")
-    sys.exit("Could not download dataset. Place alpaca_gpt4_data.json next to this script.")
+# ------------------------------------------------- parallel tokenisation workers
+_WBPE = None
 
 
-def load_examples(paths):
-    ex = []
-    for p in paths:
-        txt = open(p, encoding="utf-8", errors="ignore").read()
+def _init_worker(merges):
+    global _WBPE
+    _WBPE = BPE(merges)
+
+
+def _enc_batch(batch, tok=None):
+    tok = tok if tok is not None else _WBPE
+    out = []
+    for a, b in batch:
+        ta, tb = tok.encode(" " + a), tok.encode(" " + b)
+        if 2 <= len(ta) <= 200 and 3 <= len(tb) <= 420:
+            out.append((np.array(ta, np.int32), np.array(tb, np.int32)))
+    return out
+
+
+def encode_stream(pairs, workers, batch=256):
+    """Yield (ins_ids, resp_ids) for every example, tokenising in worker processes.
+    Only a bounded window of batches is in flight, so memory stays flat on huge inputs."""
+    def batches():
+        buf = []
+        for p in pairs:
+            buf.append(p)
+            if len(buf) >= batch:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
+
+    if workers <= 1:
+        for bt in batches():
+            yield from _enc_batch(bt, bpe)
+        return
+    from multiprocessing import Pool
+    with Pool(workers, initializer=_init_worker, initargs=(bpe.merges,)) as pool:
+        pending = deque()
+        for bt in batches():
+            pending.append(pool.apply_async(_enc_batch, (bt,)))
+            if len(pending) >= workers * 3:
+                yield from pending.popleft().get()
+        while pending:
+            yield from pending.popleft().get()
+
+
+# ------------------------------------------------------------- streaming dataset
+def _iter_json_array(f):
+    """Incrementally yield the elements of a (possibly huge) top-level JSON array."""
+    dec, st = json.JSONDecoder(), {"buf": "", "i": 0, "eof": False}
+
+    def fill():
+        more = f.read(1 << 22)
+        if not more:
+            st["eof"] = True
+            return
+        st["buf"] = st["buf"][st["i"]:] + more
+        st["i"] = 0
+
+    fill()
+    k = st["buf"].find("[")
+    if k < 0:
+        return
+    st["i"] = k + 1
+    while True:
+        while True:
+            buf, i = st["buf"], st["i"]
+            while i < len(buf) and buf[i] in " \t\r\n,":
+                i += 1
+            st["i"] = i
+            if i < len(buf) or st["eof"]:
+                break
+            fill()
+        buf, i = st["buf"], st["i"]
+        if i >= len(buf) or buf[i] == "]":
+            return
         try:
-            data = json.loads(txt)
+            obj, j = dec.raw_decode(buf, i)
         except json.JSONDecodeError:
-            data = [json.loads(l) for l in txt.splitlines() if l.strip()]
+            if st["eof"]:
+                return
+            fill()
+            continue
+        st["i"] = j
+        yield obj
+
+
+def _opener(path):
+    return gzip.open if path.endswith(".gz") else open
+
+
+def iter_records(path):
+    op = _opener(path)
+    with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+        head = f.read(4096).lstrip()
+    kind = "array" if head.startswith("[") else "lines"
+    n = 0
+    with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+        if kind == "array":
+            for obj in _iter_json_array(f):
+                n += 1
+                yield obj
+        else:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                n += 1
+                yield obj
+    if n == 0:   # e.g. a pretty-printed {"data": [...]} file: fall back to loading it whole
+        with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
         if isinstance(data, dict):
             data = next((v for v in data.values() if isinstance(v, list)), [])
-        for d in data:
-            if not isinstance(d, dict):
+        yield from data
+
+
+def rec_to_pair(d):
+    """Alpaca-style or chat-style record -> (instruction_text, response_text)."""
+    if not isinstance(d, dict):
+        return None
+    g = lambda *ks: next((str(d[k]) for k in ks if d.get(k)), "")
+    ins = g("instruction", "prompt", "question", "query")
+    out = g("output", "response", "answer", "completion")
+    if ins and out:
+        inp = g("input", "context")
+        return ins + ("\n\n" + inp if inp else ""), out
+    msgs = d.get("conversations") or d.get("messages") or d.get("conversation")
+    if isinstance(msgs, str):
+        try:
+            msgs = json.loads(msgs)
+        except json.JSONDecodeError:
+            msgs = None
+    if isinstance(msgs, list):
+        u = a = None
+        for m in msgs:
+            if not isinstance(m, dict):
                 continue
-            g = lambda *ks: next((str(d[k]) for k in ks if d.get(k)), "")
-            ins = g("instruction", "prompt", "question", "query")
-            inp = g("input", "context")
-            out = g("output", "response", "answer", "completion")
-            if ins and out:
-                ex.append((ins + ("\n\n" + inp if inp else ""), out))
-    return ex
+            role = str(m.get("from") or m.get("role") or "").lower()
+            text = m.get("value") if m.get("value") is not None else m.get("content")
+            if not text:
+                continue
+            if u is None and role in ("human", "user"):
+                u = str(text)
+            elif u is not None and role in ("gpt", "assistant", "bot", "model"):
+                a = str(text)
+                break
+        if u and a:
+            return u, a
+    return None
+
+
+def iter_pairs(paths):
+    n = 0
+    for p in paths:
+        for rec in iter_records(p):
+            pr = rec_to_pair(rec)
+            if pr and 4 <= len(pr[0]) <= 1000 and 8 <= len(pr[1]) <= 2200:
+                n += 1
+                if n % 100000 == 0:
+                    log(f"   read {n:,} usable examples")
+                yield pr
+
+
+def reservoir(it, k, seed=0):
+    r, out = random.Random(seed), []
+    for n, x in enumerate(it):
+        if n < k:
+            out.append(x)
+        else:
+            j = r.randint(0, n)
+            if j < k:
+                out[j] = x
+    return out
+
+
+def download(url):
+    """Stream a URL to disk next to this script. Returns the path, or None on failure."""
+    import urllib.request
+    dest = os.path.join(HERE, url.rsplit("/", 1)[-1])
+    tmp = dest + ".part"          # incomplete downloads are never mistaken for the dataset
+    try:
+        log(f"Downloading dataset: {url}")
+        headers = {"User-Agent": "Mozilla/5.0"}
+        tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if tok and "huggingface.co" in url:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done, next_log = 0, 50 << 20
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if done >= next_log:
+                    pct = f" ({100 * done / total:.0f}%)" if total else ""
+                    log(f"   {done / 1e6:.0f} MB{pct}")
+                    next_log += 50 << 20
+        os.replace(tmp, dest)
+        log(f"Saved {os.path.getsize(dest) / 1e6:.1f} MB to {dest}")
+        return dest
+    except Exception as e:
+        log(f"  failed ({e})")
+        if "401" in str(e) or "403" in str(e):
+            log("  (private/gated repo? set a Hugging Face token: export HF_TOKEN=hf_...  then re-run)")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return None
+
+
+def find_dataset():
+    # 1) files / folders given on the command line
+    paths = []
+    for p in ARGS:
+        if os.path.isdir(p):
+            paths += sorted(os.path.join(p, n) for n in os.listdir(p)
+                            if n.endswith((".json", ".jsonl", ".json.gz", ".jsonl.gz")))
+        elif os.path.exists(p):
+            paths.append(p)
+    if paths:
+        return paths
+    # 2) the default WizardLM file if already downloaded, else download it
+    default = os.path.join(HERE, DEFAULT_FILE)
+    if os.path.exists(default) and os.path.getsize(default) > 0:
+        return [default]
+    got = download(URLS[0])
+    if got:
+        return [got]
+    # 3) only if that failed: any older local dataset, then the small fallback URLs
+    for name in ("alpaca_gpt4_data.json", "instruct.json", "instruct.jsonl"):
+        p = os.path.join(HERE, name)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            log(f"WARNING: could not get the WizardLM dataset; falling back to local {name}")
+            return [p]
+    for url in URLS[1:]:
+        got = download(url)
+        if got:
+            log("WARNING: using the small Alpaca fallback dataset")
+            return [got]
+    sys.exit("No dataset found. Pass a .json/.jsonl file: python singularity_bpe.py data.jsonl")
+
+
+def _split(flat, lens):
+    off = np.concatenate([[0], np.cumsum(lens)])
+    return [flat[off[i]:off[i + 1]] for i in range(len(lens))]
 
 
 def prepare_data():
-    ex = load_examples(find_dataset())
-    if len(ex) < 200:
-        sys.exit(f"Only {len(ex)} usable examples found; need at least 200.")
-    r = np.random.default_rng(0)
-    order = r.permutation(len(ex))
-    if MAX_EX:
-        order = order[:MAX_EX]
-    ex = [ex[i] for i in order]
-    log(f"{len(ex):,} examples loaded")
+    paths = find_dataset()
+    total_mb = sum(os.path.getsize(p) for p in paths) / 1e6
+    log(f"Dataset: {len(paths)} file(s), {total_mb:.0f} MB")
+    tag = hashlib.md5(json.dumps([[p, os.path.getsize(p)] for p in paths] + [MAX_EX, VOCAB_SIZE]).encode()).hexdigest()[:10]
+    cache = os.path.join(HERE, f"singularity_tokens_{tag}.npz")
 
-    # cheap character-length prefilter before tokenising
-    ex = [(a, b) for a, b in ex if 4 <= len(a) <= 1000 and 8 <= len(b) <= 2200]
+    if os.path.exists(cache) and "--retokenize" not in sys.argv:
+        log(f"Loading cached tokens: {cache}")
+        z = np.load(cache)
+        set_vocab(BPE(z["merges"].reshape(-1, 2)), z["content"].astype(bool))
+        ins_list, resp_list = _split(z["ins"], z["ilen"]), _split(z["resp"], z["rlen"])
+    else:
+        if MAX_EX:
+            log(f"Reservoir-sampling {MAX_EX:,} examples")
+            ex = reservoir(iter_pairs(paths), MAX_EX)
+            sample, pairs_iter = ex, (lambda: iter(ex))
+        else:
+            log(f"Pass 1: sampling {BPE_SAMPLE:,} examples to learn the tokenizer")
+            sample = reservoir(iter_pairs(paths), BPE_SAMPLE)
+            pairs_iter = lambda: iter_pairs(paths)
+        if len(sample) < 200:
+            sys.exit(f"Only {len(sample)} usable examples found; need at least 200.")
 
-    # train the tokenizer on (a capped amount of) the text
-    texts, chars = [], 0
-    for a, b in ex:
-        texts += [a, b]
-        chars += len(a) + len(b)
-        if chars > 8_000_000:
-            break
-    b = BPE.train(texts, VOCAB_SIZE - NS - N_BYTES)
-    set_vocab(b)
-    log(f"BPE vocab {V} ({len(b.merges)} merges)")
+        texts, chars = [], 0
+        for a, b in sample:
+            texts += [a, b]
+            chars += len(a) + len(b)
+            if chars > 8_000_000:
+                break
+        set_vocab(BPE.train(texts, VOCAB_SIZE - NS - N_BYTES))
+        del texts, sample
+        log(f"BPE vocab {V} ({len(bpe.merges)} merges)")
 
-    ins_list, resp_list = [], []
-    for a, o in ex:
-        ta, tb = encode(a), encode(o)
-        if 2 <= len(ta) <= 200 and 3 <= len(tb) <= 420:
-            ins_list.append(np.array(ta, np.int32))
-            resp_list.append(np.array(tb, np.int32))
-    del ex
-    log(f"kept {len(ins_list):,} examples | avg {np.mean([len(x) for x in resp_list]):.0f} tokens/response")
+        log(f"Pass 2: tokenising everything with {WORKERS} worker(s)")
+        ins_list, resp_list = [], []
+        for ta, tb in encode_stream(pairs_iter(), WORKERS):
+            ins_list.append(ta)
+            resp_list.append(tb)
+            if len(ins_list) % 50000 == 0:
+                log(f"   tokenised {len(ins_list):,} examples")
+        if len(ins_list) < 200:
+            sys.exit(f"Only {len(ins_list)} usable examples after length filtering; need at least 200.")
 
-    counts = np.bincount(np.concatenate(ins_list + resp_list), minlength=V)
-    CONTENT[:] = build_content_mask(counts)
-    log(f"{int(CONTENT.sum())} content tokens (stop/short/sub-word pieces excluded)")
+        perm = np.random.default_rng(0).permutation(len(ins_list))
+        ins_list = [ins_list[i] for i in perm]
+        resp_list = [resp_list[i] for i in perm]
+
+        counts = np.bincount(np.concatenate(ins_list + resp_list), minlength=V)
+        CONTENT[:] = build_content_mask(counts)
+        np.savez(cache, ins=np.concatenate(ins_list), ilen=np.array([len(x) for x in ins_list]),
+                 resp=np.concatenate(resp_list), rlen=np.array([len(x) for x in resp_list]),
+                 merges=np.array(bpe.merges, np.int32).reshape(-1, 2), content=CONTENT)
+        log(f"Cached tokens to {cache}")
+
+    ntok = sum(len(x) for x in ins_list) + sum(len(x) for x in resp_list)
+    log(f"{len(ins_list):,} examples | {ntok / 1e6:.1f}M tokens | "
+        f"avg {np.mean([len(x) for x in resp_list[:20000]]):.0f} tokens/response | "
+        f"{int(CONTENT.sum())} content tokens")
 
     n_hold = min(600, max(40, len(ins_list) // 50))
     split = len(ins_list) - 2 * n_hold
@@ -306,8 +555,7 @@ def stream_of(ins, resp, limit=None, return_mask=False):
         out.append(seq)
         if return_mask:
             m = np.zeros(len(seq), dtype=bool)
-            resp_start = 1 + len(a)  # index of <bot>, whose target is first token of b
-            m[resp_start:-1] = True
+            m[1 + len(a):-1] = True
             masks.append(m)
         n += len(seq)
         if limit and n >= limit:
@@ -318,14 +566,7 @@ def stream_of(ins, resp, limit=None, return_mask=False):
     return full_seq
 
 
-if LOAD:
-    with open(MODEL_PATH, "rb") as _f:
-        _hdr = pickle.load(_f)
-    set_vocab(BPE(_hdr["merges"]), _hdr["content"])
-    log(f"Found saved tuned model (BPE vocab {V}); loading")
-    DATA = None
-else:
-    DATA = prepare_data()
+DATA = None
 
 
 # ---------------------------------------------------------- components
@@ -336,8 +577,8 @@ def softmax(z):
 
 
 def build_ppmi_embeddings(ids, dim=96, window=4):
-    """Fast PPMI + SVD token embeddings so related tokens drive similar reservoir trajectories."""
-    log(f"Building {dim}-d PPMI semantic token codes...")
+    """PPMI + SVD token embeddings so related tokens drive similar reservoir trajectories."""
+    log(f"Building {dim}-d PPMI semantic token codes from {len(ids):,} tokens...")
     C = np.zeros((V, V), dtype=np.float32)
     for shift in range(1, window + 1):
         w = 1.0 / shift
@@ -347,6 +588,7 @@ def build_ppmi_embeddings(ids, dim=96, window=4):
     row_sum = C.sum(axis=1, keepdims=True) + 1e-9
     col_sum = C.sum(axis=0, keepdims=True) + 1e-9
     pmi = np.log(np.maximum((C * total) / (row_sum * col_sum), 1.0))
+    del C
     U, S, _ = np.linalg.svd(pmi, full_matrices=False)
     emb = U[:, :dim] * np.sqrt(S[:dim])
     norms = np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6
@@ -355,23 +597,21 @@ def build_ppmi_embeddings(ids, dim=96, window=4):
 
 
 class NGram4:
-    """Interpolated 4-gram language model with trigram/bigram/unigram backoff."""
+    """Interpolated 4-gram LM with backoff. On very large streams, singleton 4-grams are pruned."""
 
-    def __init__(self, ids, k2=4.0, k3=8.0, k4=12.0):
+    def __init__(self, ids, k2=4.0, k3=8.0, k4=12.0, prune_over=20_000_000):
         self.k2, self.k3, self.k4 = k2, k3, k4
+        ids = ids.astype(np.int64)
         u = np.bincount(ids, minlength=V).astype(np.float64) + 0.5
         self.uni = u / u.sum()
-        a, b = ids[:-1].astype(np.int64), ids[1:].astype(np.int64)
-        self.keys2, self.c2 = np.unique(a * V + b, return_counts=True)
-
-        a2, b2, c3 = ids[:-2].astype(np.int64), ids[1:-1].astype(np.int64), ids[2:].astype(np.int64)
-        self.keys3, self.c3 = np.unique((a2 * V + b2) * V + c3, return_counts=True)
-
-        # 4-token key is < V^4 which fits in int64 for V <= 16384
-        a3, b3, c3_, d4 = (ids[:-3].astype(np.int64), ids[1:-2].astype(np.int64),
-                           ids[2:-1].astype(np.int64), ids[3:].astype(np.int64))
-        ctx3 = ((a3 * V + b3) * V + c3_)
-        self.keys4, self.c4 = np.unique(ctx3 * V + d4, return_counts=True)
+        self.keys2, self.c2 = np.unique(ids[:-1] * V + ids[1:], return_counts=True)
+        self.keys3, self.c3 = np.unique((ids[:-2] * V + ids[1:-1]) * V + ids[2:], return_counts=True)
+        self.keys4, self.c4 = np.unique(((ids[:-3] * V + ids[1:-2]) * V + ids[2:-1]) * V + ids[3:],
+                                        return_counts=True)
+        if len(ids) > prune_over:
+            keep = self.c4 >= 2
+            log(f"   pruning singleton 4-grams: {len(self.c4):,} -> {int(keep.sum()):,}")
+            self.keys4, self.c4 = self.keys4[keep], self.c4[keep]
 
     def _slice(self, keys, counts, ctx):
         lo = np.searchsorted(keys, ctx * V)
@@ -515,17 +755,31 @@ def ppl_of(P, y):
 
 
 class Retriever:
+    """TF-IDF-style nearest-instruction index. Data is stored as flat arrays + offsets so it
+    pickles quickly even with hundreds of thousands of examples."""
+
     def __init__(self, ins_list, resp_list):
         N = len(ins_list)
         lens = np.array([len(a) for a in ins_list])
-        flat = np.concatenate(ins_list).astype(np.int64)
+        rl = np.array([len(b) for b in resp_list])
+        self.ins_flat = np.concatenate(ins_list).astype(np.int32)
+        self.ins_off = np.concatenate([[0], np.cumsum(lens)])
+        self.resp_flat = np.concatenate(resp_list).astype(np.int32)
+        self.resp_off = np.concatenate([[0], np.cumsum(rl)])
         ex = np.repeat(np.arange(N), lens)
-        pairs = np.unique(flat * N + ex)
+        pairs = np.unique(self.ins_flat.astype(np.int64) * N + ex)
+        del ex
         w, self.ex = pairs // N, (pairs % N).astype(np.int32)
         self.starts = np.searchsorted(w, np.arange(V + 1))
         df = np.diff(self.starts).astype(np.float64)
         self.idf = np.log((N + 1) / (df + 1))
-        self.ilen, self.N, self.ins, self.resp = lens, N, ins_list, resp_list
+        self.ilen, self.N = lens, N
+
+    def ins_of(self, i):
+        return self.ins_flat[self.ins_off[i]:self.ins_off[i + 1]]
+
+    def resp_of(self, i):
+        return self.resp_flat[self.resp_off[i]:self.resp_off[i + 1]]
 
     def top(self, qids, k=10):
         q = [w for w in set(int(t) for t in qids) if w >= NS and CONTENT[w] and self.idf[w] > 1.3]
@@ -545,7 +799,7 @@ class Retriever:
             return np.zeros(V)
         c = np.zeros(V, dtype=np.float64)
         for idx, score in scored_idxs:
-            np.add.at(c, self.resp[idx], score)
+            np.add.at(c, self.resp_of(idx), score)
         b = c * np.maximum(self.idf, 0)
         b[~CONTENT] = 0.0
         return b / (b.max() + 1e-9)
@@ -587,7 +841,6 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
         if beta > 0 and boost is not None:
             p = p * (1.0 + beta * boost)
 
-        # Unigram (content tokens) + bigram repetition penalty to prevent looping phrases
         if rep > 1.0:
             recent = hist[-40:]
             for w in set(recent):
@@ -644,9 +897,11 @@ def f1_content(gen, ref):
 # ----------------------------------------------------------------- train
 def train_model():
     tr_ins, tr_resp = DATA["train"]
-    log(f"Building 4-gram LM over {len(tr_ins):,} training examples")
-    full = stream_of(tr_ins, tr_resp)
-    log(f"   {len(full):,} tokens")
+    cap = f" (capped at {NGRAM_TOK:,} tokens)" if NGRAM_TOK else ""
+    log(f"Building token stream over {len(tr_ins):,} training examples{cap}")
+    full = stream_of(tr_ins, tr_resp, limit=NGRAM_TOK or None)
+    log(f"   {len(full):,} tokens for n-gram / PPMI")
+    log("Indexing retriever over ALL training examples")
     retr = Retriever(tr_ins, tr_resp)
 
     vs, vmask = stream_of(*DATA["val"], limit=3500 if FAST else 6000, return_mask=True)
@@ -654,22 +909,27 @@ def train_model():
     v_idx = np.where(vmask[:-1])[0]
     t_idx = np.where(tmask[:-1])[0]
 
+    # tune smoothing on a modest sub-stream so we don't build the full 4-gram table three times
+    tune = full if len(full) <= 8_000_000 else full[:5_000_000]
     best_k, best_p = 8.0, 1e9
     for k in (4.0, 8.0, 14.0):
-        ng = NGram4(full, k2=k * 0.5, k3=k, k4=k * 1.5)
+        ng = NGram4(tune, k2=k * 0.5, k3=k, k4=k * 1.5)
         pv = ppl_of(ng.matrix(vs, v_idx), vs[v_idx + 1])
         log(f"   4-gram smoothing k={k}: val response perplexity {pv:.1f}")
         if pv < best_p:
             best_k, best_p = k, pv
+    del ng
+    log(f"Building final 4-gram LM (k={best_k}) over {len(full):,} tokens")
     ng = NGram4(full, k2=best_k * 0.5, k3=best_k, k4=best_k * 1.5)
 
     code_dim = 64 if FAST else 96
-    code_mat = build_ppmi_embeddings(full, dim=code_dim)
+    code_mat = build_ppmi_embeddings(full[:PPMI_TOK], dim=code_dim)
+    del full
 
     n_nodes = 320 if FAST else 896
     log(f"Plate: {n_nodes} electrodes (quadratic readout); driving over ~{PLATE_TOK:,} tokens")
     plate = Plate(n_nodes, code_mat, seed=3)
-    order = np.random.default_rng(1).permutation(len(tr_ins))
+    order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
     sub, smask = stream_of([tr_ins[i] for i in order], [tr_resp[i] for i in order],
                            limit=PLATE_TOK, return_mask=True)
     tr_idx = np.where(smask[:-1])[0]
@@ -736,8 +996,8 @@ def train_model():
     log(f"   chosen retrieval strength beta = {S['beta']}")
 
     with open(MODEL_PATH, "wb") as f:
-        pickle.dump(dict(merges=bpe.merges, content=CONTENT), f)
-        pickle.dump(S, f)
+        pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
+        pickle.dump(S, f, protocol=4)
     log(f"Saved tuned model to {MODEL_PATH} ({os.path.getsize(MODEL_PATH) / 1e6:.0f} MB)")
 
     fig, ax = plt.subplots(1, 2, figsize=(13, 4.6))
@@ -750,7 +1010,7 @@ def train_model():
     ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
     ax[1].set_title("Instruction-following proxy")
     plt.tight_layout()
-    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe.png"), dpi=140)
+    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_big.png"), dpi=140)
     return S
 
 
@@ -798,16 +1058,21 @@ def chat(S):
         out, near = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"], st["beta"])
         if show:
             for i in near[:3]:
-                print("  ~ similar training instruction:", detok(S["retr"].ins[i][:20]))
+                print("  ~ similar training instruction:", detok(S["retr"].ins_of(i)[:20]))
         print("\nbot> " + out)
 
 
 def main():
+    global DATA
     if LOAD:
         with open(MODEL_PATH, "rb") as f:
-            pickle.load(f)      # tokenizer header (already loaded at import time)
+            hdr = pickle.load(f)
+            set_vocab(BPE(hdr["merges"]), hdr["content"])
+            log(f"Found saved model {os.path.basename(MODEL_PATH)} (BPE vocab {V}) - loading it. "
+                f"It was trained on whatever data existed then; add --retrain to train on the new dataset.")
             S = pickle.load(f)
     else:
+        DATA = prepare_data()
         S = train_model()
     if PROMPT is not None:
         out, _ = answer(S, PROMPT, GEN_LEN, S["temp"], S["top_p"], "blend", S["rep"], S["beta"])
