@@ -24,6 +24,9 @@ Flags
   --workers N          tokenizer processes (default: min(8, CPUs))
   --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
   --plate-tokens N     tokens that drive the reservoir (default 250,000)
+  --obey X             keyword obedience strength (default 1.0; 0 = off). Keywords in the prompt are tracked and
+                       boosted during generation; ones you ask for explicitly ("quoted", 'include X, Y',
+                       'mention X', 'keywords: X') are GUARANTEED to appear in the reply
   --ctx N              chat context window in BPE tokens (default 512): earlier turns + prompt + reply must fit;
                        the oldest turns are dropped first. 0 = no memory (every question stands alone)
   --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
@@ -70,9 +73,10 @@ VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
 WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
 NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
 CTX_TOK = int(flag("--ctx", 512))
+OBEY = float(flag("--obey", 1.0))
 PPMI_TOK = 20_000_000
 BPE_SAMPLE = 30000
-VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx")
+VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -842,6 +846,60 @@ def log_blend(pn, pt, alpha):
     return softmax(logp)
 
 
+# --------------------------------------------------------- keyword obedience
+_LEAD = re.compile(r"^(?:the|a|an|some|these|those|following|words?|terms?|keywords?|phrases?)\s+", re.I)
+_DIRECTIVE = re.compile(
+    r"(?:\binclud(?:e|ing)|\bmention(?:ing)?|\bcontain(?:ing|s)?|\buse the (?:words?|terms?|keywords?|phrases?)"
+    r"|\bkeywords?|\bthe words?)\s*:?\s+([^.?!;\n]+)", re.I)
+_QUOTED = re.compile(r'"([^"\n]{1,40})"|\u201c([^\u201d\n]{1,40})\u201d|`([^`\n]{1,40})`')
+
+
+def _kw_tokens(word):
+    return tuple(bpe._encode_chunk(" " + word)) if bpe else ()
+
+
+def extract_keywords(text, idf, max_soft=5):
+    """Returns [(token_tuple, text, hard)].
+    hard = explicitly requested by the user (quoted, or after include / mention / contain / keywords:)
+    soft = distinctive content words of the prompt (biased towards, never forced)."""
+    kws, seen = [], set()
+
+    def add(word, hard):
+        w = word.strip().lower()
+        if not w or w in seen:
+            return
+        toks = _kw_tokens(w)
+        if not toks or not any(t >= NS for t in toks):
+            return
+        seen.add(w)
+        kws.append((toks, w, hard))
+
+    for m in _QUOTED.finditer(text):
+        add(next(g for g in m.groups() if g), True)
+    for m in _DIRECTIVE.finditer(text):
+        for part in re.split(r",|\band\b|\bor\b|/", m.group(1)):
+            part = _LEAD.sub("", part.strip().strip("\"'`"))
+            part = re.sub(r"\s+(?:in|into|to|for|when|while|that|which|so|because|about)\b.*$", "", part, flags=re.I)
+            if 0 < len(part) <= 40 and len(part.split()) <= 3:
+                add(part, True)
+
+    soft = []
+    for chunk in PRETOK.findall(text):
+        w = chunk.strip().lower()
+        if len(w) < 4 or not w.isalpha() or w in seen:
+            continue
+        toks = _kw_tokens(w)
+        if not any(CONTENT[t] for t in toks if t >= NS):
+            continue
+        soft.append((sum(float(idf[t]) for t in toks if t >= NS and CONTENT[t]), w, toks))
+    soft.sort(key=lambda z: -z[0])
+    for _, w, toks in soft[:max_soft]:
+        if w not in seen:
+            seen.add(w)
+            kws.append((toks, w, False))
+    return kws
+
+
 # --------------------------------------------------------- context window
 def turn_tokens(u, b):
     return [USER] + [int(t) for t in u] + [BOT] + [int(t) for t in b] + [END]
@@ -864,9 +922,12 @@ def build_window(turns, prompt_len, n_gen, budget):
 
 
 def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8,
-             context=None, topic_ids=None):
+             context=None, topic_ids=None, keywords=None, obey=0.0):
     """context  : flat token list of earlier turns (from build_window); primes the reservoir and n-gram history.
-    topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself)."""
+    topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself).
+    keywords : [(token_tuple, text, hard)] from extract_keywords. With obey > 0 they are boosted while unused,
+               multi-token keywords are completed once started, and hard keywords are forced in if the
+               reply is about to end (or the length budget about to run out) without them."""
     plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
     hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
     x = np.zeros(plate.n, np.float32)
@@ -879,8 +940,39 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
     used = Counter()
     out = []
     seen_bigrams = set()
+    kws = list(keywords) if (keywords and obey > 0) else []
+    kw_done = [False] * len(kws)
+    out_bytes = bytearray(b" ")
+    queue = []                                      # tokens being force-emitted
 
-    for _ in range(n):
+    def emit(w):
+        nonlocal x
+        seen_bigrams.add((hist[-1], w))
+        used[w] += 1
+        out.append(w)
+        hist.append(w)
+        out_bytes.extend(bpe.tok_bytes[w].lower())
+        x = plate.step(x, w)
+        if kws:
+            tail = bytes(out_bytes[-200:])
+            for i, (k, txt, _h) in enumerate(kws):
+                if not kw_done[i] and (b" " + txt.encode("utf-8")) in tail:
+                    kw_done[i] = True
+
+    def pending_hard():
+        return [i for i, (_k, _t, h) in enumerate(kws) if h and not kw_done[i]]
+
+    for step_i in range(n):
+        if queue:                                   # finishing a forced keyword
+            emit(queue.pop(0))
+            continue
+        remaining = n - step_i
+        ph = pending_hard()
+        if ph and remaining <= sum(len(kws[i][0]) for i in ph) + 1:
+            for i in ph:                            # out of room: insert the missing keywords now
+                queue.extend(kws[i][0])
+            emit(queue.pop(0))
+            continue
         pt = ng.probs(hist[-3], hist[-2], hist[-1])
         if mode == "trigram":
             p = pt.copy()
@@ -914,6 +1006,17 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
                 if b1 == prev and b2 >= NS:
                     p[b2] /= (rep ** 1.5)
 
+        if kws:
+            prog = step_i / max(n, 1)
+            for i, (k, _t, hard) in enumerate(kws):
+                if len(k) > 1:                      # already inside this keyword? finish it
+                    for j in range(min(len(k) - 1, len(hist)), 0, -1):
+                        if hist[-j:] == list(k[:j]):
+                            p[k[j]] *= 1.0 + (30.0 if hard else 8.0) * obey
+                            break
+                if not kw_done[i]:                  # not yet said: pull it in, harder as the reply goes on
+                    p[k[0]] *= 1.0 + (6.0 if hard else 1.5) * obey * (0.5 + prog)
+
         p = np.maximum(p, 0.0) ** (1.0 / max(temp, 1e-3))
         s = p.sum()
         if s <= 0:
@@ -929,16 +1032,18 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
 
         w = int(rng.choice(V, p=p))
         if w == END:
+            ph = pending_hard()
+            if ph and remaining > 1:                # don't stop before the requested keywords appear
+                for i in ph:
+                    queue.extend(kws[i][0])
+                emit(queue.pop(0))
+                continue
             break
-        seen_bigrams.add((hist[-1], w))
-        used[w] += 1
-        out.append(w)
-        hist.append(w)
-        x = plate.step(x, w)
+        emit(w)
     return out
 
 
-def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False):
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False, obey=None):
     """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless)."""
     ids_ = encode(text)
     context, topic = None, ids_
@@ -951,7 +1056,10 @@ def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0
             topic = list(turns[-1][0]) + list(ids_)
     near = S["retr"].top(topic)
     boost = S["retr"].boost(near)
-    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic)
+    obey = OBEY if obey is None else obey
+    kws = extract_keywords(text, S["retr"].idf) if obey > 0 else None
+    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic,
+                   keywords=kws, obey=obey)
     out = (detok(gen), [i for i, _ in near])
     return out + (gen, ids_) if return_ids else out
 
@@ -1105,10 +1213,10 @@ def train_model():
 # ----------------------------------------------------------------- chat
 def chat(S):
     st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
-              gamma=S["gamma"], ctx=CTX_TOK)
+              gamma=S["gamma"], ctx=CTX_TOK, obey=OBEY)
     show = False
     turns = []          # [(user_ids, bot_ids)] - the conversation so far (trimmed by the window when used)
-    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /ctx N /clear /window /show /tok <text> /quit")
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /obey X /ctx N /clear /window /show /tok <text> /quit")
     print(f"Settings: {st}  (len and ctx are in BPE tokens)")
     while True:
         try:
@@ -1141,7 +1249,7 @@ def chat(S):
                     print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
                     print("ids:", ids_)
                     continue
-                elif cmd in ("temp", "top", "rep", "beta", "copy"):
+                elif cmd in ("temp", "top", "rep", "beta", "copy", "obey"):
                     st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
                 elif cmd == "len":
                     st["n"] = int(arg)
@@ -1157,7 +1265,8 @@ def chat(S):
                 print("Bad value.")
             continue
         out, near, gen, pids = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"],
-                                      st["beta"], st["gamma"], turns=turns, window=st["ctx"], return_ids=True)
+                                      st["beta"], st["gamma"], turns=turns, window=st["ctx"], return_ids=True,
+                                      obey=st["obey"])
         if st["ctx"] > 0:
             turns.append((pids, gen))
             del turns[:-200]                       # hard cap on stored turns; the window trims further
