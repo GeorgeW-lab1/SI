@@ -1348,7 +1348,7 @@ def train_model():
 
     log("Training digital head (response tokens only, conditioned on the instruction and the anchor bits)")
     head = Head(Ftr.shape[1], 256 if FAST else 512)
-    head.fit(Ftr, ytr, Fva, yva, epochs=1 if FAST else 2)
+    head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
     del Ftr
 
     Pn_va, Pn_te = head.probs(Fva), head.probs(Fte)
