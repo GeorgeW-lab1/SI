@@ -1,12 +1,28 @@
 """
-Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition)
-==================================================================================
+Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition) + TERAFOLD ANCHOR BITS
+(log-space generation: tokens are sorted by log-score and turned into probabilities with exp(log()))
+=========================================================================================================
 Usage
-  python singularity_bpe.py                           # no file given: auto-downloads WizardLM Evol-Instruct V2
+  python singularity_bpe_terafold.py                  # no file given: auto-downloads WizardLM Evol-Instruct V2
                                                       #   (WizardLMTeam/WizardLM_evol_instruct_V2_196k, ~375 MB)
-  python singularity_bpe.py big.jsonl                 # train on a large file (JSON / JSONL / .gz)
-  python singularity_bpe.py a.jsonl b.json folder/    # several files or a folder
-  python singularity_bpe.py --prompt "Explain gravity."
+  python singularity_bpe_terafold.py big.jsonl        # train on a large file (JSON / JSONL / .gz)
+  python singularity_bpe_terafold.py a.jsonl b.json folder/    # several files or a folder
+  python singularity_bpe_terafold.py --prompt "Explain gravity."
+
+Terafold anchor bits (new)
+  Instead of ONE anchor bit b0, every conversation carries a vector of K one-bit representations
+  B in {+1,-1}^K (default K = 40, so 2^40 = 1,099,511,627,776 ~ 1.1 tera joint patterns), derived once
+  from the first prompt (t0) and held fixed for the whole conversation:
+    * bits 0..7  : SEMANTIC predicates  constraint | question | code | list | math | creative | short | explain
+                   (these gate generation: copy / retrieval / keyword-obedience / repetition / temperature)
+    * bits 8..K-1: SIGNATURE bits - a SimHash of the prompt's content words, one bit per random hyperplane.
+                   Similar prompts share most signature bits, so B is a compact, non-decaying fingerprint
+                   of "what this conversation is about".
+  B is injected into the reservoir on EVERY step (Wb @ B, one input channel per bit) and appended to the
+  head's instruction-context vector, so the probabilities are conditioned on it at every response position.
+  The log-blend weight (plate vs 4-gram) is also recompiled per semantic bit: a small table
+  alpha_tab[bit, state] is fitted on held-out data and averaged over the active bits at generation time.
+  The model file name changed (…_terafold.pkl) because feature dimensions changed; the token cache is reused.
 
 Large-data pipeline (built for ~500 MB inputs)
   * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
@@ -19,6 +35,7 @@ Large-data pipeline (built for ~500 MB inputs)
   * Memory caps for the heavy stages (see flags) so the 4-gram LM / PPMI don't need the whole corpus.
 
 Flags
+  --bits K             number of one-bit anchors (default 40, min 8, max 264). First 8 are semantic.
   --max-examples N     random subset of N examples (reservoir sampled); 0 = use everything
   --vocab N            BPE vocab size (default 4096; 8192 is good for 500 MB)
   --workers N          tokenizer processes (default: min(8, CPUs))
@@ -42,6 +59,7 @@ import random
 import pickle
 import hashlib
 import numpy as np
+from functools import lru_cache
 from collections import Counter, defaultdict, deque
 import matplotlib
 matplotlib.use("Agg")
@@ -74,9 +92,12 @@ WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
 NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
 CTX_TOK = int(flag("--ctx", 512))
 OBEY = float(flag("--obey", 1.0))
+N_SEM = 8                                            # semantic bits come first
+BITS = max(N_SEM, min(8 * 33, int(flag("--bits", 40))))   # signature bits <= 256
 PPMI_TOK = 20_000_000
 BPE_SAMPLE = 30000
-VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
+VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers",
+               "--ngram-tokens", "--ctx", "--obey", "--bits")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -85,7 +106,7 @@ SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
 NS = len(SPECIAL)
 N_BYTES = 256
-MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_aligned.pkl")
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_terafold.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
 URLS = [
     # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
@@ -479,7 +500,7 @@ def find_dataset():
         if got:
             log("WARNING: using the small Alpaca fallback dataset")
             return [got]
-    sys.exit("No dataset found. Pass a .json/.jsonl file: python singularity_bpe.py data.jsonl")
+    sys.exit("No dataset found. Pass a .json/.jsonl file: python singularity_bpe_terafold.py data.jsonl")
 
 
 def _split(flat, lens):
@@ -655,9 +676,12 @@ class NGram4:
 
 
 class Plate:
-    """Multi-timescale Echo State Reservoir with nonlinear quadratic readout."""
+    """Multi-timescale Echo State Reservoir with nonlinear quadratic readout.
+    K non-decaying ANCHOR channels: the one-bit vector B in {+1,-1}^K is projected by Wb (n x K)
+    and added to the pre-activation of every electrode on every step."""
 
-    def __init__(self, n, code_mat, noise=0.02, rho=0.98, in_scale=0.85, leak_lo=0.06, leak_hi=0.85, seed=0):
+    def __init__(self, n, code_mat, noise=0.02, rho=0.98, in_scale=0.85, leak_lo=0.06, leak_hi=0.85, seed=0,
+                 n_bits=BITS):
         r = np.random.default_rng(seed)
         n_ch = code_mat.shape[1]
         mask = (r.random((n, n)) < 0.15).astype(np.float32)
@@ -672,21 +696,28 @@ class Plate:
         self.code = code_mat
         self.Win = (r.normal(size=(n, n_ch)) * (in_scale / np.sqrt(n_ch))).astype(np.float32)
         self.bias = (r.uniform(-0.2, 0.2, size=n)).astype(np.float32)
-        self.n, self.noise = n, noise
+        self.Wb = (r.normal(size=(n, n_bits)) * (0.8 / np.sqrt(n_bits))).astype(np.float32)
+        self.n, self.noise, self.n_bits = n, noise, n_bits
 
-    def step(self, x, w):
-        pre = self.W @ x + self.Win @ self.code[w] + self.bias
+    def step(self, x, w, pb=0.0):
+        """pb = Wb @ B, precomputed once per conversation / example (the bit never changes)."""
+        pre = self.W @ x + self.Win @ self.code[w] + self.bias + pb
         return (1.0 - self.leak) * x + self.leak * np.tanh(pre)
 
     def readout(self, x, w):
         return np.concatenate([x, x * x, self.code[w]])
 
-    def feats(self, seq):
+    def feats(self, seq, bits):
+        """bits: (len(seq), K) per-token anchor vectors (constant within an example)."""
         x = np.zeros(self.n, np.float32)
         d_code = self.code.shape[1]
         F = np.zeros((len(seq), 2 * self.n + d_code), np.float32)
+        prev, pb = None, 0.0
         for t in range(len(seq)):
-            x = self.step(x, seq[t])
+            b = bits[t]
+            if prev is None or not np.array_equal(b, prev):
+                pb, prev = self.Wb @ b, b
+            x = self.step(x, seq[t], pb)
             xn = x + self.noise * 0.25 * rng.normal(size=self.n).astype(np.float32)
             F[t, :self.n] = xn
             F[t, self.n:2 * self.n] = xn * xn
@@ -823,29 +854,6 @@ def ctx_of(ids, code):
     return code[c].mean(0).astype(np.float32)
 
 
-def stream_ctx(ins, resp, code, limit=None):
-    """Like stream_of(return_mask=True) but also returns the per-token instruction-context vectors."""
-    seqs, masks, ctxs, n = [], [], [], 0
-    for a, b in zip(ins, resp):
-        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
-        m = np.zeros(len(seq), dtype=bool)
-        m[1 + len(a):-1] = True
-        seqs.append(seq)
-        masks.append(m)
-        ctxs.append(np.broadcast_to(ctx_of(a, code), (len(seq), code.shape[1])))
-        n += len(seq)
-        if limit and n >= limit:
-            break
-    return np.concatenate(seqs), np.concatenate(masks), np.concatenate(ctxs)
-
-
-# ----------------------------------------------------------- generation
-def log_blend(pn, pt, alpha):
-    """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate)."""
-    logp = alpha * np.log(pn + 1e-12) + (1.0 - alpha) * np.log(pt + 1e-12)
-    return softmax(logp)
-
-
 # --------------------------------------------------------- keyword obedience
 _LEAD = re.compile(r"^(?:the|a|an|some|these|those|following|words?|terms?|keywords?|phrases?)\s+", re.I)
 _DIRECTIVE = re.compile(
@@ -900,6 +908,176 @@ def extract_keywords(text, idf, max_soft=5):
     return kws
 
 
+# --------------------------------------------------------- terafold anchor bits
+SEM_NAMES = ["constraint", "question", "code", "list", "math", "creative", "short", "explain"]
+_RE_Q = re.compile(r"\s*(?:what|why|how|who|when|where|which|can|could|is|are|do|does)\b")
+_RE_CODE = re.compile(r"```|\b(?:code|python|javascript|function|sql|algorithm|program|script|java|c\+\+|html|css|api|regex)\b")
+_RE_LIST = re.compile(r"\b(?:list|steps?|bullets?|bullet points|outline|enumerate|itemi[sz]e|examples?)\b")
+_RE_MATH = re.compile(r"\d|\b(?:calculate|equation|solve|sum|probability|percent|formula)\b")
+_RE_CREATIVE = re.compile(r"\b(?:write|compose|story|poem|essay|imagine|creative|narrative|song)\b")
+_RE_EXPLAIN = re.compile(r"\b(?:explain|describe|summari[sz]e|discuss|compare|define|overview)\b")
+_STOP = frozenset("that this with from have will your what when where which would could should about there their "
+                  "them then than into some more most also been were does just like only over such very".split())
+
+
+def sem_bits(text):
+    """The N_SEM semantic one-bit predicates of a prompt."""
+    t = text.lower()
+    return [
+        bool(_QUOTED.search(text) or _DIRECTIVE.search(text)),
+        bool("?" in t or _RE_Q.match(t)),
+        bool(_RE_CODE.search(t)),
+        bool(_RE_LIST.search(t)),
+        bool(_RE_MATH.search(t)),
+        bool(_RE_CREATIVE.search(t)),
+        len(t.split()) < 12,
+        bool(_RE_EXPLAIN.search(t)),
+    ]
+
+
+@lru_cache(maxsize=200_000)
+def _word_hash_bits(word):
+    """256 stable pseudo-random +/-1 values for a word (sha256, so identical across processes and runs)."""
+    d = np.frombuffer(hashlib.sha256(word.encode("utf-8")).digest(), np.uint8)
+    return (np.unpackbits(d).astype(np.int8) * 2 - 1)
+
+
+def sig_bits(text, m):
+    """m SimHash bits of the prompt's content words: bit j = sign of the summed +/-1 hash votes."""
+    if m <= 0:
+        return np.zeros(0, np.float32)
+    words = [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOP]
+    if not words:
+        return -np.ones(m, np.float32)
+    v = np.zeros(256, np.int32)
+    for w in words:
+        v += _word_hash_bits(w)
+    return np.where(v[:m] > 0, 1.0, -1.0).astype(np.float32)
+
+
+def bit_vector(text, k=None):
+    """B in {+1,-1}^K: N_SEM semantic bits followed by K-N_SEM SimHash signature bits."""
+    k = BITS if k is None else k
+    sem = np.where(np.array(sem_bits(text)[:min(k, N_SEM)]), 1.0, -1.0).astype(np.float32)
+    return np.concatenate([sem, sig_bits(text, k - len(sem))]).astype(np.float32)
+
+
+def anchor_bit(text):
+    """Bit 0 (explicit constraint) on its own, as 0/1."""
+    return int(sem_bits(text)[0])
+
+
+def bits_summary(B):
+    on = [SEM_NAMES[j] for j in range(N_SEM) if B[j] > 0]
+    sig = "".join("1" if b > 0 else "0" for b in B[N_SEM:])
+    h = f"{int(sig, 2):x}" if sig else "-"
+    return f"semantic: {', '.join(on) or 'none'} | signature: 0x{h} ({len(sig)} bits)"
+
+
+def alpha_rows(tab, brows):
+    """Per-row blend weight: mean over the semantic bits of alpha_tab[bit, state]."""
+    st = (brows[:, :N_SEM] > 0).astype(int)
+    return tab[np.arange(N_SEM)[None, :], st].mean(1)
+
+
+def alpha_for(S, B):
+    tab = S.get("alpha_tab")
+    if tab is None:
+        return S["a"]
+    return float(alpha_rows(tab, np.asarray(B, np.float32)[None, :])[0])
+
+
+def fit_alpha_table(Pn, Pt, y, brows, a0, grid=None, min_n=50, prior=300, cap=1500):
+    """Recompile the plate/4-gram blend per semantic bit state. Each (bit, state) gets the blend weight
+    that minimises held-out perplexity on the tokens where that state holds, shrunk toward the global a0."""
+    grid = np.linspace(0, 1, 11) if grid is None else grid
+    tab = np.full((N_SEM, 2), a0, dtype=np.float64)
+    lpn, lpt = np.log(Pn + 1e-12), np.log(Pt + 1e-12)
+    r = np.random.default_rng(0)
+    for j in range(N_SEM):
+        for s in (0, 1):
+            idx = np.where((brows[:, j] > 0) == bool(s))[0]
+            if len(idx) < min_n:
+                continue
+            if len(idx) > cap:
+                idx = r.choice(idx, cap, replace=False)
+            best, ba = 1e9, a0
+            for a in grid:
+                v = ppl_of(softmax(a * lpn[idx] + (1.0 - a) * lpt[idx]), y[idx])
+                if v < best:
+                    best, ba = v, float(a)
+            n = len(idx)
+            tab[j, s] = (n * ba + prior * a0) / (n + prior)
+    return tab
+
+
+def stream_ctx(ins, resp, code, limit=None):
+    """Like stream_of(return_mask=True) but also returns, per token, the instruction-context vector
+    (mean semantic code + the K anchor bits) and the (len, K) anchor-bit matrix that drives the reservoir."""
+    seqs, masks, ctxs, bitl, n = [], [], [], [], 0
+    for a, b in zip(ins, resp):
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        m = np.zeros(len(seq), dtype=bool)
+        m[1 + len(a):-1] = True
+        B = bit_vector(detok([int(t) for t in a]))
+        c = np.concatenate([ctx_of(a, code), B]).astype(np.float32)
+        seqs.append(seq)
+        masks.append(m)
+        ctxs.append(np.broadcast_to(c, (len(seq), len(c))))
+        bitl.append(np.broadcast_to(B, (len(seq), len(B))))
+        n += len(seq)
+        if limit and n >= limit:
+            break
+    return (np.concatenate(seqs), np.concatenate(masks),
+            np.concatenate(ctxs), np.concatenate(bitl))
+
+
+# ----------------------------------------------------------- generation
+def log_blend(pn, pt, alpha):
+    """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate).
+    alpha may be a scalar or one weight per row."""
+    alpha = np.asarray(alpha, dtype=np.float64)
+    if alpha.ndim == 1:
+        alpha = alpha[:, None]
+    logp = alpha * np.log(pn + 1e-12) + (1.0 - alpha) * np.log(pt + 1e-12)
+    return softmax(logp)
+
+
+def logsumexp(x):
+    """Stable log(sum(exp(x))) over a 1-D array with at least one finite entry."""
+    m = np.max(x)
+    return m + np.log(np.sum(np.exp(x - m)))
+
+
+def log_softmax(z):
+    z = z - z.max(-1, keepdims=True)
+    return z - np.log(np.exp(z).sum(-1, keepdims=True))
+
+
+def sample_sorted(lp, top_p, r):
+    """Sample a token id from unnormalised log-scores lp (-inf = banned).
+    1) sort the tokens by log-score, best first
+    2) lp - logsumexp(lp)  ->  exp()  gives the probabilities in sorted order
+    3) nucleus cut on the cumulative probability of the sorted tokens, renormalise in log space
+    4) sample inside the kept prefix and map back to the original token id.
+    Returns None if every token is banned."""
+    order = np.argsort(-lp)
+    ls = lp[order]
+    ok = np.isfinite(ls)
+    if not ok.any():
+        return None
+    order, ls = order[ok], ls[ok]
+    lps = ls - logsumexp(ls)                       # sorted log-probabilities
+    if top_p < 1.0:
+        cum = np.cumsum(np.exp(lps))
+        cut = min(int(np.searchsorted(cum, top_p)) + 1, len(lps))
+        order, lps = order[:cut], lps[:cut]
+        lps = lps - logsumexp(lps)
+    pr = np.exp(lps)
+    pr /= pr.sum()
+    return int(order[r.choice(len(pr), p=pr)])
+
+
 # --------------------------------------------------------- context window
 def turn_tokens(u, b):
     return [USER] + [int(t) for t in u] + [BOT] + [int(t) for t in b] + [END]
@@ -922,20 +1100,48 @@ def build_window(turns, prompt_len, n_gen, budget):
 
 
 def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8,
-             context=None, topic_ids=None, keywords=None, obey=0.0):
+             context=None, topic_ids=None, keywords=None, obey=0.0, bits=None, force0=None):
     """context  : flat token list of earlier turns (from build_window); primes the reservoir and n-gram history.
     topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself).
     keywords : [(token_tuple, text, hard)] from extract_keywords. With obey > 0 they are boosted while unused,
                multi-token keywords are completed once started, and hard keywords are forced in if the
-               reply is about to end (or the length budget about to run out) without them."""
-    plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
+               reply is about to end (or the length budget about to run out) without them.
+    bits     : anchor vector B in {+1,-1}^K (None = derive from the topic text). B is projected into the
+               reservoir on every step, appended to the head's context vector, picks the blend weight
+               (alpha_tab) and gates the mix:
+                 constraint -> stronger copy + keyword obedience, weaker retrieval (else the reverse)
+                 code       -> weaker repetition penalty (code repeats tokens legitimately)
+                 creative   -> slightly higher temperature
+                 list       -> longer minimum reply
+    force0   : diagnostic override of bit 0 (+1 / -1)."""
+    plate, head, mu, sd, ng = S["plate"], S["head"], S["mu"], S["sd"], S["ng"]
+    topic = prompt_ids if topic_ids is None else topic_ids
+    if bits is None:
+        bits = bit_vector(detok([int(t) for t in topic]), plate.n_bits)
+    bits = np.asarray(bits, np.float32).copy()
+    if force0 is not None:
+        bits[0] = force0
+    sem = bits[:N_SEM] > 0
+    a = alpha_for(S, bits)
+
+    anch = bool(sem[0])
+    gamma = gamma * (2.0 if anch else 0.5)
+    beta = beta * (0.5 if anch else 1.5)
+    obey = obey * (1.5 if anch else 1.0)
+    if sem[2]:
+        rep = max(1.0, rep * 0.85)
+    if sem[5]:
+        temp = temp * 1.1
+    if sem[3]:
+        min_len = max(min_len, 16)
+
+    pb = plate.Wb @ bits                             # the invariant bits' constant drive
     hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
     x = np.zeros(plate.n, np.float32)
     for w in hist:
-        x = plate.step(x, w)
+        x = plate.step(x, w, pb)
 
-    topic = prompt_ids if topic_ids is None else topic_ids
-    ctx = ctx_of(topic, plate.code)
+    ctx = np.concatenate([ctx_of(topic, plate.code), bits]).astype(np.float32)
     copy_ids = sorted({int(t) for t in topic if t >= NS and CONTENT[t]})
     used = Counter()
     out = []
@@ -952,7 +1158,7 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
         out.append(w)
         hist.append(w)
         out_bytes.extend(bpe.tok_bytes[w].lower())
-        x = plate.step(x, w)
+        x = plate.step(x, w, pb)
         if kws:
             tail = bytes(out_bytes[-200:])
             for i, (k, txt, _h) in enumerate(kws):
@@ -973,38 +1179,41 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
                 queue.extend(kws[i][0])
             emit(queue.pop(0))
             continue
-        pt = ng.probs(hist[-3], hist[-2], hist[-1])
+        lpt = np.log(ng.probs(hist[-3], hist[-2], hist[-1]) + 1e-12)
         if mode == "trigram":
-            p = pt.copy()
+            lp = lpt.copy()
         else:
             xn = x + plate.noise * 0.25 * rng.normal(size=plate.n).astype(np.float32)
             f = (np.concatenate([plate.readout(xn, hist[-1]), ctx]) - mu) / sd
-            pn = softmax(head.logits(f[None, :]))[0].astype(np.float64)
-            p = pn if mode == "plate" else log_blend(pn, pt, a)
+            lpn = log_softmax(head.logits(f[None, :]))[0].astype(np.float64)
+            # product of experts, kept in log space: a*log(pn) + (1-a)*log(pt)
+            lp = lpn.copy() if mode == "plate" else a * lpn + (1.0 - a) * lpt
 
-        p[UNK] = p[USER] = p[BOT] = p[PAD] = 0.0
+        lp[[UNK, USER, BOT, PAD]] = -np.inf
         if len(out) < min_len:
-            p[END] = 0.0
+            lp[END] = -np.inf
         if hist[-1] in PUNCT_IDS:
-            p[PUNCT_IDS] = 0.0
+            lp[PUNCT_IDS] = -np.inf
 
+        # every multiplicative boost / penalty becomes an additive log term
         if beta > 0 and boost is not None:
-            p = p * (1.0 + beta * boost)
+            lp += np.log1p(beta * boost)
 
         # Stay on topic: favour the instruction's own content words (fading as each gets used)
         if gamma > 0:
             for w in copy_ids:
-                p[w] *= 1.0 + gamma / (1.0 + used[w])
+                lp[w] += np.log1p(gamma / (1.0 + used[w]))
 
         if rep > 1.0:
+            lrep = np.log(rep)
             recent = hist[-40:]
             for w in set(recent):
                 if w >= NS and CONTENT[w]:
-                    p[w] /= rep ** recent.count(w)
+                    lp[w] -= recent.count(w) * lrep
             prev = hist[-1]
             for (b1, b2) in seen_bigrams:
                 if b1 == prev and b2 >= NS:
-                    p[b2] /= (rep ** 1.5)
+                    lp[b2] -= 1.5 * lrep
 
         if kws:
             prog = step_i / max(n, 1)
@@ -1012,25 +1221,15 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
                 if len(k) > 1:                      # already inside this keyword? finish it
                     for j in range(min(len(k) - 1, len(hist)), 0, -1):
                         if hist[-j:] == list(k[:j]):
-                            p[k[j]] *= 1.0 + (30.0 if hard else 8.0) * obey
+                            lp[k[j]] += np.log1p((30.0 if hard else 8.0) * obey)
                             break
                 if not kw_done[i]:                  # not yet said: pull it in, harder as the reply goes on
-                    p[k[0]] *= 1.0 + (6.0 if hard else 1.5) * obey * (0.5 + prog)
+                    lp[k[0]] += np.log1p((6.0 if hard else 1.5) * obey * (0.5 + prog))
 
-        p = np.maximum(p, 0.0) ** (1.0 / max(temp, 1e-3))
-        s = p.sum()
-        if s <= 0:
+        lp = lp / max(temp, 1e-3)                   # temperature = division in log space
+        w = sample_sorted(lp, top_p, rng)           # sort -> exp(log) -> nucleus -> sample
+        if w is None:
             break
-        p /= s
-
-        if top_p < 1.0:
-            o = np.argsort(-p)
-            keep = o[:int(np.searchsorted(np.cumsum(p[o]), top_p)) + 1]
-            q = np.zeros_like(p)
-            q[keep] = p[keep]
-            p = q / q.sum()
-
-        w = int(rng.choice(V, p=p))
         if w == END:
             ph = pending_hard()
             if ph and remaining > 1:                # don't stop before the requested keywords appear
@@ -1043,8 +1242,10 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
     return out
 
 
-def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False, obey=None):
-    """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless)."""
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False,
+           obey=None, bits=None):
+    """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless).
+    bits: anchor vector held for the whole conversation (None = derive from this prompt)."""
     ids_ = encode(text)
     context, topic = None, ids_
     if turns and window > 0:
@@ -1054,12 +1255,14 @@ def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0
         # previous question's content words for retrieval, the context vector and copy-boosting.
         if sum(1 for t in ids_ if t >= NS and CONTENT[t]) < 3:
             topic = list(turns[-1][0]) + list(ids_)
+    if bits is None:
+        bits = bit_vector(text, S["plate"].n_bits)
     near = S["retr"].top(topic)
     boost = S["retr"].boost(near)
     obey = OBEY if obey is None else obey
     kws = extract_keywords(text, S["retr"].idf) if obey > 0 else None
     gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic,
-                   keywords=kws, obey=obey)
+                   keywords=kws, obey=obey, bits=bits)
     out = (detok(gen), [i for i, _ in near])
     return out + (gen, ids_) if return_ids else out
 
@@ -1109,15 +1312,20 @@ def train_model():
     del full
 
     n_nodes = 320 if FAST else 896
-    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector; "
+    log(f"Terafold anchors: {BITS} one-bit channels ({N_SEM} semantic + {BITS - N_SEM} signature) "
+        f"-> 2^{BITS} = {2 ** BITS:,} joint patterns")
+    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector + anchor bits; "
         f"driving over ~{PLATE_TOK:,} tokens")
-    plate = Plate(n_nodes, code_mat, seed=3)
+    plate = Plate(n_nodes, code_mat, seed=3, n_bits=BITS)
     order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
-    sub, smask, sctx = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
-                                  code_mat, limit=PLATE_TOK)
+    sub, smask, sctx, sbits = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
+                                         code_mat, limit=PLATE_TOK)
     tr_idx = np.where(smask[:-1])[0]
+    frac = (sbits[:-1][tr_idx][:, :N_SEM] > 0).mean(0)
+    log("   semantic bit rates on the plate sample: " +
+        ", ".join(f"{SEM_NAMES[j]} {frac[j]:.2f}" for j in range(N_SEM)))
 
-    F_all = plate.feats(sub[:-1])
+    F_all = plate.feats(sub[:-1], sbits[:-1])
     Ftr = np.concatenate([F_all[tr_idx], sctx[:-1][tr_idx]], axis=1)
     ytr = sub[tr_idx + 1]
     del F_all, sctx
@@ -1125,16 +1333,17 @@ def train_model():
     Ftr -= mu
     Ftr /= sd
 
-    def feats_ctx(seq, ctx, idx):
-        return (np.concatenate([plate.feats(seq[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
+    def feats_ctx(seq, ctx, bits, idx):
+        return (np.concatenate([plate.feats(seq[:-1], bits[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
 
     lim = 3500 if FAST else 6000
-    _, _, vctx = stream_ctx(*DATA["val"], code_mat, limit=lim)
-    _, _, tctx = stream_ctx(*DATA["test"], code_mat, limit=lim)
-    Fva, Fte = feats_ctx(vs, vctx, v_idx), feats_ctx(ts, tctx, t_idx)
+    _, _, vctx, vbits = stream_ctx(*DATA["val"], code_mat, limit=lim)
+    _, _, tctx, tbits = stream_ctx(*DATA["test"], code_mat, limit=lim)
+    Fva, Fte = feats_ctx(vs, vctx, vbits, v_idx), feats_ctx(ts, tctx, tbits, t_idx)
     yva, yte = vs[v_idx + 1], ts[t_idx + 1]
+    vb_rows, tb_rows = vbits[:-1][v_idx], tbits[:-1][t_idx]
 
-    log("Training digital head (response tokens only, conditioned on the instruction)")
+    log("Training digital head (response tokens only, conditioned on the instruction and the anchor bits)")
     head = Head(Ftr.shape[1], 256 if FAST else 512)
     head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
     del Ftr
@@ -1147,48 +1356,60 @@ def train_model():
         if v < best_b:
             best_a, best_b = float(a), v
 
+    log("Recompiling the blend weight per semantic bit (alpha_tab)")
+    alpha_tab = fit_alpha_table(Pn_va, Pt_va, yva, vb_rows, best_a)
+    for j in range(N_SEM):
+        log(f"   {SEM_NAMES[j]:<11} a(off)={alpha_tab[j, 0]:.2f}  a(on)={alpha_tab[j, 1]:.2f}")
+
     ppl = {
         "4-gram": ppl_of(Pt_te, yte),
         "plate+head": ppl_of(Pn_te, yte),
         f"log-blend (a={best_a:.2f})": ppl_of(log_blend(Pn_te, Pt_te, best_a), yte),
+        "log-blend (per-bit a)": ppl_of(log_blend(Pn_te, Pt_te, alpha_rows(alpha_tab, tb_rows)), yte),
     }
     log("Held-out response perplexity (per BPE token):")
     for k, v in ppl.items():
-        log(f"   {k:<20} {v:8.1f}")
+        log(f"   {k:<22} {v:8.1f}")
     del Pn_va, Pn_te, Pt_va, Pt_te
 
-    S = dict(plate=plate, head=head, mu=mu, sd=sd, ng=ng, a=best_a, retr=retr,
-             temp=0.65, top_p=1.9, rep=1.25, beta=4.0, gamma=0.0)
+    S = dict(plate=plate, head=head, mu=mu, sd=sd, ng=ng, a=best_a, alpha_tab=alpha_tab, K=BITS, retr=retr,
+             temp=0.65, top_p=0.9, rep=1.25, beta=4.0, gamma=0.0)
 
     log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
     te_ins, te_resp = DATA["test"]
     nev = 25 if FAST else 60
     gen_len = 50
     res = {}
-    configs = [   # (name, mode, retrieval beta, copy-from-instruction gamma)
-        ("4-gram only", "trigram", 0.0, 0.0),
-        ("log-blend", "blend", 0.0, 0.0),
-        ("blend + retr b=3", "blend", 3.0, 0.0),
-        ("blend + retr b=6", "blend", 6.0, 0.0),
-        ("blend + copy g=1.5", "blend", 0.0, 1.5),
-        ("blend + retr b=3 + copy g=1.5", "blend", 3.0, 1.5),
-        ("blend + retr b=3 + copy g=3", "blend", 3.0, 3.0),
-        ("blend + retr b=6 + copy g=3", "blend", 6.0, 3.0),
+    # (name, mode, retrieval beta, copy-from-instruction gamma, forced bit 0: None = auto from the prompt)
+    configs = [
+        ("4-gram only", "trigram", 0.0, 0.0, None),
+        ("log-blend", "blend", 0.0, 0.0, None),
+        ("blend + retr b=3", "blend", 3.0, 0.0, None),
+        ("blend + retr b=6", "blend", 6.0, 0.0, None),
+        ("blend + copy g=1.5", "blend", 0.0, 1.5, None),
+        ("blend + retr b=3 + copy g=1.5", "blend", 3.0, 1.5, None),
+        ("blend + retr b=3 + copy g=3", "blend", 3.0, 3.0, None),
+        ("blend + retr b=6 + copy g=3", "blend", 6.0, 3.0, None),
+        # diagnostics: force the constraint bit on every prompt (not eligible as the default)
+        ("[force b0=1] retr b=3 + copy g=1.5", "blend", 3.0, 1.5, 1.0),
+        ("[force b0=0] retr b=3 + copy g=1.5", "blend", 3.0, 1.5, -1.0),
     ]
     cfg = {}
-    for name, mode, beta, gamma in configs:
+    for name, mode, beta, gamma, forced in configs:
         sc = []
         for i in range(nev):
             bst = retr.boost(retr.top(te_ins[i]))
-            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma)
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma,
+                         force0=forced)
             sc.append(f1_content(g, te_resp[i]))
         res[name] = float(np.mean(sc))
-        cfg[name] = (mode, beta, gamma)
-        log(f"   {name:<32} F1 {res[name]:.3f}")
+        cfg[name] = (mode, beta, gamma, forced)
+        log(f"   {name:<38} F1 {res[name]:.3f}")
 
-    best = max((n for n in res if cfg[n][0] == "blend"), key=lambda n: res[n])
+    best = max((n for n in res if cfg[n][0] == "blend" and cfg[n][3] is None), key=lambda n: res[n])
     S["beta"], S["gamma"] = cfg[best][1], cfg[best][2]
-    log(f"   chosen: '{best}'  (retrieval beta={S['beta']}, copy gamma={S['gamma']})")
+    log(f"   chosen: '{best}'  (retrieval beta={S['beta']}, copy gamma={S['gamma']}; "
+        f"generate() rescales them by the anchor bits)")
 
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
@@ -1196,7 +1417,7 @@ def train_model():
     log(f"Saved tuned model to {MODEL_PATH} ({os.path.getsize(MODEL_PATH) / 1e6:.0f} MB)")
 
     fig, ax = plt.subplots(1, 2, figsize=(13, 4.6))
-    ax[0].barh(list(ppl), list(ppl.values()), color=["#888", "#2a7", "#37c"])
+    ax[0].barh(list(ppl), list(ppl.values()), color=["#888", "#2a7", "#37c", "#a3c"])
     ax[0].invert_yaxis()
     ax[0].set_xlabel("Held-out response perplexity per BPE token (lower is better)")
     ax[0].set_title("Language modelling (response tokens only)")
@@ -1206,7 +1427,7 @@ def train_model():
     ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
     ax[1].set_title("Instruction alignment (F1 vs reference)")
     plt.tight_layout()
-    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_aligned.png"), dpi=140)
+    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_terafold.png"), dpi=140)
     return S
 
 
@@ -1215,9 +1436,12 @@ def chat(S):
     st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
               gamma=S["gamma"], ctx=CTX_TOK, obey=OBEY)
     show = False
+    anchor = None       # B in {+1,-1}^K: fixed by the FIRST message of a conversation, then held (like t0)
+    pending0 = None     # /anchor 1|0 given before the first message
     turns = []          # [(user_ids, bot_ids)] - the conversation so far (trimmed by the window when used)
-    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /obey X /ctx N /clear /window /show /tok <text> /quit")
-    print(f"Settings: {st}  (len and ctx are in BPE tokens)")
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /obey X /ctx N "
+          "/anchor 1|0|auto /bits /clear /window /show /tok <text> /quit")
+    print(f"Settings: {st}  (len and ctx are in BPE tokens)  |  anchors: {S['plate'].n_bits} one-bit channels")
     while True:
         try:
             line = input("\nyou> ").strip()
@@ -1237,7 +1461,27 @@ def chat(S):
                     continue
                 elif cmd == "clear":
                     turns.clear()
-                    print("conversation cleared")
+                    anchor, pending0 = None, None
+                    print("conversation cleared (anchor bits will be re-derived from the next message)")
+                    continue
+                elif cmd == "bits":
+                    print("anchor bits: not set yet" if anchor is None else bits_summary(anchor))
+                    continue
+                elif cmd == "anchor":
+                    a = arg.strip().lower()
+                    if a in ("1", "0"):
+                        v = 1.0 if a == "1" else -1.0
+                        if anchor is None:
+                            pending0 = v
+                        else:
+                            anchor = anchor.copy()
+                            anchor[0] = v
+                        print(f"constraint bit set to {a}")
+                    elif a == "auto":
+                        anchor, pending0 = None, None
+                        print("anchor bits will be re-derived from the next message")
+                    else:
+                        print("Use /anchor 1, /anchor 0 or /anchor auto.")
                     continue
                 elif cmd == "window":
                     ctx_, k = build_window(turns, 0, st["n"], st["ctx"]) if st["ctx"] > 0 else ([], 0)
@@ -1264,9 +1508,14 @@ def chat(S):
             except ValueError:
                 print("Bad value.")
             continue
+        if anchor is None:                         # t0: the first message designates the invariant bits
+            anchor = bit_vector(line, S["plate"].n_bits)
+            if pending0 is not None:
+                anchor[0] = pending0
+            print(f"  [anchor bits held for this conversation - {bits_summary(anchor)}]")
         out, near, gen, pids = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"],
                                       st["beta"], st["gamma"], turns=turns, window=st["ctx"], return_ids=True,
-                                      obey=st["obey"])
+                                      obey=st["obey"], bits=anchor)
         if st["ctx"] > 0:
             turns.append((pids, gen))
             del turns[:-200]                       # hard cap on stored turns; the window trims further
@@ -1277,7 +1526,7 @@ def chat(S):
 
 
 def main():
-    global DATA
+    global DATA, BITS
     if LOAD:
         with open(MODEL_PATH, "rb") as f:
             hdr = pickle.load(f)
@@ -1285,6 +1534,7 @@ def main():
             log(f"Found saved model {os.path.basename(MODEL_PATH)} (BPE vocab {V}) - loading it. "
                 f"It was trained on whatever data existed then; add --retrain to train on the new dataset.")
             S = pickle.load(f)
+        BITS = S["K"]                              # the loaded model fixes the number of anchors
     else:
         DATA = prepare_data()
         S = train_model()
