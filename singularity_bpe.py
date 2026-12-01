@@ -9,45 +9,33 @@ Usage
   python singularity_bpe_terafold.py a.jsonl b.json folder/    # several files or a folder
   python singularity_bpe_terafold.py --prompt "Explain gravity."
 
-Terafold anchor bits (new)
+Terafold anchor bits
   Instead of ONE anchor bit b0, every conversation carries a vector of K one-bit representations
   B in {+1,-1}^K (default K = 40, so 2^40 = 1,099,511,627,776 ~ 1.1 tera joint patterns), derived once
   from the first prompt (t0) and held fixed for the whole conversation:
     * bits 0..7  : SEMANTIC predicates  constraint | question | code | list | math | creative | short | explain
                    (these gate generation: copy / retrieval / keyword-obedience / repetition / temperature)
     * bits 8..K-1: SIGNATURE bits - a SimHash of the prompt's content words, one bit per random hyperplane.
-                   Similar prompts share most signature bits, so B is a compact, non-decaying fingerprint
-                   of "what this conversation is about".
-  B is injected into the reservoir on EVERY step (Wb @ B, one input channel per bit) and appended to the
-  head's instruction-context vector, so the probabilities are conditioned on it at every response position.
-  The log-blend weight (plate vs 4-gram) is also recompiled per semantic bit: a small table
+  B is injected into the reservoir on EVERY step (Wb @ B) and appended to the head's instruction-context
+  vector. The log-blend weight (plate vs 4-gram) is recompiled per semantic bit: a small table
   alpha_tab[bit, state] is fitted on held-out data and averaged over the active bits at generation time.
-  The model file name changed (…_terafold.pkl) because feature dimensions changed; the token cache is reused.
 
-Large-data pipeline (built for ~500 MB inputs)
-  * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
-    Understands Alpaca-style (instruction/input/output) and chat-style (conversations / messages,
-    ShareGPT + OpenAI roles) records.
-  * Two passes: (1) reservoir-sample ~30k examples to LEARN the byte-level BPE merges,
+Large-data pipeline
+  * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally.
+  * Two passes: (1) reservoir-sample examples to LEARN the byte-level BPE merges,
     (2) stream every example through the tokenizer in PARALLEL worker processes.
-  * Tokenised data is CACHED to singularity_tokens_<hash>.npz, so re-runs skip the slow step
-    (use --retokenize to force it).
-  * Memory caps for the heavy stages (see flags) so the 4-gram LM / PPMI don't need the whole corpus.
+  * Tokenised data is CACHED to singularity_tokens_<hash>.npz (use --retokenize to force it).
 
 Flags
   --bits K             number of one-bit anchors (default 40, min 8, max 264). First 8 are semantic.
   --max-examples N     random subset of N examples (reservoir sampled); 0 = use everything
-  --vocab N            BPE vocab size (default 4096; 8192 is good for 500 MB)
+  --vocab N            BPE vocab size (default 4096; max 32000 because token ids are stored as int16)
   --workers N          tokenizer processes (default: min(8, CPUs))
   --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
   --plate-tokens N     tokens that drive the reservoir (default 250,000)
-  --obey X             keyword obedience strength (default 1.0; 0 = off). Keywords in the prompt are tracked and
-                       boosted during generation; ones you ask for explicitly ("quoted", 'include X, Y',
-                       'mention X', 'keywords: X') are GUARANTEED to appear in the reply
-  --ctx N              chat context window in BPE tokens (default 512): earlier turns + prompt + reply must fit;
-                       the oldest turns are dropped first. 0 = no memory (every question stands alone)
+  --obey X             keyword obedience strength (default 1.0; 0 = off)
+  --ctx N              chat context window in BPE tokens (default 512; 0 = no memory)
   --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
-Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
 """
 import os
 import re
@@ -84,18 +72,18 @@ def flag(name, default=None):
 
 
 PROMPT = flag("--prompt")
-GEN_LEN = int(flag("--len", 100))
-MAX_EX = int(flag("--max-examples", 8000 if FAST else 0))
-PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
-VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
+GEN_LEN = int(flag("--len", 1000))
+MAX_EX = int(flag("--max-examples", 0 if FAST else 50000))
+PLATE_TOK = int(flag("--plate-tokens", 5000 if FAST else 250000))
+VOCAB_SIZE = max(300, min(32000, int(flag("--vocab", 1000 if FAST else 4096))))   # int16 ids
 WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
-NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
-CTX_TOK = int(flag("--ctx", 512))
+NGRAM_TOK = int(flag("--ngram-tokens", 5000 if FAST else 30_000_000))
+CTX_TOK = int(flag("--ctx", 128 if FAST else 512))
 OBEY = float(flag("--obey", 1.0))
 N_SEM = 8                                            # semantic bits come first
-BITS = max(N_SEM, min(8 * 33, int(flag("--bits", 40))))   # signature bits <= 256
-PPMI_TOK = 20_000_000
-BPE_SAMPLE = 30000
+BITS = max(N_SEM, min(N_SEM + 256, int(flag("--bits", 40))))   # signature bits <= 256
+PPMI_TOK = 20_000 if FAST else 1_000_000
+BPE_SAMPLE = 3000 if FAST else 30000
 VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers",
                "--ngram-tokens", "--ctx", "--obey", "--bits")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
@@ -104,7 +92,7 @@ ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
 # Special tokens occupy ids 0..4; raw bytes occupy NS..NS+255; learned merges follow.
 SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
-NS = len(SPECIAL)
+NS = 8
 N_BYTES = 256
 MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_terafold.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
@@ -576,10 +564,10 @@ def prepare_data():
 
 
 def stream_of(ins, resp, limit=None, return_mask=False):
-    """Builds token stream and optional boolean mask where True = response token to predict."""
+    """Builds token stream and optional boolean mask where True = position whose NEXT token is a response token."""
     out, masks, n = [], [], 0
     for a, b in zip(ins, resp):
-        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int16)
         out.append(seq)
         if return_mask:
             m = np.zeros(len(seq), dtype=bool)
@@ -605,19 +593,29 @@ def softmax(z):
 
 
 def build_ppmi_embeddings(ids, dim=96, window=4):
-    """PPMI + SVD token embeddings so related tokens drive similar reservoir trajectories."""
+    """PPMI + (randomised) SVD token embeddings so related tokens drive similar reservoir trajectories."""
     log(f"Building {dim}-d PPMI semantic token codes from {len(ids):,} tokens...")
+    ids = ids.astype(np.int64)
     C = np.zeros((V, V), dtype=np.float32)
+    flat = C.reshape(-1)                                    # view
     for shift in range(1, window + 1):
         w = 1.0 / shift
-        C += w * np.bincount(ids[:-shift] * V + ids[shift:], minlength=V * V).reshape(V, V).astype(np.float32)
-        C += w * np.bincount(ids[shift:] * V + ids[:-shift], minlength=V * V).reshape(V, V).astype(np.float32)
-    total = C.sum() + 1e-9
-    row_sum = C.sum(axis=1, keepdims=True) + 1e-9
-    col_sum = C.sum(axis=0, keepdims=True) + 1e-9
-    pmi = np.log(np.maximum((C * total) / (row_sum * col_sum), 1.0))
-    del C
-    U, S, _ = np.linalg.svd(pmi, full_matrices=False)
+        u, c = np.unique(ids[:-shift] * V + ids[shift:], return_counts=True)
+        flat[u] += (w * c).astype(np.float32)
+    C += C.T                                                # symmetric window
+    total = float(C.sum(dtype=np.float64)) + 1e-9
+    row_sum = C.sum(axis=1, keepdims=True, dtype=np.float64).astype(np.float32) + 1e-9
+    col_sum = C.sum(axis=0, keepdims=True, dtype=np.float64).astype(np.float32) + 1e-9
+    pmi = np.log(np.maximum((C * total) / (row_sum * col_sum), 1.0)).astype(np.float32)
+    del C, flat
+    # randomised SVD (cheap for any V; pmi is V x V)
+    k = min(dim + 10, V)
+    Q, _ = np.linalg.qr(pmi @ np.random.default_rng(0).normal(size=(V, k)).astype(np.float32))
+    for _ in range(2):
+        Q, _ = np.linalg.qr(pmi.T @ Q)
+        Q, _ = np.linalg.qr(pmi @ Q)
+    Ub, S, _ = np.linalg.svd(Q.T @ pmi, full_matrices=False)
+    U = Q @ Ub
     emb = U[:, :dim] * np.sqrt(S[:dim])
     norms = np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6
     emb = (emb / norms) * np.sqrt(dim)
@@ -629,9 +627,9 @@ class NGram4:
 
     def __init__(self, ids, k2=4.0, k3=8.0, k4=12.0, prune_over=20_000_000):
         self.k2, self.k3, self.k4 = k2, k3, k4
-        ids = ids.astype(np.int64)
-        u = np.bincount(ids, minlength=V).astype(np.float64) + 0.5
-        self.uni = u / u.sum()
+        ids = ids.astype(np.int64)                           # int64: V^4 overflows int16/int32
+        cnt = np.bincount(ids, minlength=V).astype(np.float64) + 0.01
+        self.uni = cnt / cnt.sum()
         self.keys2, self.c2 = np.unique(ids[:-1] * V + ids[1:], return_counts=True)
         self.keys3, self.c3 = np.unique((ids[:-2] * V + ids[1:-1]) * V + ids[2:], return_counts=True)
         self.keys4, self.c4 = np.unique(((ids[:-3] * V + ids[1:-2]) * V + ids[2:-1]) * V + ids[3:],
@@ -648,6 +646,8 @@ class NGram4:
 
     def _mix(self, base, words, counts, k):
         tot = counts.sum()
+        if tot <= 0:
+            return base
         a = tot / (tot + k)
         q = (1.0 - a) * base
         q[words] += a * counts / tot
@@ -656,16 +656,13 @@ class NGram4:
     def probs(self, w0, w1, w2):
         q = self.uni
         w, c = self._slice(self.keys2, self.c2, int(w2))
-        if len(w):
-            q = self._mix(q, w, c, self.k2)
+        q = self._mix(q, w, c, self.k2)
         ctx2 = int(w1) * V + int(w2)
         w, c = self._slice(self.keys3, self.c3, ctx2)
-        if len(w):
-            q = self._mix(q, w, c, self.k3)
+        q = self._mix(q, w, c, self.k3)
         ctx3 = (int(w0) * V + int(w1)) * V + int(w2)
         w, c = self._slice(self.keys4, self.c4, ctx3)
-        if len(w):
-            q = self._mix(q, w, c, self.k4)
+        q = self._mix(q, w, c, self.k4)
         return q
 
     def matrix(self, seq, indices):
@@ -697,31 +694,38 @@ class Plate:
         self.Win = (r.normal(size=(n, n_ch)) * (in_scale / np.sqrt(n_ch))).astype(np.float32)
         self.bias = (r.uniform(-0.2, 0.2, size=n)).astype(np.float32)
         self.Wb = (r.normal(size=(n, n_bits)) * (0.8 / np.sqrt(n_bits))).astype(np.float32)
+        self.inp = (code_mat @ self.Win.T).astype(np.float32)      # (V, n): per-token input drive, precomputed
         self.n, self.noise, self.n_bits = n, noise, n_bits
 
     def step(self, x, w, pb=0.0):
         """pb = Wb @ B, precomputed once per conversation / example (the bit never changes)."""
-        pre = self.W @ x + self.Win @ self.code[w] + self.bias + pb
-        return (1.0 - self.leak) * x + self.leak * np.tanh(pre)
+        pre = self.W @ x + self.inp[w] + self.bias + pb
+        return ((1.0 - self.leak) * x + self.leak * np.tanh(pre)).astype(np.float32)
 
     def readout(self, x, w):
         return np.concatenate([x, x * x, self.code[w]])
 
-    def feats(self, seq, bits):
-        """bits: (len(seq), K) per-token anchor vectors (constant within an example)."""
+    def feats(self, seq, bits, keep=None):
+        """bits: (len(seq), K) per-token anchor vectors (constant within an example).
+        keep: optional sorted index array - only those rows are returned (saves a lot of memory)."""
         x = np.zeros(self.n, np.float32)
         d_code = self.code.shape[1]
-        F = np.zeros((len(seq), 2 * self.n + d_code), np.float32)
+        keep = np.arange(len(seq)) if keep is None else np.asarray(keep)
+        pos = -np.ones(len(seq), np.int64)
+        pos[keep] = np.arange(len(keep))
+        F = np.zeros((len(keep), 2 * self.n + d_code), np.float32)
         prev, pb = None, 0.0
         for t in range(len(seq)):
             b = bits[t]
             if prev is None or not np.array_equal(b, prev):
                 pb, prev = self.Wb @ b, b
             x = self.step(x, seq[t], pb)
-            xn = x + self.noise * 0.25 * rng.normal(size=self.n).astype(np.float32)
-            F[t, :self.n] = xn
-            F[t, self.n:2 * self.n] = xn * xn
-        F[:, 2 * self.n:] = self.code[seq]
+            p = pos[t]
+            if p >= 0:
+                xn = x + self.noise * rng.normal(size=self.n).astype(np.float32)
+                F[p, :self.n] = xn
+                F[p, self.n:2 * self.n] = xn * xn
+                F[p, 2 * self.n:] = self.code[seq[t]]
         return F
 
 
@@ -789,7 +793,8 @@ class Head:
 
 
 def ppl_of(P, y):
-    return float(np.exp(-np.log(P[np.arange(len(y)), y] + 1e-12).mean()))
+    """Perplexity of the rows of P (N x V probabilities) on targets y."""
+    return float(np.exp(-np.mean(np.log(P[np.arange(len(y)), y] + 1e-12))))
 
 
 class Retriever:
@@ -805,12 +810,12 @@ class Retriever:
         self.resp_flat = np.concatenate(resp_list).astype(np.int32)
         self.resp_off = np.concatenate([[0], np.cumsum(rl)])
         ex = np.repeat(np.arange(N), lens)
-        pairs = np.unique(self.ins_flat.astype(np.int64) * N + ex)
+        pairs = np.unique(self.ins_flat.astype(np.int64) * N + ex)      # int64: avoids overflow
         del ex
         w, self.ex = pairs // N, (pairs % N).astype(np.int32)
         self.starts = np.searchsorted(w, np.arange(V + 1))
-        df = np.diff(self.starts).astype(np.float64)
-        self.idf = np.log((N + 1) / (df + 1))
+        df = np.diff(self.starts).astype(np.float32)                    # float32: float16 overflows at 65k
+        self.idf = np.log((N + 1) / (df + 1)).astype(np.float32)
         self.ilen, self.N = lens, N
 
     def ins_of(self, i):
@@ -834,8 +839,8 @@ class Retriever:
 
     def boost(self, scored_idxs):
         if not scored_idxs:
-            return np.zeros(V)
-        c = np.zeros(V, dtype=np.float64)
+            return np.zeros(V, np.float32)
+        c = np.zeros(V, dtype=np.float32)
         for idx, score in scored_idxs:
             np.add.at(c, self.resp_of(idx), score)
         b = c * np.maximum(self.idf, 0)
@@ -977,7 +982,7 @@ def bits_summary(B):
 def alpha_rows(tab, brows):
     """Per-row blend weight: mean over the semantic bits of alpha_tab[bit, state]."""
     st = (brows[:, :N_SEM] > 0).astype(int)
-    return tab[np.arange(N_SEM)[None, :], st].mean(1)
+    return tab[np.arange(N_SEM)[None, :], st].astype(np.float32).mean(1)
 
 
 def alpha_for(S, B):
@@ -991,7 +996,7 @@ def fit_alpha_table(Pn, Pt, y, brows, a0, grid=None, min_n=50, prior=300, cap=15
     """Recompile the plate/4-gram blend per semantic bit state. Each (bit, state) gets the blend weight
     that minimises held-out perplexity on the tokens where that state holds, shrunk toward the global a0."""
     grid = np.linspace(0, 1, 11) if grid is None else grid
-    tab = np.full((N_SEM, 2), a0, dtype=np.float64)
+    tab = np.full((N_SEM, 2), a0, dtype=np.float32)
     lpn, lpt = np.log(Pn + 1e-12), np.log(Pt + 1e-12)
     r = np.random.default_rng(0)
     for j in range(N_SEM):
@@ -1003,7 +1008,8 @@ def fit_alpha_table(Pn, Pt, y, brows, a0, grid=None, min_n=50, prior=300, cap=15
                 idx = r.choice(idx, cap, replace=False)
             best, ba = 1e9, a0
             for a in grid:
-                v = ppl_of(softmax(a * lpn[idx] + (1.0 - a) * lpt[idx]), y[idx])
+                lb = log_softmax(a * lpn[idx] + (1.0 - a) * lpt[idx])
+                v = -float(np.mean(lb[np.arange(len(idx)), y[idx]]))
                 if v < best:
                     best, ba = v, float(a)
             n = len(idx)
@@ -1016,7 +1022,7 @@ def stream_ctx(ins, resp, code, limit=None):
     (mean semantic code + the K anchor bits) and the (len, K) anchor-bit matrix that drives the reservoir."""
     seqs, masks, ctxs, bitl, n = [], [], [], [], 0
     for a, b in zip(ins, resp):
-        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int16)
         m = np.zeros(len(seq), dtype=bool)
         m[1 + len(a):-1] = True
         B = bit_vector(detok([int(t) for t in a]))
@@ -1036,7 +1042,7 @@ def stream_ctx(ins, resp, code, limit=None):
 def log_blend(pn, pt, alpha):
     """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate).
     alpha may be a scalar or one weight per row."""
-    alpha = np.asarray(alpha, dtype=np.float64)
+    alpha = np.asarray(alpha, dtype=np.float32)
     if alpha.ndim == 1:
         alpha = alpha[:, None]
     logp = alpha * np.log(pn + 1e-12) + (1.0 - alpha) * np.log(pt + 1e-12)
@@ -1134,6 +1140,7 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
         temp = temp * 1.1
     if sem[3]:
         min_len = max(min_len, 16)
+    log_rep = float(np.log(max(rep, 1.0)))
 
     pb = plate.Wb @ bits                             # the invariant bits' constant drive
     hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
@@ -1145,25 +1152,21 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
     copy_ids = sorted({int(t) for t in topic if t >= NS and CONTENT[t]})
     used = Counter()
     out = []
-    seen_bigrams = set()
+    seen_bigrams = {}                               # previous token -> set of tokens that already followed it
     kws = list(keywords) if (keywords and obey > 0) else []
     kw_done = [False] * len(kws)
-    out_bytes = bytearray(b" ")
     queue = []                                      # tokens being force-emitted
 
     def emit(w):
         nonlocal x
-        seen_bigrams.add((hist[-1], w))
+        seen_bigrams.setdefault(hist[-1], set()).add(w)
         used[w] += 1
         out.append(w)
         hist.append(w)
-        out_bytes.extend(bpe.tok_bytes[w].lower())
         x = plate.step(x, w, pb)
-        if kws:
-            tail = bytes(out_bytes[-200:])
-            for i, (k, txt, _h) in enumerate(kws):
-                if not kw_done[i] and (b" " + txt.encode("utf-8")) in tail:
-                    kw_done[i] = True
+        for i, (k, _t, _h) in enumerate(kws):       # mark a keyword as said once its tokens just appeared
+            if not kw_done[i] and len(hist) >= len(k) and hist[-len(k):] == list(k):
+                kw_done[i] = True
 
     def pending_hard():
         return [i for i, (_k, _t, h) in enumerate(kws) if h and not kw_done[i]]
@@ -1183,17 +1186,29 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
         if mode == "trigram":
             lp = lpt.copy()
         else:
-            xn = x + plate.noise * 0.25 * rng.normal(size=plate.n).astype(np.float32)
-            f = (np.concatenate([plate.readout(xn, hist[-1]), ctx]) - mu) / sd
-            lpn = log_softmax(head.logits(f[None, :]))[0].astype(np.float64)
-            # product of experts, kept in log space: a*log(pn) + (1-a)*log(pt)
-            lp = lpn.copy() if mode == "plate" else a * lpn + (1.0 - a) * lpt
-
+            xn = x + plate.noise * 0.25 * rng.normal(size=len(x)).astype(np.float32)
+            f = np.concatenate([plate.readout(xn, hist[-1]), ctx])
+            f = (f - mu) / sd                       # same standardisation as in training
+            lpn = log_softmax(head.logits(f[None, :].astype(np.float32)))[0]
+            if mode == "plate":
+                lp = lpn.astype(np.float64)
+            else:
+                # product of experts, kept in log space: a*log(pn) + (1-a)*log(pt)
+                lp = a * lpn + (1.0 - a) * lpt
         lp[[UNK, USER, BOT, PAD]] = -np.inf
         if len(out) < min_len:
             lp[END] = -np.inf
         if hist[-1] in PUNCT_IDS:
             lp[PUNCT_IDS] = -np.inf
+
+        # repetition control (log-space penalties)
+        if log_rep > 0:
+            for w_, c_ in used.items():
+                if w_ != END:
+                    lp[w_] -= log_rep * min(c_, 4) * (0.5 if CONTENT[w_] else 0.15)
+            nxt = seen_bigrams.get(hist[-1])
+            if nxt:
+                lp[list(nxt)] -= 2.0 * log_rep
 
         # every multiplicative boost / penalty becomes an additive log term
         if beta > 0 and boost is not None:
@@ -1204,24 +1219,13 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, m
             for w in copy_ids:
                 lp[w] += np.log1p(gamma / (1.0 + used[w]))
 
-        if rep > 1.0:
-            lrep = np.log(rep)
-            recent = hist[-40:]
-            for w in set(recent):
-                if w >= NS and CONTENT[w]:
-                    lp[w] -= recent.count(w) * lrep
-            prev = hist[-1]
-            for (b1, b2) in seen_bigrams:
-                if b1 == prev and b2 >= NS:
-                    lp[b2] -= 1.5 * lrep
-
         if kws:
             prog = step_i / max(n, 1)
             for i, (k, _t, hard) in enumerate(kws):
                 if len(k) > 1:                      # already inside this keyword? finish it
                     for j in range(min(len(k) - 1, len(hist)), 0, -1):
                         if hist[-j:] == list(k[:j]):
-                            lp[k[j]] += np.log1p((30.0 if hard else 8.0) * obey)
+                            lp[k[j]] += np.log1p((10.0 if hard else 8.0) * obey)
                             break
                 if not kw_done[i]:                  # not yet said: pull it in, harder as the reply goes on
                     lp[k[0]] += np.log1p((6.0 if hard else 1.5) * obey * (0.5 + prog))
@@ -1268,14 +1272,13 @@ def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0
 
 
 def f1_content(gen, ref):
-    g = {w for w in gen if CONTENT[w]}
-    r = {w for w in ref if CONTENT[w]}
-    if not g or not r:
+    """Content-token F1 between a generated id list and the reference response."""
+    g = Counter(int(t) for t in gen if t >= NS and CONTENT[t])
+    r = Counter(int(t) for t in ref if t >= NS and CONTENT[t])
+    ov = sum((g & r).values())
+    if ov == 0:
         return 0.0
-    hit = len(g & r)
-    if hit == 0:
-        return 0.0
-    p, rc = hit / len(g), hit / len(r)
+    p, rc = ov / sum(g.values()), ov / sum(r.values())
     return 2 * p * rc / (p + rc)
 
 
@@ -1307,7 +1310,7 @@ def train_model():
     log(f"Building final 4-gram LM (k={best_k}) over {len(full):,} tokens")
     ng = NGram4(full, k2=best_k * 0.5, k3=best_k, k4=best_k * 1.5)
 
-    code_dim = 64 if FAST else 96
+    code_dim = 16 if FAST else 96
     code_mat = build_ppmi_embeddings(full[:PPMI_TOK], dim=code_dim)
     del full
 
@@ -1325,27 +1328,27 @@ def train_model():
     log("   semantic bit rates on the plate sample: " +
         ", ".join(f"{SEM_NAMES[j]} {frac[j]:.2f}" for j in range(N_SEM)))
 
-    F_all = plate.feats(sub[:-1], sbits[:-1])
-    Ftr = np.concatenate([F_all[tr_idx], sctx[:-1][tr_idx]], axis=1)
-    ytr = sub[tr_idx + 1]
+    F_all = plate.feats(sub[:-1], sbits[:-1], tr_idx)       # only response rows are kept
+    Ftr = np.concatenate([F_all, sctx[:-1][tr_idx]], axis=1)
+    ytr = sub[tr_idx + 1].astype(np.int64)
     del F_all, sctx
     mu, sd = Ftr.mean(0), Ftr.std(0) + 1e-6
     Ftr -= mu
     Ftr /= sd
 
     def feats_ctx(seq, ctx, bits, idx):
-        return (np.concatenate([plate.feats(seq[:-1], bits[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
+        return (np.concatenate([plate.feats(seq[:-1], bits[:-1], idx), ctx[:-1][idx]], axis=1) - mu) / sd
 
     lim = 3500 if FAST else 6000
     _, _, vctx, vbits = stream_ctx(*DATA["val"], code_mat, limit=lim)
     _, _, tctx, tbits = stream_ctx(*DATA["test"], code_mat, limit=lim)
     Fva, Fte = feats_ctx(vs, vctx, vbits, v_idx), feats_ctx(ts, tctx, tbits, t_idx)
-    yva, yte = vs[v_idx + 1], ts[t_idx + 1]
+    yva, yte = vs[v_idx + 1].astype(np.int64), ts[t_idx + 1].astype(np.int64)
     vb_rows, tb_rows = vbits[:-1][v_idx], tbits[:-1][t_idx]
 
     log("Training digital head (response tokens only, conditioned on the instruction and the anchor bits)")
     head = Head(Ftr.shape[1], 256 if FAST else 512)
-    head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
+    head.fit(Ftr, ytr, Fva, yva, epochs=1 if FAST else 2)
     del Ftr
 
     Pn_va, Pn_te = head.probs(Fva), head.probs(Fte)
@@ -1377,7 +1380,7 @@ def train_model():
 
     log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
     te_ins, te_resp = DATA["test"]
-    nev = 25 if FAST else 60
+    nev = min(len(te_ins), 25 if FAST else 60)
     gen_len = 50
     res = {}
     # (name, mode, retrieval beta, copy-from-instruction gamma, forced bit 0: None = auto from the prompt)
