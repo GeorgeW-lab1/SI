@@ -4,7 +4,7 @@ latest Superintelligence code.
 arguments:
 
 
-parser.add_argument("dataset", nargs="*", help="local .json/.jsonl/.txt/.gz files or folders (required unless --load)")
+    parser.add_argument("dataset", nargs="*", help="local .json/.jsonl/.txt/.gz files or folders (required unless --load)")
     parser.add_argument("--max-examples", type=int, default=20000, help="max conversations used")
     parser.add_argument("--holdout", type=float, default=0.05,
                         help="fraction of conversations held out of the index for --eval-heldout")
