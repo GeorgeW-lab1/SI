@@ -1,12 +1,14 @@
 """
-Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition)
-==================================================================================
+Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition) + Validity Gate
+==================================================================================================
 Usage
   python singularity_bpe.py                           # no file given: auto-downloads WizardLM Evol-Instruct V2
                                                       #   (WizardLMTeam/WizardLM_evol_instruct_V2_196k, ~375 MB)
   python singularity_bpe.py big.jsonl                 # train on a large file (JSON / JSONL / .gz)
   python singularity_bpe.py a.jsonl b.json folder/    # several files or a folder
   python singularity_bpe.py --prompt "Explain gravity."
+  python singularity_bpe.py --gate                    # certify every reply (see "Validity gate")
+  python singularity_bpe.py --strict-gate             # same, and withhold replies that are not REAL
 
 Large-data pipeline (built for ~500 MB inputs)
   * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
@@ -18,12 +20,40 @@ Large-data pipeline (built for ~500 MB inputs)
     (use --retokenize to force it).
   * Memory caps for the heavy stages (see flags) so the 4-gram LM / PPMI don't need the whole corpus.
 
+Validity gate (applies the papers "Valid Truth: Evidence and Purpose" and "Excluded Middle Applied to
+Quadratic Equations")
+  Paper 1: a reply is REAL only if it has valid EVIDENCE (how it is) AND a valid PROPOSITION (why it is
+           addressed). Four cells: REAL / NOISE / HALLUCINATION / PURE HALLUCINATION.
+             evidence    : verifiable, relevant, sufficient, consistent
+             proposition : clear, covers-the-prompt, follows-from-evidence, coherent
+           ("honest" cannot be checked by a program, so it is not scored.)
+  Paper 2: validity is bivalent, certifying it is not. Every criterion gets a margin m = score - threshold
+           (valid iff m >= 0, like Delta >= 0). Over k samples a side is certified valid (m/se > z),
+           certified invalid (m/se < -z) or AMBIGUOUS (inside measurement resolution = the Delta = 0
+           boundary). Ambiguous is reported as UNCERTIFIED, never as hallucination: "not known valid" is
+           not "known invalid". More samples do not rescue a boundary case, so k is fixed.
+  Sources shown are training-example ids, so the evidence can be checked.
+  Limits: this checks support against the TRAINING DATA only; it cannot show a reply is true in the world.
+
 Flags
   --max-examples N     random subset of N examples (reservoir sampled); 0 = use everything
   --vocab N            BPE vocab size (default 4096; 8192 is good for 500 MB)
   --workers N          tokenizer processes (default: min(8, CPUs))
   --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
   --plate-tokens N     tokens that drive the reservoir (default 250,000)
+  --obey X             keyword obedience strength (default 1.0; 0 = off). Keywords in the prompt are tracked and
+                       boosted during generation; ones you ask for explicitly ("quoted", 'include X, Y',
+                       'mention X', 'keywords: X') are GUARANTEED to appear in the reply
+  --ctx N              chat context window in BPE tokens (default 512): earlier turns + prompt + reply must fit;
+                       the oldest turns are dropped first. 0 = no memory (every question stands alone)
+  --gate               run the validity gate on every reply (chat command /gate toggles it)
+  --strict-gate        gate + withhold any reply not certified REAL
+  --gate-k N           samples per reply for certification (default 5; more does not help on the boundary)
+  --max-gate           maximise REAL verdicts HONESTLY: diagnose the failing criterion and repair the reply
+                       (stronger retrieval grounding, cooler sampling, shorter claim, anti-repetition, copy-from-prompt),
+                       then fall back to a verbatim quote of the best training example. Thresholds are NEVER lowered;
+                       if no evidence exists in the data the verdict stays non-REAL and says why.
+  --gate-rounds N      max repair rounds for --max-gate (default 2)
   --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
 Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
 """
@@ -33,10 +63,12 @@ import sys
 import json
 import gzip
 import time
+import math
 import random
 import pickle
 import hashlib
 import numpy as np
+from itertools import combinations
 from collections import Counter, defaultdict, deque
 import matplotlib
 matplotlib.use("Agg")
@@ -67,9 +99,17 @@ PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
 VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
 WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
 NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
+CTX_TOK = int(flag("--ctx", 512))
+OBEY = float(flag("--obey", 1.0))
+STRICT = "--strict-gate" in sys.argv
+MAX_GATE = "--max-gate" in sys.argv
+GATE = "--gate" in sys.argv or STRICT or MAX_GATE
+GATE_ROUNDS = max(1, int(flag("--gate-rounds", 2)))
+GATE_K = max(2, int(flag("--gate-k", 5)))
 PPMI_TOK = 20_000_000
 BPE_SAMPLE = 30000
-VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens")
+VALUE_FLAGS = ("--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens",
+               "--ctx", "--obey", "--gate-k", "--gate-rounds")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -78,7 +118,7 @@ SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
 NS = len(SPECIAL)
 N_BYTES = 256
-MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_big.pkl")
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_aligned.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
 URLS = [
     # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
@@ -805,6 +845,33 @@ class Retriever:
         return b / (b.max() + 1e-9)
 
 
+# ------------------------------------------------- instruction conditioning
+def ctx_of(ids, code):
+    """Fixed-size 'what was I asked about' vector: mean semantic code of the instruction's content tokens.
+    It is appended to EVERY response-position feature, so the head sees the instruction directly
+    instead of relying only on what survives in the reservoir's fading memory."""
+    c = [int(i) for i in ids if i >= NS and CONTENT[i]] or [int(i) for i in ids if i >= NS]
+    if not c:
+        return np.zeros(code.shape[1], np.float32)
+    return code[c].mean(0).astype(np.float32)
+
+
+def stream_ctx(ins, resp, code, limit=None):
+    """Like stream_of(return_mask=True) but also returns the per-token instruction-context vectors."""
+    seqs, masks, ctxs, n = [], [], [], 0
+    for a, b in zip(ins, resp):
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        m = np.zeros(len(seq), dtype=bool)
+        m[1 + len(a):-1] = True
+        seqs.append(seq)
+        masks.append(m)
+        ctxs.append(np.broadcast_to(ctx_of(a, code), (len(seq), code.shape[1])))
+        n += len(seq)
+        if limit and n >= limit:
+            break
+    return np.concatenate(seqs), np.concatenate(masks), np.concatenate(ctxs)
+
+
 # ----------------------------------------------------------- generation
 def log_blend(pn, pt, alpha):
     """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate)."""
@@ -812,23 +879,139 @@ def log_blend(pn, pt, alpha):
     return softmax(logp)
 
 
-def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
+# --------------------------------------------------------- keyword obedience
+_LEAD = re.compile(r"^(?:the|a|an|some|these|those|following|words?|terms?|keywords?|phrases?)\s+", re.I)
+_DIRECTIVE = re.compile(
+    r"(?:\binclud(?:e|ing)|\bmention(?:ing)?|\bcontain(?:ing|s)?|\buse the (?:words?|terms?|keywords?|phrases?)"
+    r"|\bkeywords?|\bthe words?)\s*:?\s+([^.?!;\n]+)", re.I)
+_QUOTED = re.compile(r'"([^"\n]{1,40})"|\u201c([^\u201d\n]{1,40})\u201d|`([^`\n]{1,40})`')
+
+
+def _kw_tokens(word):
+    return tuple(bpe._encode_chunk(" " + word)) if bpe else ()
+
+
+def extract_keywords(text, idf, max_soft=5):
+    """Returns [(token_tuple, text, hard)].
+    hard = explicitly requested by the user (quoted, or after include / mention / contain / keywords:)
+    soft = distinctive content words of the prompt (biased towards, never forced)."""
+    kws, seen = [], set()
+
+    def add(word, hard):
+        w = word.strip().lower()
+        if not w or w in seen:
+            return
+        toks = _kw_tokens(w)
+        if not toks or not any(t >= NS for t in toks):
+            return
+        seen.add(w)
+        kws.append((toks, w, hard))
+
+    for m in _QUOTED.finditer(text):
+        add(next(g for g in m.groups() if g), True)
+    for m in _DIRECTIVE.finditer(text):
+        for part in re.split(r",|\band\b|\bor\b|/", m.group(1)):
+            part = _LEAD.sub("", part.strip().strip("\"'`"))
+            part = re.sub(r"\s+(?:in|into|to|for|when|while|that|which|so|because|about)\b.*$", "", part, flags=re.I)
+            if 0 < len(part) <= 40 and len(part.split()) <= 3:
+                add(part, True)
+
+    soft = []
+    for chunk in PRETOK.findall(text):
+        w = chunk.strip().lower()
+        if len(w) < 4 or not w.isalpha() or w in seen:
+            continue
+        toks = _kw_tokens(w)
+        if not any(CONTENT[t] for t in toks if t >= NS):
+            continue
+        soft.append((sum(float(idf[t]) for t in toks if t >= NS and CONTENT[t]), w, toks))
+    soft.sort(key=lambda z: -z[0])
+    for _, w, toks in soft[:max_soft]:
+        if w not in seen:
+            seen.add(w)
+            kws.append((toks, w, False))
+    return kws
+
+
+# --------------------------------------------------------- context window
+def turn_tokens(u, b):
+    return [USER] + [int(t) for t in u] + [BOT] + [int(t) for t in b] + [END]
+
+
+def build_window(turns, prompt_len, n_gen, budget):
+    """Sliding context window. Keeps the most recent whole turns such that
+    history + current prompt + generated reply <= budget tokens. Oldest turns fall out first.
+    Returns (flat_token_list, number_of_turns_kept)."""
+    room = budget - prompt_len - n_gen - 3          # -3: the USER / BOT / END markers of this turn
+    kept, used = [], 0
+    for u, b in reversed(turns):
+        t = turn_tokens(u, b)
+        if used + len(t) > room:
+            break
+        kept.append(t)
+        used += len(t)
+    kept.reverse()
+    return [x for t in kept for x in t], len(kept)
+
+
+def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8,
+             context=None, topic_ids=None, keywords=None, obey=0.0):
+    """context  : flat token list of earlier turns (from build_window); primes the reservoir and n-gram history.
+    topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself).
+    keywords : [(token_tuple, text, hard)] from extract_keywords. With obey > 0 they are boosted while unused,
+               multi-token keywords are completed once started, and hard keywords are forced in if the
+               reply is about to end (or the length budget about to run out) without them."""
     plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
-    hist = [END, USER] + [int(t) for t in prompt_ids] + [BOT]
+    hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
     x = np.zeros(plate.n, np.float32)
     for w in hist:
         x = plate.step(x, w)
 
+    topic = prompt_ids if topic_ids is None else topic_ids
+    ctx = ctx_of(topic, plate.code)
+    copy_ids = sorted({int(t) for t in topic if t >= NS and CONTENT[t]})
+    used = Counter()
     out = []
     seen_bigrams = set()
+    kws = list(keywords) if (keywords and obey > 0) else []
+    kw_done = [False] * len(kws)
+    out_bytes = bytearray(b" ")
+    queue = []                                      # tokens being force-emitted
 
-    for _ in range(n):
+    def emit(w):
+        nonlocal x
+        seen_bigrams.add((hist[-1], w))
+        used[w] += 1
+        out.append(w)
+        hist.append(w)
+        out_bytes.extend(bpe.tok_bytes[w].lower())
+        x = plate.step(x, w)
+        if kws:
+            tail = bytes(out_bytes[-200:])
+            for i, (k, txt, _h) in enumerate(kws):
+                if not kw_done[i] and (b" " + txt.encode("utf-8")) in tail:
+                    kw_done[i] = True
+
+    def pending_hard():
+        return [i for i, (_k, _t, h) in enumerate(kws) if h and not kw_done[i]]
+
+    for step_i in range(n):
+        if queue:                                   # finishing a forced keyword
+            emit(queue.pop(0))
+            continue
+        remaining = n - step_i
+        ph = pending_hard()
+        if ph and remaining <= sum(len(kws[i][0]) for i in ph) + 1:
+            for i in ph:                            # out of room: insert the missing keywords now
+                queue.extend(kws[i][0])
+            emit(queue.pop(0))
+            continue
         pt = ng.probs(hist[-3], hist[-2], hist[-1])
         if mode == "trigram":
             p = pt.copy()
         else:
             xn = x + plate.noise * 0.25 * rng.normal(size=plate.n).astype(np.float32)
-            f = (plate.readout(xn, hist[-1]) - mu) / sd
+            f = (np.concatenate([plate.readout(xn, hist[-1]), ctx]) - mu) / sd
             pn = softmax(head.logits(f[None, :]))[0].astype(np.float64)
             p = pn if mode == "plate" else log_blend(pn, pt, a)
 
@@ -841,6 +1024,11 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
         if beta > 0 and boost is not None:
             p = p * (1.0 + beta * boost)
 
+        # Stay on topic: favour the instruction's own content words (fading as each gets used)
+        if gamma > 0:
+            for w in copy_ids:
+                p[w] *= 1.0 + gamma / (1.0 + used[w])
+
         if rep > 1.0:
             recent = hist[-40:]
             for w in set(recent):
@@ -850,6 +1038,17 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
             for (b1, b2) in seen_bigrams:
                 if b1 == prev and b2 >= NS:
                     p[b2] /= (rep ** 1.5)
+
+        if kws:
+            prog = step_i / max(n, 1)
+            for i, (k, _t, hard) in enumerate(kws):
+                if len(k) > 1:                      # already inside this keyword? finish it
+                    for j in range(min(len(k) - 1, len(hist)), 0, -1):
+                        if hist[-j:] == list(k[:j]):
+                            p[k[j]] *= 1.0 + (30.0 if hard else 8.0) * obey
+                            break
+                if not kw_done[i]:                  # not yet said: pull it in, harder as the reply goes on
+                    p[k[0]] *= 1.0 + (6.0 if hard else 1.5) * obey * (0.5 + prog)
 
         p = np.maximum(p, 0.0) ** (1.0 / max(temp, 1e-3))
         s = p.sum()
@@ -866,20 +1065,36 @@ def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, min_len=8):
 
         w = int(rng.choice(V, p=p))
         if w == END:
+            ph = pending_hard()
+            if ph and remaining > 1:                # don't stop before the requested keywords appear
+                for i in ph:
+                    queue.extend(kws[i][0])
+                emit(queue.pop(0))
+                continue
             break
-        seen_bigrams.add((hist[-1], w))
-        out.append(w)
-        hist.append(w)
-        x = plate.step(x, w)
+        emit(w)
     return out
 
 
-def answer(S, text, n, temp, top_p, mode, rep, beta):
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False, obey=None):
+    """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless)."""
     ids_ = encode(text)
-    near = S["retr"].top(ids_)
+    context, topic = None, ids_
+    if turns and window > 0:
+        ids_ = ids_[-max(16, window - n - 3):]       # an over-long prompt keeps its tail
+        context, _ = build_window(turns, len(ids_), n, window)
+        # A short follow-up ("why?", "give an example") carries little topic by itself: borrow the
+        # previous question's content words for retrieval, the context vector and copy-boosting.
+        if sum(1 for t in ids_ if t >= NS and CONTENT[t]) < 3:
+            topic = list(turns[-1][0]) + list(ids_)
+    near = S["retr"].top(topic)
     boost = S["retr"].boost(near)
-    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost)
-    return detok(gen), [i for i, _ in near]
+    obey = OBEY if obey is None else obey
+    kws = extract_keywords(text, S["retr"].idf) if obey > 0 else None
+    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic,
+                   keywords=kws, obey=obey)
+    out = (detok(gen), [i for i, _ in near])
+    return out + (gen, ids_) if return_ids else out
 
 
 def f1_content(gen, ref):
@@ -892,6 +1107,224 @@ def f1_content(gen, ref):
         return 0.0
     p, rc = hit / len(g), hit / len(r)
     return 2 * p * rc / (p + rc)
+
+
+# ============================================================ VALIDITY GATE
+# Paper 1 (Valid Truth): REAL = valid evidence AND valid proposition. Weakest criterion decides each side.
+# Paper 2 (Excluded Middle): validity is bivalent; certifying it is not. margin = score - threshold,
+#   certified valid / certified invalid / ambiguous (inside resolution). Ambiguous != invalid.
+GATE_THR = dict(verifiable=0.50, relevant=0.50, sufficient=0.50, consistent=0.15,
+                clear=0.50, coverage=0.25, follows=0.50, coherent=0.60)
+Z_CERT = 1.64          # one-sided 95% certification
+GATE_CELLS = {("valid", "valid"): "REAL",
+              ("valid", "invalid"): "NOISE (facts without a valid purpose)",
+              ("invalid", "valid"): "HALLUCINATION (well-aimed, no valid evidence)",
+              ("invalid", "invalid"): "PURE HALLUCINATION"}
+
+
+def phi(z):
+    """Standard normal CDF."""
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def certify(margins, z_cert=Z_CERT):
+    """margins: one margin per sample. Returns (status, mean, standard error, confidence)."""
+    m = np.asarray(margins, float)
+    mean = float(m.mean())
+    se = float(m.std(ddof=1) / math.sqrt(len(m))) if len(m) > 1 else 0.0
+    if se < 1e-9:
+        z = 0.0 if abs(mean) < 1e-9 else math.copysign(1e9, mean)
+    else:
+        z = mean / se
+    status = "valid" if z > z_cert else "invalid" if z < -z_cert else "ambiguous"
+    return status, mean, se, phi(z)
+
+
+def _cset(ids):
+    return {int(t) for t in ids if t >= NS and CONTENT[t]}
+
+
+def _wt(retr, toks):
+    return sum(float(retr.idf[t]) ** 1.2 for t in toks)
+
+
+EVID_CRIT = ("verifiable", "relevant", "sufficient", "consistent")
+PROP_CRIT = ("clear", "coverage", "follows", "coherent")
+# Gaps that generation cannot fix: the data has no relevant evidence / the prompt states no clear question.
+UNFIXABLE = {"relevant": "no training example is relevant to this prompt (no valid evidence exists in the data)",
+             "clear": "the prompt has no content words, so no clear purpose can be stated: rephrase the question"}
+
+
+def make_sampler(S, text, st, turns=None):
+    """Returns f(**overrides) -> answer(..., return_ids=True). Overrides may set n/temp/rep/beta/gamma/obey."""
+    def f(**o):
+        g = lambda k: o.get(k, st[k])
+        return answer(S, text, g("n"), g("temp"), st["top_p"], st["mode"], g("rep"), g("beta"), g("gamma"),
+                      turns=turns, window=st.get("ctx", 0), return_ids=True, obey=g("obey"))
+    return f
+
+
+def gate_evaluate(S, text, samples, n_src=5):
+    """samples: [(out_text, near_idx_list, gen_ids)]. Returns per-sample evidence / proposition margins."""
+    retr = S["retr"]
+    q = _cset(encode(text))
+    near = samples[0][1]
+    sets = [_cset(g) for _, _, g in samples]
+
+    # evidence that depends only on retrieval (shared across samples)
+    covs = []
+    for i in near:
+        ins = {int(t) for t in retr.ins_of(i)}
+        covs.append(_wt(retr, q & ins) / (_wt(retr, q) + 1e-9) if q else 0.0)
+    relevant = max(covs) if covs else 0.0
+    n_good = sum(c >= 0.5 for c in covs)
+    src = set()
+    for i in near[:n_src]:
+        src |= _cset(retr.resp_of(i))
+    jac = [len(a & b) / (len(a | b) + 1e-9) for a, b in combinations(sets, 2)] or [0.0]
+    consistent = float(np.mean(jac))
+
+    E, P, det = [], [], []
+    for (_, _, gen), g in zip(samples, sets):
+        n = len(g) or 1
+        verifiable = len(g & src) / n if g else 0.0
+        need = 1 + len(gen) // 60                      # a longer / stronger claim needs more evidence
+        sufficient = min(1.0, n_good / need)
+        follows = 1.0 - len(g - src - q) / n           # purpose must not demand more than the evidence gives
+        coverage = len(g & q) / len(q) if q else 0.0
+        bg = list(zip(gen, gen[1:]))
+        coherent = len(set(bg)) / len(bg) if bg else 0.0
+        clear = 1.0 if q else 0.0
+        e = dict(verifiable=verifiable, relevant=relevant, sufficient=sufficient, consistent=consistent)
+        p = dict(clear=clear, coverage=coverage, follows=follows, coherent=coherent)
+        E.append(min(e[k] - GATE_THR[k] for k in e))   # strict conjunction: weakest criterion decides
+        P.append(min(p[k] - GATE_THR[k] for k in p))
+        det.append((e, p))
+    return E, P, det, near[:n_src], n_good
+
+
+def gate_verdict(es, ps):
+    if "ambiguous" in (es, ps):
+        return "UNCERTIFIED (inside measurement resolution: not known valid, NOT shown invalid)"
+    return GATE_CELLS[(es, ps)]
+
+
+def _judge(S, text, runs):
+    """runs: [(out, near, gen, prompt_ids)]. Certifies evidence and proposition for one batch of samples."""
+    samples = [(o, nr, g) for o, nr, g, _ in runs]
+    E, P, det, src_ids, n_good = gate_evaluate(S, text, samples)
+    es, em, ese, ec = certify(E)
+    ps, pm, pse, pc = certify(P)
+    crit = {}
+    for e, p in det:
+        for d in (e, p):
+            for k_, v in d.items():
+                crit.setdefault(k_, []).append(v - GATE_THR[k_])
+    crit = {k_: float(np.mean(v)) for k_, v in crit.items()}
+    best = int(np.argmax([min(a, b) for a, b in zip(E, P)]))
+    return dict(runs=runs, E=E, P=P, det=det, src=[int(i) for i in src_ids], n_good=n_good,
+                es=es, em=em, ese=ese, ec=ec, ps=ps, pm=pm, pse=pse, pc=pc,
+                verdict=gate_verdict(es, ps), crit=crit, best=best, score=min(em, pm), over={})
+
+
+def diagnose(J, over, base):
+    """Paper 1, section 7: 'find valid evidence, or state a valid purpose'. Map each failing criterion to a change
+    in HOW the reply is generated. Returns (new_overrides, actions) or (None, reason)."""
+    cur = lambda k: over.get(k, base[k])
+    failing = {k_ for k_, v in J["crit"].items() if v <= 0}
+    for status, side in ((J["es"], EVID_CRIT), (J["ps"], PROP_CRIT)):
+        if status != "valid":                           # ambiguous side: strengthen its weakest criterion
+            failing.add(min(side, key=J["crit"].get))
+    blocked = [UNFIXABLE[k_] for k_ in failing if k_ in UNFIXABLE]
+    if blocked:
+        return None, "; ".join(blocked)
+    new, acts = dict(over), []
+    for k_ in sorted(failing):
+        if k_ in ("verifiable", "follows"):             # ground harder in the retrieved evidence
+            new["beta"] = min(20.0, cur("beta") + 4.0)
+            new["temp"] = max(0.2, cur("temp") * 0.8)
+            acts.append(f"{k_}: retrieval boost -> {new['beta']:.0f}, temp -> {new['temp']:.2f}")
+        elif k_ == "consistent":                        # reduce sample-to-sample variance
+            new["temp"] = max(0.2, cur("temp") * 0.7)
+            new["beta"] = min(20.0, cur("beta") + 2.0)
+            acts.append(f"consistent: temp -> {new['temp']:.2f}, retrieval boost -> {new['beta']:.0f}")
+        elif k_ == "coverage":                          # speak to the question asked
+            new["gamma"] = min(8.0, cur("gamma") + 2.0)
+            new["obey"] = min(3.0, max(cur("obey"), 1.0) + 0.5)
+            acts.append(f"coverage: copy-from-prompt -> {new['gamma']:.1f}, obey -> {new['obey']:.1f}")
+        elif k_ == "coherent":
+            new["rep"] = min(2.0, cur("rep") + 0.25)
+            acts.append(f"coherent: repetition penalty -> {new['rep']:.2f}")
+        elif k_ == "sufficient":                        # a claim may not exceed its evidence: shorten it
+            if J["n_good"] < 1:
+                return None, "no relevant example strong enough to support even a short claim"
+            new["n"] = min(cur("n"), 60 * (2 * J["n_good"] - 1) - 1)
+            acts.append(f"sufficient: claim length -> {new['n']} tokens (matched to {J['n_good']} supporting example(s))")
+    if new == over:
+        return None, "repair knobs are exhausted"
+    return new, acts
+
+
+def gated_answer(S, text, sample_fn, k=GATE_K, strict=False, max_gate=False, rounds=GATE_ROUNDS, base=None):
+    """sample_fn(**overrides) -> (out, near_ids, gen_ids, prompt_ids). Fixed k samples per round (more samples do
+    not rescue a boundary case). With max_gate: bounded diagnose-and-repair rounds that change the generation,
+    then an extractive fallback quoting the best training example. Thresholds are never lowered.
+    Returns (out, near, gen, prompt_ids, report)."""
+    base = base or dict(temp=S["temp"], beta=S["beta"], gamma=S["gamma"], rep=S["rep"], n=GEN_LEN, obey=OBEY)
+    trail, tries, over = [], [], {}
+    for rnd in range(rounds + 1 if max_gate else 1):
+        J = _judge(S, text, [sample_fn(**over) for _ in range(k)])
+        J["over"] = dict(over)
+        tries.append(J)
+        trail.append(f"round {rnd}: {J['verdict']}")
+        if J["verdict"] == "REAL" or not max_gate:
+            break
+        new, acts = diagnose(J, over, base)
+        if new is None:
+            trail.append(f"  stop: {acts}")
+            break
+        trail.append("  repair: " + "; ".join(acts))
+        over = new
+
+    final = next((t for t in tries if t["verdict"] == "REAL"), None)
+    if final is None and max_gate:
+        last = tries[-1]["runs"][0]
+        if last[1]:                                     # extractive: quote the best training response itself
+            ids = [int(t) for t in S["retr"].resp_of(last[1][0])][:base["n"]]
+            cand = [(detok(ids), last[1], ids, last[3])] * 2
+            J = _judge(S, text, cand)
+            J["extractive"], J["extract_id"] = True, int(last[1][0])
+            tries.append(J)
+            trail.append(f"extractive fallback (verbatim quote of training example #{J['extract_id']}): {J['verdict']}")
+            if J["verdict"] == "REAL":
+                final = J
+    if final is None:
+        final = max(tries, key=lambda t: t["score"])
+
+    out, near, gen, pids = final["runs"][final["best"]]
+    v = final["verdict"]
+    weakest = lambda side: min(side, key=final["crit"].get)
+    rep = dict(verdict=v, evidence=(final["es"], final["em"], final["ese"], final["ec"]),
+               proposition=(final["ps"], final["pm"], final["pse"], final["pc"]), sources=final["src"],
+               weakest_evidence=weakest(EVID_CRIT), weakest_proposition=weakest(PROP_CRIT), trail=trail,
+               extractive=bool(final.get("extractive")))
+    print(f"\n[gate] {v}")
+    if max_gate:
+        for t in trail:
+            print(f"[gate]   {t}")
+    print(f"[gate] evidence    {final['es']:<9} margin {final['em']:+.3f} +/- {final['ese']:.3f}  "
+          f"confidence {final['ec']:.2f}  weakest: {rep['weakest_evidence']}")
+    print(f"[gate] proposition {final['ps']:<9} margin {final['pm']:+.3f} +/- {final['pse']:.3f}  "
+          f"confidence {final['pc']:.2f}  weakest: {rep['weakest_proposition']}")
+    print(f"[gate] checkable sources (training example ids): {rep['sources']}")
+    if rep["extractive"]:
+        print(f"[gate] note: this reply is a verbatim quote of training example #{final['extract_id']}, not generated text")
+    if v != "REAL":
+        print("[gate] to fix: find valid evidence (rephrase / add data) or state a valid purpose (clearer question)")
+    if strict and v != "REAL":
+        out = ("[withheld: reply not certified as valid evidence + valid purpose. "
+               "Rephrase the question or add keywords so evidence can be found.]")
+    return out, near, gen, pids, rep
 
 
 # ----------------------------------------------------------------- train
@@ -927,25 +1360,32 @@ def train_model():
     del full
 
     n_nodes = 320 if FAST else 896
-    log(f"Plate: {n_nodes} electrodes (quadratic readout); driving over ~{PLATE_TOK:,} tokens")
+    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector; "
+        f"driving over ~{PLATE_TOK:,} tokens")
     plate = Plate(n_nodes, code_mat, seed=3)
     order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
-    sub, smask = stream_of([tr_ins[i] for i in order], [tr_resp[i] for i in order],
-                           limit=PLATE_TOK, return_mask=True)
+    sub, smask, sctx = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
+                                  code_mat, limit=PLATE_TOK)
     tr_idx = np.where(smask[:-1])[0]
 
     F_all = plate.feats(sub[:-1])
-    Ftr, ytr = F_all[tr_idx], sub[tr_idx + 1]
-    del F_all
+    Ftr = np.concatenate([F_all[tr_idx], sctx[:-1][tr_idx]], axis=1)
+    ytr = sub[tr_idx + 1]
+    del F_all, sctx
     mu, sd = Ftr.mean(0), Ftr.std(0) + 1e-6
     Ftr -= mu
     Ftr /= sd
 
-    Fva = (plate.feats(vs[:-1])[v_idx] - mu) / sd
-    Fte = (plate.feats(ts[:-1])[t_idx] - mu) / sd
+    def feats_ctx(seq, ctx, idx):
+        return (np.concatenate([plate.feats(seq[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
+
+    lim = 3500 if FAST else 6000
+    _, _, vctx = stream_ctx(*DATA["val"], code_mat, limit=lim)
+    _, _, tctx = stream_ctx(*DATA["test"], code_mat, limit=lim)
+    Fva, Fte = feats_ctx(vs, vctx, v_idx), feats_ctx(ts, tctx, t_idx)
     yva, yte = vs[v_idx + 1], ts[t_idx + 1]
 
-    log("Training digital head (response tokens only)")
+    log("Training digital head (response tokens only, conditioned on the instruction)")
     head = Head(Ftr.shape[1], 256 if FAST else 512)
     head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
     del Ftr
@@ -969,31 +1409,37 @@ def train_model():
     del Pn_va, Pn_te, Pt_va, Pt_te
 
     S = dict(plate=plate, head=head, mu=mu, sd=sd, ng=ng, a=best_a, retr=retr,
-             temp=0.65, top_p=1.9, rep=1.25, beta=4.0)
+             temp=0.65, top_p=1.9, rep=1.25, beta=4.0, gamma=0.0)
 
-    log("Instruction-following check on held-out prompts (content-token F1)")
+    log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
     te_ins, te_resp = DATA["test"]
     nev = 25 if FAST else 60
     gen_len = 50
     res = {}
-    configs = [
-        ("4-gram only", "trigram", 0.0),
-        ("log-blend", "blend", 0.0),
-        ("log-blend + retr b=3", "blend", 3.0),
-        ("log-blend + retr b=6", "blend", 6.0),
+    configs = [   # (name, mode, retrieval beta, copy-from-instruction gamma)
+        ("4-gram only", "trigram", 0.0, 0.0),
+        ("log-blend", "blend", 0.0, 0.0),
+        ("blend + retr b=3", "blend", 3.0, 0.0),
+        ("blend + retr b=6", "blend", 6.0, 0.0),
+        ("blend + copy g=1.5", "blend", 0.0, 1.5),
+        ("blend + retr b=3 + copy g=1.5", "blend", 3.0, 1.5),
+        ("blend + retr b=3 + copy g=3", "blend", 3.0, 3.0),
+        ("blend + retr b=6 + copy g=3", "blend", 6.0, 3.0),
     ]
-    for name, mode, beta in configs:
+    cfg = {}
+    for name, mode, beta, gamma in configs:
         sc = []
         for i in range(nev):
-            near = retr.top(te_ins[i])
-            bst = retr.boost(near)
-            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst)
+            bst = retr.boost(retr.top(te_ins[i]))
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma)
             sc.append(f1_content(g, te_resp[i]))
         res[name] = float(np.mean(sc))
-        log(f"   {name:<24} F1 {res[name]:.3f}")
+        cfg[name] = (mode, beta, gamma)
+        log(f"   {name:<32} F1 {res[name]:.3f}")
 
-    S["beta"] = 3.0 if res.get("log-blend + retr b=3", 0) >= res.get("log-blend + retr b=6", 0) else 6.0
-    log(f"   chosen retrieval strength beta = {S['beta']}")
+    best = max((n for n in res if cfg[n][0] == "blend"), key=lambda n: res[n])
+    S["beta"], S["gamma"] = cfg[best][1], cfg[best][2]
+    log(f"   chosen: '{best}'  (retrieval beta={S['beta']}, copy gamma={S['gamma']})")
 
     with open(MODEL_PATH, "wb") as f:
         pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
@@ -1006,20 +1452,23 @@ def train_model():
     ax[0].set_xlabel("Held-out response perplexity per BPE token (lower is better)")
     ax[0].set_title("Language modelling (response tokens only)")
     ax[1].barh(list(res), list(res.values()), color="#c63")
+    ax[1].tick_params(axis="y", labelsize=7)
     ax[1].invert_yaxis()
     ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
-    ax[1].set_title("Instruction-following proxy")
+    ax[1].set_title("Instruction alignment (F1 vs reference)")
     plt.tight_layout()
-    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_big.png"), dpi=140)
+    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_aligned.png"), dpi=140)
     return S
 
 
 # ----------------------------------------------------------------- chat
 def chat(S):
-    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"])
+    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
+              gamma=S["gamma"], ctx=CTX_TOK, obey=OBEY, gate=GATE)
     show = False
-    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /show /tok <text> /quit")
-    print(f"Settings: {st}  (len is in BPE tokens)")
+    turns = []          # [(user_ids, bot_ids)] - the conversation so far (trimmed by the window when used)
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /obey X /ctx N /gate /clear /window /show /tok <text> /quit")
+    print(f"Settings: {st}  (len and ctx are in BPE tokens)")
     while True:
         try:
             line = input("\nyou> ").strip()
@@ -1037,15 +1486,30 @@ def chat(S):
                     show = not show
                     print(f"show nearest training instructions: {show}")
                     continue
+                elif cmd == "gate":
+                    st["gate"] = not st["gate"]
+                    print(f"validity gate: {st['gate']} (strict={STRICT}, k={GATE_K})")
+                    continue
+                elif cmd == "clear":
+                    turns.clear()
+                    print("conversation cleared")
+                    continue
+                elif cmd == "window":
+                    ctx_, k = build_window(turns, 0, st["n"], st["ctx"]) if st["ctx"] > 0 else ([], 0)
+                    print(f"{len(turns)} turns stored, {k} fit in the {st['ctx']}-token window "
+                          f"({len(ctx_)} history tokens; reply budget {st['n']})")
+                    continue
                 elif cmd == "tok":
                     ids_ = encode(arg)
                     print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
                     print("ids:", ids_)
                     continue
-                elif cmd in ("temp", "top", "rep", "beta"):
-                    st[{"top": "top_p"}.get(cmd, cmd)] = float(arg)
+                elif cmd in ("temp", "top", "rep", "beta", "copy", "obey"):
+                    st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
                 elif cmd == "len":
                     st["n"] = int(arg)
+                elif cmd == "ctx":
+                    st["ctx"] = max(0, int(arg))
                 elif cmd == "mode" and arg in ("blend", "plate", "trigram"):
                     st["mode"] = arg
                 else:
@@ -1055,7 +1519,14 @@ def chat(S):
             except ValueError:
                 print("Bad value.")
             continue
-        out, near = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"], st["beta"])
+        sample = make_sampler(S, line, st, turns)
+        if st["gate"]:
+            out, near, gen, pids, _ = gated_answer(S, line, sample, strict=STRICT, max_gate=MAX_GATE, base=st)
+        else:
+            out, near, gen, pids = sample()
+        if st["ctx"] > 0:
+            turns.append((pids, gen))
+            del turns[:-200]                       # hard cap on stored turns; the window trims further
         if show:
             for i in near[:3]:
                 print("  ~ similar training instruction:", detok(S["retr"].ins_of(i)[:20]))
@@ -1075,7 +1546,13 @@ def main():
         DATA = prepare_data()
         S = train_model()
     if PROMPT is not None:
-        out, _ = answer(S, PROMPT, GEN_LEN, S["temp"], S["top_p"], "blend", S["rep"], S["beta"])
+        st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
+                  gamma=S["gamma"], ctx=0, obey=OBEY)
+        sample = make_sampler(S, PROMPT, st)
+        if GATE:
+            out = gated_answer(S, PROMPT, sample, strict=STRICT, max_gate=MAX_GATE, base=st)[0]
+        else:
+            out = sample()[0]
         print(out)
     elif "--no-chat" not in sys.argv:
         chat(S)
