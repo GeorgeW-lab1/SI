@@ -1,239 +1,339 @@
 #!/usr/bin/env python3
 """
-Photonic-to-LLM Probability Bridge (Decoupled Reasoning & Bridged Steering)
+vocabpack_instruct.py  (BPE n-gram codec + instruction tuning data from Hugging Face)
 
-Requires: pip install transformers datasets torch accelerate numpy pandas huggingface-hub
+Same pipeline as vocabpack.py (BPE -> sort by freq -> delta+varint position index -> n-gram generation),
+but the corpus is an instruction dataset rendered with a chat template:
+
+    <|user|>\n{instruction}\n<|assistant|>\n{response}\n<|end|>\n
+
+Generation starts from the templated prompt and stops at <|end|>.
+
+    pip install datasets
+    python vocabpack_instruct.py --hf WizardLM/WizardLM_evol_instruct_V2_196k --max-examples 20000 \
+        --vocab 4096 --order 6 --save wiz.pack --ask "Write a haiku about autumn"
+    python vocabpack_instruct.py --load wiz.pack --chat
+
+Notes
+    * --hf accepts any HF dataset id. Handles both schemas:
+        - {"conversations": [{"from": "human"/"gpt", "value": ...}, ...]}   (Evol-Instruct V2)
+        - {"instruction": ..., "output": ...}                                (Evol-Instruct 70k and similar)
+    * --max-examples 0 = use the entire split (slow in pure Python; start small).
+    * --bias boosts tokens that appear in your prompt so the n-gram stays on topic.
 """
+import re, math, struct, random, argparse
+from collections import Counter, defaultdict
 
-import argparse
-import hashlib
-import json
-import math
-import os
-import re
-import sys
-import time
-import numpy as np
-os.environ["TRANSFORMERS_VERBOSITY"] = "info"
-print("Environment variable TRANSFORMERS_VERBOSITY set to 'info'.")
-try:
-    from datasets import load_dataset as hf_load_dataset
-except ImportError:
-    sys.exit("Missing datasets dependency. Run: pip install datasets")
+U, A, END = "<|user|>\n", "<|assistant|>\n", "<|end|>"
 
-try:
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, LogitsProcessor, LogitsProcessorList
-except ImportError:
-    sys.exit("Missing transformers/torch dependency. Run: pip install transformers torch")
+PRETOK = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+""")
 
 
-ROWS, COLS = 8, 16
-NBITS = ROWS * COLS
-REVEAL_P = 0.45
-FLIP_P = 0.02
-LEVEL_BLACK = 0
-LEVEL_GRAY = 127
-LEVEL_WHITE = 255
-
-
-# ------------------------------------------------------------------
-# Photonic-to-Token Probability Bridge (LogitsProcessor)
-# ------------------------------------------------------------------
-
-class PhotonicProbabilityBridgeProcessor(LogitsProcessor):
-    """Transfers optical probability distributions into token logits during index selection."""
-    def __init__(self, tokenizer, all_indices, optical_probabilities, boost_strength=4.0):
-        self.boost_map = {}
-        if len(all_indices) == 0:
-            return
-
-        num_indices = len(all_indices)
-        for idx, prob in zip(all_indices, optical_probabilities):
-            if prob <= 1e-6:
+# ---- dataset -> chat-formatted text -------------------------------------------
+def format_example(row):
+    if "conversations" in row and row["conversations"]:
+        parts = []
+        for turn in row["conversations"]:
+            role = turn.get("from", turn.get("role", ""))
+            val = (turn.get("value", turn.get("content", "")) or "").strip()
+            if not val:
                 continue
-            token_ids = tokenizer.encode(str(int(idx)), add_special_tokens=False)
-            bias = float(prob * boost_strength * num_indices)
-            for tid in token_ids:
-                self.boost_map[tid] = max(self.boost_map.get(tid, 0.0), bias)
-
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        if not self.boost_map:
-            return scores
-        for tid, bias in self.boost_map.items():
-            scores[:, tid] += bias
-        return scores
-
-
-# ------------------------------------------------------------------
-# Local Qwen Model Wrapper with Decoupled Passes
-# ------------------------------------------------------------------
-
-class PhotonicBridgedDecoder:
-    def __init__(
-        self,
-        model_name="Qwen/Qwen2.5-0.5B-Instruct",
-        temperature=0.2,
-        max_tokens=6400,
-        seed=1337
-    ):
-        self.model_name = model_name
-        self.temperature = max(temperature, 1e-5)
-        self.max_tokens = max_tokens
-        self.seed = seed
-        self.calls = 0
-
-        torch.manual_seed(seed)
-        print(f"[+] Loading model: '{self.model_name}'...")
-
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            torch_dtype=torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16,
-            device_map="auto"
-        )
-        self.model.eval()
-        print("[+] Model loaded successfully.")
-
-    def reason(self, prompt):
-        test = "init"
-        while True:
-            scopes = {
-                    1: f"{test}",
-                    2: "Write story about the future",
-                    3: f"{test}",
-                    4: "Design code about the following:",
-                }
-            for N, control_scope in scopes.items():
-                
-                import random; chunk = lambda path, n=10: (lambda w: " ".join(w[(i := random.randrange(max(1, len(w) - n + 1))):i+n]))(open(path).read().split());
-                messages = [
-                    {"role": "system", "content": f"Explain clearly as step {N} of the {control_scope}: "}, #{N}+{Control Scope} stepped lingual environment container/paradigm
-                    {"role": "user", "content": chunk} #raw environment in
-                ]
-               
-                    
-                formatted = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-                inputs = self.tokenizer(formatted, return_tensors="pt", truncation=True, max_length=512).to(self.model.device)
-                
-                with torch.no_grad():
-                    outputs = self.model.generate(
-                        **inputs,
-                        max_new_tokens=6400,
-                        temperature=0.7,
-                        do_sample=True,
-                        top_p=0.9,
-                        repetition_penalty=1.12,
-                        use_cache=True,
-                        pad_token_id=self.tokenizer.pad_token_id
-                    )
-                    test = self.tokenizer.decode(outputs[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
-                    print(f"\n[Model Reasoning Output]:\n{test}\n")
-
-# ------------------------------------------------------------------
-# Dataset Ingestion & Photonic Channel Simulation
-# ------------------------------------------------------------------
-
-def load_or_fetch_dataset(dataset_name="zeroshot/twitter-financial-news-sentiment", m=NBITS, seed=42):
-    print(f"[+] Loading dataset: '{dataset_name}'")
-    ds = hf_load_dataset(dataset_name, split="train")
-
-    rng = np.random.default_rng(seed)
-    weights = []
-    for item in ds:
-        raw_val = next((str(v) for v in item.values() if isinstance(v, (int, float, str))), "")
-        digest = hashlib.sha256(raw_val.encode("utf-8")).digest()
-        val = int.from_bytes(digest[:8], byteorder="big") % 900_000_000_000 + 100_000_000_000
-        weights.append(val)
-        if len(weights) >= m * 10:
-            break
-
-    weights = np.array(weights, dtype=np.int64)
-    if len(weights) < m:
-        weights = np.pad(weights, (0, m - len(weights)), mode="wrap")
-
-    weights = weights[rng.choice(len(weights), size=m, replace=False)]
-    secret_b = rng.integers(0, 2, size=m, dtype=np.int8)
-    if secret_b.sum() == 0:
-        secret_b[0] = 1
-
-    target_sum = int(np.dot(weights, secret_b))
-    return weights, secret_b, target_sum
+            if role in ("human", "user"):
+                parts.append(f"{U}{val}\n")
+            else:
+                parts.append(f"{A}{val}\n{END}\n")
+        return "".join(parts)
+    ins = (row.get("instruction") or row.get("prompt") or "").strip()
+    inp = (row.get("input") or "").strip()
+    out = (row.get("output") or row.get("response") or "").strip()
+    if not ins or not out:
+        return ""
+    if inp:
+        ins = f"{ins}\n\n{inp}"
+    return f"{U}{ins}\n{A}{out}\n{END}\n"
 
 
-class PhotonicChannel:
-    def __init__(self, m, seed=7):
-        self.m = m
-        self.rng = np.random.default_rng(seed)
-
-    def observe(self, secret_b, reveal_p=REVEAL_P, flip_p=FLIP_P):
-        reveal = self.rng.random(self.m) < reveal_p
-        flips = self.rng.random(self.m) < flip_p
-        shown = np.bitwise_xor(secret_b, flips.astype(np.int8))
-        levels = np.where(shown == 1, LEVEL_WHITE, LEVEL_BLACK)
-        levels = np.where(reveal, levels, LEVEL_GRAY)
-        optical = 255.0 * (levels.astype(np.float64) / 255.0) ** 1.40 * 0.80 + 20.0
-        return optical + self.rng.normal(0.0, 12.0 / math.sqrt(144), size=self.m)
+def load_hf_text(name, split="train", max_examples=20000):
+    from datasets import load_dataset
+    ds = load_dataset(name, split=split)
+    if max_examples and len(ds) > max_examples:
+        ds = ds.shuffle(seed=0).select(range(max_examples))
+    return "".join(format_example(r) for r in ds)
 
 
-def verify_candidate(weights, target_sum, candidate, salt, commit):
-    candidate_sum = int(np.dot(weights, candidate))
-    digest = hashlib.sha256(salt + np.packbits(candidate).tobytes()).digest()
-    return candidate_sum == target_sum and digest == commit, candidate_sum, target_sum - candidate_sum
+# ---- byte-level BPE -----------------------------------------------------------
+def merge_word(w, a, b, new):
+    out, i, n = [], 0, len(w)
+    while i < n:
+        if i < n - 1 and w[i] == a and w[i + 1] == b:
+            out.append(new)
+            i += 2
+        else:
+            out.append(w[i])
+            i += 1
+    return out
 
 
-# ------------------------------------------------------------------
-# Bridged Decoding Pipeline with Decoupled Reasoning
-# ------------------------------------------------------------------
+class BPE:
+    def __init__(self, merges):
+        self.merges = [tuple(int(x) for x in m) for m in merges]
+        self.rank = {p: i for i, p in enumerate(self.merges)}
+        self.tok_bytes = [bytes([i]) for i in range(256)]
+        for a, b in self.merges:
+            self.tok_bytes.append(self.tok_bytes[a] + self.tok_bytes[b])
+        self.cache = {}
 
-def photonic_bridged_decode(weights, target_sum, est_b, margins, salt, commit, llm, max_rounds=10):
-    m = len(weights)
-    best = est_b.astype(np.uint8).copy()
-    verified, best_sum, best_residual = verify_candidate(weights, target_sum, best, salt, commit)
-    
+    @property
+    def size(self):
+        return len(self.tok_bytes)
 
-    all_indices = np.arange(m, dtype=np.int64)
-    abs_margins = np.abs(margins).astype(np.float64)
-    inv_conf = 1.0 / (abs_margins + 1.0)
-    full_optical_probs = inv_conf / np.sum(inv_conf)
-    sorted_by_prob = np.argsort(full_optical_probs)[::-1]
+    @staticmethod
+    def train(text, n_merges):
+        if len(text) > 8_000_000:
+            step = len(text) // 8
+            text = "".join(text[i * step:i * step + 1_000_000] for i in range(8))
+        counts = Counter(PRETOK.findall(text))
+        words = [list(w.encode("utf-8")) for w in counts]
+        freq = list(counts.values())
+        pc, where = defaultdict(int), defaultdict(set)
+        for wi, w in enumerate(words):
+            for p in zip(w, w[1:]):
+                pc[p] += freq[wi]
+                where[p].add(wi)
+        merges = []
+        for m in range(n_merges):
+            if not pc:
+                break
+            best = max(pc, key=pc.get)
+            if pc[best] < 2:
+                break
+            new = 256 + m
+            merges.append(best)
+            touched = set()
+            for wi in list(where.pop(best, ())):
+                w, f = words[wi], freq[wi]
+                old_pairs = list(zip(w, w[1:]))
+                for p in old_pairs:
+                    pc[p] -= f
+                touched.update(old_pairs)
+                w = merge_word(w, best[0], best[1], new)
+                words[wi] = w
+                for p in zip(w, w[1:]):
+                    pc[p] += f
+                    where[p].add(wi)
+                    touched.add(p)
+            for p in touched:
+                if pc.get(p, 0) <= 0:
+                    pc.pop(p, None)
+        return BPE(merges)
 
-    while True:
-        # Phase 1: Un-steered Natural Language Reasoning
-        user_input = input("Prompt (or 'auto' / 'quit'): ").strip()
-        if user_input.lower() in ("quit", "exit"):
-            break
-        reasoning_prompt = user_input
-        reasoning_output = llm.reason(reasoning_prompt)
-        
+    def _encode_chunk(self, chunk):
+        r = self.cache.get(chunk)
+        if r is not None:
+            return r
+        w = list(chunk.encode("utf-8"))
+        while len(w) > 1:
+            best_rank, best = 1 << 30, None
+            for p in zip(w, w[1:]):
+                rk = self.rank.get(p, 1 << 30)
+                if rk < best_rank:
+                    best_rank, best = rk, p
+            if best is None:
+                break
+            w = merge_word(w, best[0], best[1], 256 + best_rank)
+        r = tuple(w)
+        if len(self.cache) > 400_000:
+            self.cache.clear()
+        self.cache[chunk] = r
+        return r
 
+    def encode(self, text):
+        ids = []
+        for chunk in PRETOK.findall(text):
+            ids.extend(self._encode_chunk(chunk))
+        return ids
+
+    def decode(self, ids):
+        return b"".join(self.tok_bytes[i] for i in ids).decode("utf-8", errors="replace")
+
+
+# ---- delta gaps + varint ------------------------------------------------------
+def encode(positions):
+    out, prev = bytearray(), 0
+    for p in positions:
+        d, prev = p - prev, p
+        while d >= 0x80:
+            out.append((d & 0x7F) | 0x80)
+            d >>= 7
+        out.append(d)
+    return bytes(out)
+
+
+def decode(blob):
+    out, cur, shift, acc = [], 0, 0, 0
+    for b in blob:
+        cur |= (b & 0x7F) << shift
+        if b & 0x80:
+            shift += 7
+        else:
+            acc += cur
+            out.append(acc)
+            cur, shift = 0, 0
+    return out
+
+
+MAGIC = b"VPK3"
+
+
+class PackedIndex:
+    def __init__(self, bpe, vocab, blobs, n_tokens):
+        self.bpe, self.vocab, self.blobs, self.n_tokens = bpe, vocab, blobs, n_tokens
+        self.lookup = {t: i for i, t in enumerate(vocab)}
+
+    @classmethod
+    def build(cls, text, vocab_size=2048):
+        bpe = BPE.train(text, max(0, vocab_size - 256))
+        ids = bpe.encode(text)
+        positions = {}
+        for pos, tok in enumerate(ids):
+            positions.setdefault(tok, []).append(pos)
+        vocab = sorted(positions, key=lambda t: (-math.exp(math.log(len(positions[t]))), t))
+        return cls(bpe, vocab, [encode(positions[t]) for t in vocab], len(ids))
+
+    def reconstruct_ids(self):
+        seq = [-1] * self.n_tokens
+        for wid, blob in enumerate(self.blobs):
+            for p in decode(blob):
+                seq[p] = wid
+        return seq
+
+    def reconstruct_tokens(self):
+        return [self.vocab[i] for i in self.reconstruct_ids()]
+
+    def reconstruct_text(self):
+        return self.bpe.decode(self.reconstruct_tokens())
+
+    def save(self, path):
+        with open(path, "wb") as f:
+            f.write(MAGIC + struct.pack(">III", self.n_tokens, len(self.bpe.merges), len(self.vocab)))
+            for a, b in self.bpe.merges:
+                f.write(struct.pack(">II", a, b))
+            for t, b in zip(self.vocab, self.blobs):
+                f.write(struct.pack(">II", t, len(b)) + b)
+
+    @classmethod
+    def load(cls, path):
+        with open(path, "rb") as f:
+            assert f.read(4) == MAGIC, "not a vocabpack (BPE) file"
+            n_tokens, n_merges, n_vocab = struct.unpack(">III", f.read(12))
+            merges = [struct.unpack(">II", f.read(8)) for _ in range(n_merges)]
+            vocab, blobs = [], []
+            for _ in range(n_vocab):
+                t, bl = struct.unpack(">II", f.read(8))
+                vocab.append(t)
+                blobs.append(f.read(bl))
+        return cls(BPE(merges), vocab, blobs, n_tokens)
+
+    def packed_size(self):
+        return sum(len(b) for b in self.blobs)
+
+
+class InstructGenerator:
+    def __init__(self, index, order=6):
+        self.ix, self.order = index, max(1, order)
+        self.seq = index.reconstruct_ids()
+        self._cache = {}
+
+    def _pos(self, wid):
+        if wid not in self._cache:
+            if len(self._cache) > 2000:
+                self._cache.clear()
+            self._cache[wid] = decode(self.ix.blobs[wid])
+        return self._cache[wid]
+
+    def _next_counts(self, ctx):
+        n = len(self.seq)
+        for order in range(min(self.order, len(ctx)), 0, -1):
+            tail = ctx[-order:]
+            # anchor on the rarest token in the context (blob size ~ frequency): far fewer candidates
+            j = min(range(order), key=lambda i: len(self.ix.blobs[tail[i]]))
+            counts = Counter()
+            for p in self._pos(tail[j]):
+                s = p - j
+                e = s + order
+                if s >= 0 and e < n and self.seq[s:e] == tail:
+                    counts[self.seq[e]] += 1
+            if counts:
+                return counts
+        return Counter()
+
+    def respond(self, instruction, n=300, temperature=0.8, seed=None, bias=2.0):
+        rng = random.Random(seed)
+        prompt = f"{U}{instruction.strip()}\n{A}"
+        ids = self.ix.bpe.encode(prompt)
+        ctx = [self.ix.lookup[t] for t in ids if t in self.ix.lookup]
+        topic = {self.ix.lookup[t] for t in self.ix.bpe.encode(instruction) if t in self.ix.lookup}
+        resp = []
+        for _ in range(n):
+            counts = self._next_counts(ctx)
+            if not counts:
+                ctx = [rng.choice(self.seq)]
+                continue
+            cand, ws = zip(*counts.items())
+            inv_t = 1.0 / max(temperature, 1e-6)
+            ws = [(c ** inv_t) * (bias if w in topic else 1.0) for w, c in zip(cand, ws)]
+            nxt = rng.choices(cand, weights=ws)[0]
+            ctx.append(nxt)
+            resp.append(self.ix.vocab[nxt])
+            if END in self.ix.bpe.decode(resp[-16:]):
+                break
+        text = self.ix.bpe.decode(resp)
+        return text.split(END)[0].strip()
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model-name", default="Qwen/Qwen2.5-0.5B-Instruct")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dataset", nargs="?", help="optional local text file already in chat format")
+    ap.add_argument("--hf", default="WizardLM/WizardLM_evol_instruct_V2_196k")
+    ap.add_argument("--split", default="train")
+    ap.add_argument("--max-examples", type=int, default=20000)
+    ap.add_argument("--save"), ap.add_argument("--load")
+    ap.add_argument("--ask", default="")
+    ap.add_argument("--chat", action="store_true")
+    ap.add_argument("--n", type=int, default=300)
+    ap.add_argument("--temp", type=float, default=0.8)
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--vocab", type=int, default=4096)
+    ap.add_argument("--order", type=int, default=6)
+    ap.add_argument("--bias", type=float, default=2.0)
+    a = ap.parse_args()
 
-    weights, secret_b, target_sum = load_or_fetch_dataset(m=NBITS)
-    salt = os.urandom(16)
-    commit = hashlib.sha256(salt + np.packbits(secret_b).tobytes()).digest()
+    if a.load:
+        ix = PackedIndex.load(a.load)
+    else:
+        text = open(a.dataset, encoding="utf-8").read() if a.dataset else \
+            load_hf_text(a.hf, a.split, a.max_examples)
+        ix = PackedIndex.build(text, a.vocab)
+        ok = ix.reconstruct_text() == text
+        if a.save:
+            ix.save(a.save)
+        print(f"[ok] {len(text):,} chars -> {ix.n_tokens:,} BPE tokens "
+              f"({len(text) / max(ix.n_tokens, 1):.2f} chars/token), {len(ix.vocab)} used of {ix.bpe.size}")
+        print(f"     packed positions = {ix.packed_size():,} bytes (vs {ix.n_tokens * 4:,} as int32)")
+        print(f"     exact text roundtrip: {ok}")
 
-    channel = PhotonicChannel(m=NBITS)
-    pooled_accum = np.zeros(NBITS, dtype=np.float64)
-    for _ in range(49):
-        pooled_accum += channel.observe(secret_b)
+    gen = InstructGenerator(ix, a.order)
+    if a.ask:
+        print(gen.respond(a.ask, a.n, a.temp, a.seed, a.bias))
+    if a.chat:
+        while True:
+            try:
+                q = input("\nyou> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if q:
+                print("bot>", gen.respond(q, a.n, a.temp, a.seed, a.bias))
 
-    margins = pooled_accum - 49 * 127.0
-    est_b = (margins > 0).astype(np.uint8)
-    
-    llm = PhotonicBridgedDecoder(model_name=args.model_name)
-    
-    t0 = time.time()
-    recovered, stats = photonic_bridged_decode(weights, target_sum, est_b, margins, salt, commit, llm)
-    elapsed = time.time() - t0
 
 if __name__ == "__main__":
     main()
