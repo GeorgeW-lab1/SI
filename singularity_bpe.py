@@ -93,7 +93,7 @@ def flag(name, default=None):
 
 
 PROMPT = flag("--prompt")
-GEN_LEN = int(flag("--len", 100))
+GEN_LEN = int(flag("--len", 1000))
 MAX_EX = int(flag("--max-examples", 8000 if FAST else 0))
 PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
 VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
