@@ -1314,24 +1314,24 @@ def main():
     parser.add_argument("--eval-heldout", type=int, default=0, metavar="N",
                         help="gate N held-out prompts and compare zones with reference responses")
     parser.add_argument("--seed", type=int, help="generation seed (sample i uses seed+i)")
-    parser.add_argument("--vocab", type=int, default=4096)
-    parser.add_argument("--order", type=int, default=4)
-    parser.add_argument("--rep", type=float, default=1.15)
-    parser.add_argument("--obey", type=float, default=1.0)
-    parser.add_argument("--ctx", type=int, default=512)
+    parser.add_argument("--vocab", type=int, default=8000)
+    parser.add_argument("--order", type=int, default=3)
+    parser.add_argument("--rep", type=float, default=0.15)
+    parser.add_argument("--obey", type=float, default=1.7)
+    parser.add_argument("--ctx", type=int, default=1024)
     parser.add_argument("--n", type=int, default=1200)
     parser.add_argument("--temp", type=float, default=0.8)
-    parser.add_argument("--bias", type=float, default=6.0)
+    parser.add_argument("--bias", type=float, default=0.1)
     parser.add_argument("--gamma", type=float, default=3.5)
     parser.add_argument("--gate", default=True, action="store_true")
     parser.add_argument("--no-gate", action="store_true")
     parser.add_argument("--strict-gate", default=False, action="store_true")
     parser.add_argument("--max-gate", default=True, action="store_true")
     parser.add_argument("--no-max-gate", action="store_true")
-    parser.add_argument("--no-ablate", action="store_true",
+    parser.add_argument("--no-ablate", default=True, action="store_true",
                         help="skip the knobs-off ablation that attributes gate evidence")
-    parser.add_argument("--gate-k", type=int, default=15)
-    parser.add_argument("--gate-rounds", type=int, default=13)
+    parser.add_argument("--gate-k", type=int, default=3)
+    parser.add_argument("--gate-rounds", type=int, default=8)
 
     args = parser.parse_args()
     gate_on = not args.no_gate
