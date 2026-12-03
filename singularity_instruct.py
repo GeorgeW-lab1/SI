@@ -193,8 +193,44 @@ def iter_local_pairs(paths):
             for row, d in enumerate(objs):
                 if not isinstance(d, dict):
                     continue
+                extra = {"idx": d["idx"]} if d.get("idx") is not None else {}
                 for i, o, turn in row_to_pairs(d):
-                    yield i, o, dict(src=p, row=row, turn=turn, conv=f"{p}#{row}")
+                    yield i, o, dict(src=p, row=row, turn=turn, conv=f"{p}#{row}", **extra)
+
+
+def sample_conversations(triples_iter, max_examples, seed, first_turn_only=False):
+    """Stream rows and keep a uniform random sample of `max_examples` WHOLE conversations
+    (reservoir sampling). Memory is bounded by the sample, not by the file, so the ~0.5 GB
+    WizardLM_evol_instruct_V2_143k.json never has to be held in RAM.
+    Returns (triples, n_conversations_scanned, n_turns_scanned)."""
+    rng = random.Random(seed)
+    res, st = [], dict(conv=0, pairs=0)
+
+    def take(group):
+        st["pairs"] += len(group)
+        if not max_examples or len(res) < max_examples:
+            res.append((st["conv"], group))
+        else:
+            j = rng.randint(0, st["conv"])
+            if j < max_examples:
+                res[j] = (st["conv"], group)
+        st["conv"] += 1
+        if st["conv"] % 20000 == 0:
+            log(f"scanned {st['conv']:,} conversations ...")
+
+    cur, cur_conv = [], None
+    for t in triples_iter:
+        if first_turn_only and t[2].get("turn", 0) > 0:
+            continue
+        if cur and t[2]["conv"] != cur_conv:
+            take(cur)
+            cur = []
+        cur_conv = t[2]["conv"]
+        cur.append(t)
+    if cur:
+        take(cur)
+    res.sort(key=lambda x: x[0])  # restore original file order
+    return [t for _, g in res for t in g], st["conv"], st["pairs"]
 
 
 def split_and_limit(triples, max_examples, holdout, seed, first_turn_only=False):
@@ -536,7 +572,8 @@ def heldout_coverage(index, limit=500):
 
 def describe_source(index, i):
     m = index.meta[i] if 0 <= i < len(index.meta) else {}
-    s = f"#{i} ({m.get('src', '?')} row {m.get('row', '?')} turn {m.get('turn', '?')})"
+    idx = f" idx {m['idx']}" if m.get("idx") is not None else ""
+    s = f"#{i} ({m.get('src', '?')} row {m.get('row', '?')}{idx} turn {m.get('turn', '?')})"
     if m.get("turn", 0) > 0:
         s += " [follow-up turn: earlier context not stored]"
     return s
@@ -1348,7 +1385,15 @@ def main():
         missing = [d for d in args.dataset if not os.path.exists(d)]
         if missing:
             parser.error(f"not found: {', '.join(missing)}")
-        triples = list(iter_local_pairs(args.dataset))
+        triples, n_scanned, n_turns = sample_conversations(
+            iter_local_pairs(args.dataset), args.max_examples, args.data_seed, args.first_turn_only
+        )
+        if not triples:
+            parser.error("no (instruction, response) pairs found. Expected rows like "
+                         '{"conversations":[{"from":"human","value":...},{"from":"gpt","value":...}]} '
+                         'or {"instruction":...,"output":...} in .json (array), .jsonl or .txt files')
+        log(f"scanned {n_scanned:,} conversations ({n_turns:,} turns); "
+            f"kept a random sample of {len({t[2]['conv'] for t in triples}):,} whole conversations")
         src = "local:" + ",".join(args.dataset)
 
         train, held = split_and_limit(
