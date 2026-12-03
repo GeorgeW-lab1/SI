@@ -368,9 +368,9 @@ def eval_heldout(g, cfg, n, k, seed, truth=None):
 # ---- CLI -------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(); a = ap.add_argument
-    a("dataset", nargs="*"); a("--max-examples", type=int, default=200000); a("--holdout", type=float, default=.05)
+    a("dataset", nargs="*"); a("--max-examples", type=int, default=20000); a("--holdout", type=float, default=.05)
     a("--data-seed", type=int, default=0); a("--save"); a("--load"); a("--ask", default=""); a("--chat", action="store_true")
-    a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=80000)
+    a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=8000)
     a("--order", type=int, default=3); a("--n", type=int, default=300); a("--temp", type=float, default=.8); a("--bias", type=float, default=.1)
     a("--gamma", type=float, default=3.5); a("--rep", type=float, default=.15); a("--obey", type=float, default=1.7)
     a("--no-gate", action="store_true"); a("--strict", action="store_true"); a("--gate-k", type=int, default=3)
