@@ -2,8 +2,11 @@
 """vocabpack (compact): BPE + n-gram/retrieval generator + boundary-aware validity gate. Offline, numpy only.
 Gate zones: IN (supported by retrieved rows) / AT (uncertified) / BEYOND (index cannot represent request).
 A generated reply is INF(p|e), never ACT; unresolved is U/POSS, not 'false'. Gate scores are uncalibrated.
-Deps: numpy (required), tqdm (optional, progress bars). Usage: vocabpack.py data.jsonl --save x.pack --ask "..." | --load x.pack --chat | --eval-heldout 40"""
-import os, re, sys, gzip, json, math, pickle, random, socket, argparse, itertools
+Deps: numpy (required), tqdm (optional, progress bars). Usage: vocabpack.py data.jsonl --save x.pack --ask "..." | --load x.pack --chat | --eval-heldout 40
+Parallel training: --workers N (default: all cores; 1 = serial). Uses processes, not threads (pure-Python hot loops are GIL-bound);
+the result (merges, vocab, n-gram table) is identical for every worker count."""
+import os, re, sys, gzip, json, math, heapq, pickle, random, socket, argparse, itertools
+import multiprocessing as mp
 from collections import Counter, defaultdict
 import numpy as np
 try: from tqdm import tqdm
@@ -50,33 +53,117 @@ def split(triples, max_conv, hold, seed):
     flat = lambda ks: [t for k in ks for t in convs[k]]
     return flat(keys[nh:]), flat(keys[:nh])
 
+# ---- parallel helpers -----------------------------------------------------------------
+def _ctx():  # fork where it is cheap and safe (Linux); spawn elsewhere. Never forkserver (it needs socket.connect, which main() blocks).
+    return mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
+
+def _nw(workers, n_items, per_worker):  # cap workers so each one has enough work to beat the process/IPC overhead
+    return max(1, min(workers or 1, n_items // per_worker))
+
+def _slices(xs, k):  # k contiguous, order-preserving slices (order matters for deterministic n-gram tie order)
+    q, r = divmod(len(xs), k); out, i = [], 0
+    for j in range(k): out.append(xs[i:i + q + (j < r)]); i += q + (j < r)
+    return out
+
 # ---- BPE + index ----------------------------------------------------------------
-def train_bpe(text, n):
-    words = {tuple(bytes([b]) for b in w.encode()): c for w, c in Counter(PRETOK.findall(text)).items()}
-    merges = []
-    bar = tqdm(range(n), desc="BPE merges", unit="merge")
-    for _ in bar:
+def _wc_job(rows):  # pretokenise a slice of rows -> chunk counts (rows are self-delimiting, so slicing doesn't change tokens)
+    return Counter(PRETOK.findall("".join(f"{U}{i}\n{A}{o}\n{END}\n" for i, o in rows)))
+
+class _BPEShard:
+    """A slice of the word list. Pair counts are maintained incrementally: a merge only revisits words that contain the pair."""
+    def __init__(s, words):  # words: [(tuple_of_bytes, count)]
+        s.w, s.c, s.where = [list(t) for t, _ in words], [c for _, c in words], defaultdict(set)
+    def counts(s):
         pc = Counter()
-        for w, c in words.items():
-            for p in zip(w, w[1:]): pc[p] += c
-        if not pc or max(pc.values()) < 2: break
-        best = max(pc, key=pc.get); merges.append(best); new = {}
-        if hasattr(bar, "set_postfix"): bar.set_postfix(pair_count=pc[best], words=len(words))
-        for w, c in words.items():
-            o, i = [], 0
-            while i < len(w):
-                if i + 1 < len(w) and (w[i], w[i + 1]) == best: o.append(w[i] + w[i + 1]); i += 2
-                else: o.append(w[i]); i += 1
-            new[tuple(o)] = c
-        words = new
+        for i, w in enumerate(s.w):
+            for p in zip(w, w[1:]): pc[p] += s.c[i]; s.where[p].add(i)
+        return pc
+    def merge(s, best):  # -> {pair: count change}
+        a, b = best; ab = a + b; delta = {}
+        for i in s.where.pop(best, ()):
+            w, c = s.w[i], s.c[i]
+            for p in zip(w, w[1:]):
+                delta[p] = delta.get(p, 0) - c
+                if p != best: s.where[p].discard(i)
+            o, j = [], 0
+            while j < len(w):
+                if j + 1 < len(w) and w[j] == a and w[j + 1] == b: o.append(ab); j += 2
+                else: o.append(w[j]); j += 1
+            s.w[i] = o
+            for p in zip(o, o[1:]): delta[p] = delta.get(p, 0) + c; s.where[p].add(i)
+        return {p: d for p, d in delta.items() if d}
+
+def _bpe_worker(conn, words):
+    try:
+        sh = _BPEShard(words); conn.send(sh.counts())
+        while (best := conn.recv()) is not None: conn.send(sh.merge(best))
+    finally: conn.close()
+
+def train_bpe(wc, n, workers=1):
+    """wc: Counter of pretoken chunks. Words are sharded across worker processes; each merge is applied in parallel and only
+    count deltas travel back. Ties break on (count, pair), so the merge list does not depend on the worker count."""
+    words = [(tuple(bytes([b]) for b in w.encode()), c) for w, c in wc.items()]
+    k = _nw(workers, len(words), 5000); shards = [words[j::k] for j in range(k)]  # strided = balanced load
+    procs, conns, gc = [], [], Counter()
+    if k == 1: local = _BPEShard(shards[0]); gc.update(local.counts())
+    else:
+        ctx = _ctx()
+        for sh in shards:
+            a, b = ctx.Pipe(); pr = ctx.Process(target=_bpe_worker, args=(b, sh), daemon=True); pr.start(); b.close()
+            procs.append(pr); conns.append(a)
+        for a in conns: gc.update(a.recv())
+    heap = [(-c, p) for p, c in gc.items()]; heapq.heapify(heap); merges = []
+    bar = tqdm(range(n), desc=f"BPE merges ({k} proc)" if k > 1 else "BPE merges", unit="merge")
+    try:
+        for _ in bar:
+            while heap and gc.get(heap[0][1], 0) != -heap[0][0]: heapq.heappop(heap)  # drop stale heap entries
+            if not heap or -heap[0][0] < 2: break
+            cnt, best = -heap[0][0], heap[0][1]; merges.append(best)
+            if hasattr(bar, "set_postfix"): bar.set_postfix(pair_count=cnt, words=len(words))
+            if k == 1: deltas = [local.merge(best)]
+            else:
+                for a in conns: a.send(best)
+                deltas = [a.recv() for a in conns]
+            touched = set()
+            for d in deltas:
+                for p, v in d.items(): gc[p] += v; touched.add(p)
+            for p in touched:
+                if gc[p] > 0: heapq.heappush(heap, (-gc[p], p))
+                else: del gc[p]
+    finally:
+        for a in conns:
+            try: a.send(None)
+            except (OSError, ValueError): pass
+        for pr in procs: pr.join(timeout=5)
     return merges
 
+def _enc_init(merges, vocab):
+    global _ENC; _ENC = Index(merges, vocab, [], [], [], {})
+
+def _enc_job(texts): return [_ENC.enc(t)[0] for t in texts]
+
+def _ngram_count(items, order):  # items: [(stream, start)] -> {context tuple: Counter(next token)}
+    tab = defaultdict(Counter)
+    for st, b in items:
+        for i in range(max(b, 1), len(st)):
+            for k in range(1, min(order, i) + 1): tab[tuple(st[i - k:i])][st[i]] += 1
+    return tab
+
+def _ngram_job(a): return dict(_ngram_count(*a))
+
 class Index:
-    def __init__(s, merges, vocab, pairs, meta, heldout, info):
+    def __init__(s, merges, vocab, pairs, meta, heldout, info, workers=1):
         s.merges, s.vocab, s.pairs, s.meta, s.heldout, s.info = merges, vocab, pairs, meta, heldout, info
         s.rank = {m: i for i, m in enumerate(merges)}; s.lookup = {t: i for i, t in enumerate(vocab)}; s.cache = {}
-        s.ins = [s.enc(i)[0] for i, _ in tqdm(pairs, desc="encode instructions", unit="pair", disable=len(pairs) < 500)]
-        s.resp = [s.enc(o)[0] for _, o in tqdm(pairs, desc="encode responses", unit="pair", disable=len(pairs) < 500)]
+        k, n = _nw(workers, len(pairs), 500), len(pairs)
+        if k > 1:  # encode instructions then responses across processes; chunk order is preserved
+            texts = [i for i, _ in pairs] + [o for _, o in pairs]
+            with _ctx().Pool(k, _enc_init, (merges, vocab)) as pool:
+                enc = [v for part in tqdm(pool.imap(_enc_job, _slices(texts, k * 8)), total=k * 8, desc=f"encode ({k} proc)") for v in part]
+            s.ins, s.resp = enc[:n], enc[n:]
+        else:
+            s.ins = [s.enc(i)[0] for i, _ in tqdm(pairs, desc="encode instructions", unit="pair", disable=n < 500)]
+            s.resp = [s.enc(o)[0] for _, o in tqdm(pairs, desc="encode responses", unit="pair", disable=n < 500)]
         s.u, s.a, s.end = s.enc(U, "")[0], s.enc(A, "")[0], s.enc(END, "")[0]
         s.streams = [s.u + i + s.a + r + s.end for i, r in zip(s.ins, s.resp)]
         s.starts = [len(s.u) + len(i) + len(s.a) for i in s.ins]  # only learn transitions INSIDE the response
@@ -95,26 +182,37 @@ class Index:
         return v, len(toks) - len(v), len(toks)
     def dec(s, vids): return b"".join(s.vocab[v] for v in vids).decode("utf-8", "replace")
     @classmethod
-    def build(cls, train, held, vocab, info):
-        text = "".join(f"{U}{i}\n{A}{o}\n{END}\n" for i, o, _ in train)
-        merges = train_bpe(text, max(vocab - 256, 0))
+    def build(cls, train, held, vocab, info, workers=1):
+        rows = [(i, o) for i, o, _ in train]; k = _nw(workers, len(rows), 500); wc = Counter()
+        if k > 1:
+            with _ctx().Pool(k) as pool:
+                for part in tqdm(pool.imap(_wc_job, _slices(rows, k * 4)), total=k * 4, desc=f"pretokenize ({k} proc)"): wc.update(part)
+        else: wc = _wc_job(rows)
+        merges = train_bpe(wc, max(vocab - 256, 0), workers)
         tmp = cls(merges, [bytes([b]) for b in range(256)] + [a + b for a, b in merges], [], [], [], {})
-        freq = Counter(t for c in PRETOK.findall(text) for t in tmp.piece(c))
+        freq = Counter()
+        for c, n in wc.items():
+            for t in tmp.piece(c): freq[t] += n
         keep = sorted(freq, key=lambda t: -freq[t])[:vocab]
-        return cls(merges, keep, [(i, o) for i, o, _ in train], [m for *_, m in train], [list(h) for h in held], info)
+        return cls(merges, keep, rows, [m for *_, m in train], [list(h) for h in held], info, workers)
     def save(s, p):
         with gzip.open(p, "wb") as f: pickle.dump((s.merges, s.vocab, s.pairs, s.meta, s.heldout, s.info), f)
     @classmethod
-    def load(cls, p):
-        with gzip.open(p, "rb") as f: return cls(*pickle.load(f))
+    def load(cls, p, workers=1):
+        with gzip.open(p, "rb") as f: return cls(*pickle.load(f), workers=workers)
 
 # ---- retriever + generator --------------------------------------------------------
 class Gen:
-    def __init__(s, ix, order=4):
-        s.ix, s.order, s.tab = ix, order, defaultdict(Counter)
-        for st, b in tqdm(list(zip(ix.streams, ix.starts)), desc="n-gram table", unit="pair", disable=len(ix.streams) < 500):
-            for i in range(max(b, 1), len(st)):
-                for k in range(1, min(order, i) + 1): s.tab[tuple(st[i - k:i])][st[i]] += 1
+    def __init__(s, ix, order=4, workers=1):
+        s.ix, s.order = ix, order; items = list(zip(ix.streams, ix.starts)); k = _nw(workers, len(items), 500)
+        if k == 1: s.tab = _ngram_count(tqdm(items, desc="n-gram table", unit="pair", disable=len(items) < 500), order)
+        else:  # shard streams in order, count in parallel, merge in order: same counts AND same Counter insertion order as serial
+            s.tab = defaultdict(Counter)
+            with _ctx().Pool(k) as pool:
+                for part in tqdm(pool.imap(_ngram_job, [(c, order) for c in _slices(items, k)]), total=k, desc=f"n-gram table ({k} proc)"):
+                    for key, cnt in part.items():
+                        if key in s.tab: s.tab[key].update(cnt)
+                        else: s.tab[key] = cnt
         df = Counter(v for r in ix.ins for v in set(r)); n = max(len(ix.ins), 1)
         s.content = {v for v, _ in df.most_common()[40:]}
         s.idf = defaultdict(lambda: math.log(n + 1), {v: math.log(n / (1 + c)) for v, c in df.items()})
@@ -270,26 +368,27 @@ def eval_heldout(g, cfg, n, k, seed, truth=None):
 # ---- CLI -------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(); a = ap.add_argument
-    a("dataset", nargs="*"); a("--max-examples", type=int, default=2000); a("--holdout", type=float, default=.05)
+    a("dataset", nargs="*"); a("--max-examples", type=int, default=200000); a("--holdout", type=float, default=.05)
     a("--data-seed", type=int, default=0); a("--save"); a("--load"); a("--ask", default=""); a("--chat", action="store_true")
-    a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=8000)
+    a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=80000)
     a("--order", type=int, default=3); a("--n", type=int, default=300); a("--temp", type=float, default=.8); a("--bias", type=float, default=.1)
     a("--gamma", type=float, default=3.5); a("--rep", type=float, default=.15); a("--obey", type=float, default=1.7)
     a("--no-gate", action="store_true"); a("--strict", action="store_true"); a("--gate-k", type=int, default=3)
     a("--gate-rounds", type=int, default=4); a("--explain", action="store_true")
-    args = ap.parse_args()
+    a("--workers", type=int, default=0, help="training processes (0 = all cores, 1 = serial)")
+    args = ap.parse_args(); workers = args.workers or os.cpu_count() or 1
     def blocked(*_a, **_k): raise RuntimeError("network access is disabled: runs fully offline")
     for nm in ("create_connection", "getaddrinfo", "gethostbyname"): setattr(socket, nm, blocked)
     socket.socket.connect = socket.socket.connect_ex = blocked
-    if args.load: ix = Index.load(args.load)
+    if args.load: ix = Index.load(args.load, workers)
     else:
         if not args.dataset: ap.error("give dataset files/folders or --load")
         train, held = split(list(load_rows(args.dataset)), args.max_examples, args.holdout, args.data_seed)
         if not train: ap.error("no (instruction, response) pairs found")
-        ix = Index.build(train, held, args.vocab, dict(source=args.dataset, vocab=args.vocab))
+        ix = Index.build(train, held, args.vocab, dict(source=args.dataset, vocab=args.vocab), workers)
         if args.save: ix.save(args.save)
     print(f"index: {len(ix.pairs):,} pairs, {len(ix.vocab)} tokens, {len(ix.heldout):,} held out", file=sys.stderr)
-    g = Gen(ix, args.order); cfg = dict(n=args.n, temperature=args.temp, bias=args.bias, gamma=args.gamma, rep=args.rep, obey=args.obey)
+    g = Gen(ix, args.order, workers); cfg = dict(n=args.n, temperature=args.temp, bias=args.bias, gamma=args.gamma, rep=args.rep, obey=args.obey)
     def answer(q, seed):
         s = sampler(g, q, cfg, seed)
         if args.no_gate: return s()[0]
