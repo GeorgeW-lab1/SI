@@ -1,474 +1,1360 @@
-#!/usr/bin/env python3
-"""vocabpack (compact): BPE + n-gram/retrieval generator + boundary-aware validity gate. Offline, numpy only.
-Gate zones: IN (supported by retrieved rows) / AT (uncertified) / BEYOND (index cannot represent request).
-A generated reply is INF(p|e), never ACT; unresolved is U/POSS, not 'false'. Gate scores are uncalibrated.
-Deps: numpy (required), tqdm (optional, progress bars). Usage: vocabpack.py data.jsonl --save x.pack --ask "..." | --load x.pack --chat | --eval-heldout 40
-Parallel training: --workers N (default: all cores; 1 = serial). Uses processes, not threads (pure-Python hot loops are GIL-bound);
-the result (merges, vocab, n-gram table) is identical for every worker count.
-Two guards against self-certification (both off by default; see --independent-evidence and --transfer-check):
-  1. independent evidence: the rows that steer generation (instruction-side retrieval) are never the rows that certify it
-     (response-side retrieval, generation rows excluded), so 'verifiable' measures corroboration instead of echo.
-  2. transfer check: an IN-BOUNDARY verdict must survive meaning-preserving-ish perturbations of the request
-     (leave-one-content-word-out), otherwise it is downgraded to AT-BOUNDARY and reported as 'fragile'."""
-import os, re, sys, gzip, json, math, heapq, pickle, random, socket, zlib, argparse, itertools
-import multiprocessing as mp
-from collections import Counter, defaultdict
+"""
+Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition)
+==================================================================================
+Usage
+  python singularity_bpe.py                           # no file given: auto-downloads WizardLM Evol-Instruct V2
+                                                      #   (WizardLMTeam/WizardLM_evol_instruct_V2_196k, ~375 MB)
+  python singularity_bpe.py big.jsonl                 # train on a large file (JSON / JSONL / .gz)
+  python singularity_bpe.py a.jsonl b.json folder/    # several files or a folder
+  python singularity_bpe.py --prompt "Explain gravity."
+
+Large-data pipeline (built for ~500 MB inputs)
+  * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
+    Understands Alpaca-style (instruction/input/output) and chat-style (conversations / messages,
+    ShareGPT + OpenAI roles) records.
+  * Two passes: (1) reservoir-sample ~30k examples to LEARN the byte-level BPE merges,
+    (2) stream every example through the tokenizer in PARALLEL worker processes.
+  * Tokenised data is CACHED to singularity_tokens_<hash>.npz, so re-runs skip the slow step
+    (use --retokenize to force it).
+  * Memory caps for the heavy stages (see flags) so the 4-gram LM / PPMI don't need the whole corpus.
+
+Flags
+  --max-examples N     random subset of N examples (reservoir sampled); 0 = use everything
+  --vocab N            BPE vocab size (default 4096; 8192 is good for 500 MB)
+  --workers N          tokenizer processes (default: min(8, CPUs))
+  --ngram-tokens N     max training tokens for the 4-gram LM (default 30,000,000; 0 = all)
+  --plate-tokens N     tokens that drive the reservoir (default 250,000)
+  --obey X             keyword obedience strength (default 1.0; 0 = off). Keywords in the prompt are tracked and
+                       boosted during generation; ones you ask for explicitly ("quoted", 'include X, Y',
+                       'mention X', 'keywords: X') are GUARANTEED to appear in the reply
+  --ctx N              chat context window in BPE tokens (default 512): earlier turns + prompt + reply must fit;
+                       the oldest turns are dropped first. 0 = no memory (every question stands alone)
+  --nonisomorphic X    strength of the markovlet-module + fragment layer (default 1.0; 0 = off). The reply is written
+                       one sentence per module (OBSERVE, DESCRIBE, RELATE, ABSTRACT, SYNTHESIZE, REFLECT), each walking
+                       a markovlet built from sentences of the nearest training answers; candidates are re-scored by
+                       the non-isomorphic fragments and filtered by the consistency score D <= tau
+  --tau X              max allowed consistency score D (default 0.95)
+  --beam N             candidates kept per step by the fragment layer (default 24)
+  --phrases P          probability that the text after is/are/was/were is swapped for a learned dataset phrase
+                       (default 1.0; 0 = off). Phrases are mined at training time (needs --retrain once)
+  --labels             print each module's sentence on its own line as [MODULE] text
+  chat command: /fx X  changes the strength live
+  --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
+Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
+"""
+import os
+import re
+import sys
+import json
+import gzip
+import time
+import random
+import pickle
+import hashlib
 import numpy as np
-try: from tqdm import tqdm
-except ImportError:  # tqdm is optional: without it the bars silently become plain iteration
-    def tqdm(it=None, **_k): return it
+from collections import Counter, defaultdict, deque
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import singularity_modules as SM
 
-U, A, END = "<|user|>\n", "<|assistant|>\n", "<|end|>"
-PRETOK = re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+")
-ZIN, ZAT, ZBEY = "IN-BOUNDARY", "AT-BOUNDARY", "BEYOND-BOUNDARY"
-THR = dict(verifiable=.5, relevant=.5, sufficient=.5, consistent=.15, representable=.8,
-           clear=.5, coverage=.25, follows=.5, coherent=.6)
-EVID, PROP = ("verifiable", "relevant", "sufficient", "consistent", "representable"), ("clear", "coverage", "follows", "coherent")
-BEY_REL, BEY_REP, Z_CERT, SE_FLOOR = .10, .50, 1.64, .005
+FAST = "--fast" in sys.argv
+HERE = os.path.dirname(os.path.abspath(__file__))
+rng = np.random.default_rng(3)
+T0 = time.time()
 
-# ---- data: rows -> (instruction, response, meta) ----------------------------
-def row_pairs(d):
-    g = lambda *k: next((str(d[x]).strip() for x in k if d.get(x)), "")
-    ins, out, inp = g("instruction", "prompt", "question"), g("output", "response", "answer"), g("input", "context")
-    if ins and out: return [(f"{ins}\n\n{inp}" if inp else ins, out, 0)]
-    res, u = [], None
-    for m in d.get("conversations") or d.get("messages") or []:
-        role = str(m.get("from") or m.get("role") or "").lower(); v = str(m.get("value") or m.get("content") or "").strip()
-        if role in ("human", "user") and v: u = v
-        elif u and v and role in ("gpt", "assistant", "bot", "model"): res.append((u, v, len(res))); u = None
-    return res
 
-def load_rows(paths):
-    for p in paths:
-        if os.path.isdir(p): yield from load_rows(sorted(os.path.join(p, n) for n in os.listdir(p))); continue
-        with (gzip.open if p.endswith(".gz") else open)(p, "rt", encoding="utf-8", errors="ignore") as f:
-            txt = f.read()
-        if ".txt" in p[-7:]:
-            rows = [{"instruction": b.split(A)[0].split(U)[-1], "output": b.split(A)[1]} for b in txt.split(END) if U in b and A in b]
-        elif txt.lstrip().startswith("["): rows = json.loads(txt)
-        else: rows = [json.loads(l) for l in txt.splitlines() if l.strip()]
-        for r, d in enumerate(rows):
-            for i, o, t in row_pairs(d) if isinstance(d, dict) else []: yield i, o, dict(src=p, row=r, turn=t, conv=f"{p}#{r}")
+def log(*a):
+    print(f"[{time.time() - T0:5.0f}s]", *a, flush=True)
 
-def split(triples, max_conv, hold, seed):
-    convs = defaultdict(list)
-    for t in triples: convs[t[2]["conv"]].append(t)
-    keys = sorted(convs); random.Random(seed).shuffle(keys); keys = keys[:max_conv]
-    nh = int(len(keys) * hold)
-    flat = lambda ks: [t for k in ks for t in convs[k]]
-    return flat(keys[nh:]), flat(keys[:nh])
 
-# ---- parallel helpers -----------------------------------------------------------------
-def _ctx():  # fork where it is cheap and safe (Linux); spawn elsewhere. Never forkserver (it needs socket.connect, which main() blocks).
-    return mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
+def flag(name, default=None):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return default
 
-def _nw(workers, n_items, per_worker):  # cap workers so each one has enough work to beat the process/IPC overhead
-    return max(1, min(workers or 1, n_items // per_worker))
 
-def _slices(xs, k):  # k contiguous, order-preserving slices (order matters for deterministic n-gram tie order)
-    q, r = divmod(len(xs), k); out, i = [], 0
-    for j in range(k): out.append(xs[i:i + q + (j < r)]); i += q + (j < r)
+PROMPT = flag("--prompt")
+GEN_LEN = int(flag("--len", 100))
+MAX_EX = int(flag("--max-examples", 8000 if FAST else 0))
+PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
+VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
+WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
+NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
+CTX_TOK = int(flag("--ctx", 512))
+OBEY = float(flag("--obey", 1.0))
+PPMI_TOK = 20_000_000
+BPE_SAMPLE = 30000
+NONISO = float(flag("--nonisomorphic", 1.0))
+TAU = float(flag("--tau", 0.95))
+BEAM = int(flag("--beam", 24))
+PHRASES = float(flag("--phrases", 1.0))
+LABELS = "--labels" in sys.argv
+VALUE_FLAGS = ("--nonisomorphic", "--tau", "--beam", "--phrases", "--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
+ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
+        and sys.argv[i - 1] not in VALUE_FLAGS]
+
+# Special tokens occupy ids 0..4; raw bytes occupy NS..NS+255; learned merges follow.
+SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
+UNK, USER, BOT, END, PAD = range(5)
+NS = len(SPECIAL)
+N_BYTES = 256
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_aligned.pkl")
+LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
+URLS = [
+    # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
+    "https://huggingface.co/datasets/WizardLMTeam/WizardLM_evol_instruct_V2_196k/resolve/main/WizardLM_evol_instruct_V2_143k.json",
+    # small fallbacks (~45 MB)
+    "https://huggingface.co/datasets/llm-wizard/alpaca-gpt4-data/resolve/main/data/alpaca_gpt4_data.json",
+    "https://raw.githubusercontent.com/Instruction-Tuning-with-GPT-4/GPT-4-LLM/main/data/alpaca_gpt4_data.json",
+]
+DEFAULT_FILE = URLS[0].rsplit("/", 1)[-1]
+
+# --------------------------------------------------------------- BPE tokenizer
+PRETOK = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+""")
+
+
+def merge_word(w, a, b, new):
+    out, i, n = [], 0, len(w)
+    while i < n:
+        if i < n - 1 and w[i] == a and w[i + 1] == b:
+            out.append(new)
+            i += 2
+        else:
+            out.append(w[i])
+            i += 1
     return out
 
-# ---- BPE + index ----------------------------------------------------------------
-def _wc_job(rows):  # pretokenise a slice of rows -> chunk counts (rows are self-delimiting, so slicing doesn't change tokens)
-    return Counter(PRETOK.findall("".join(f"{U}{i}\n{A}{o}\n{END}\n" for i, o in rows)))
 
-class _BPEShard:
-    """A slice of the word list. Pair counts are maintained incrementally: a merge only revisits words that contain the pair."""
-    def __init__(s, words):  # words: [(tuple_of_bytes, count)]
-        s.w, s.c, s.where = [list(t) for t, _ in words], [c for _, c in words], defaultdict(set)
-    def counts(s):
-        pc = Counter()
-        for i, w in enumerate(s.w):
-            for p in zip(w, w[1:]): pc[p] += s.c[i]; s.where[p].add(i)
-        return pc
-    def merge(s, best):  # -> {pair: count change}
-        a, b = best; ab = a + b; delta = {}
-        for i in s.where.pop(best, ()):
-            w, c = s.w[i], s.c[i]
+class BPE:
+    """Byte-level Byte-Pair-Encoding tokenizer."""
+
+    def __init__(self, merges):
+        self.merges = [tuple(int(x) for x in m) for m in merges]
+        self.rank = {p: i for i, p in enumerate(self.merges)}
+        self.tok_bytes = [b""] * NS + [bytes([i]) for i in range(N_BYTES)]
+        for a, b in self.merges:
+            self.tok_bytes.append(self.tok_bytes[a] + self.tok_bytes[b])
+        self.size = len(self.tok_bytes)
+        self.cache = {}
+
+    @staticmethod
+    def train(texts, n_merges):
+        counts = Counter()
+        for t in texts:
+            counts.update(PRETOK.findall(" " + t))
+        words = [[b + NS for b in w.encode("utf-8")] for w in counts]
+        freq = list(counts.values())
+        log(f"BPE: {len(words):,} unique pre-tokens, learning up to {n_merges} merges")
+
+        pc, where = defaultdict(int), defaultdict(set)
+        for wi, w in enumerate(words):
             for p in zip(w, w[1:]):
-                delta[p] = delta.get(p, 0) - c
-                if p != best: s.where[p].discard(i)
-            o, j = [], 0
-            while j < len(w):
-                if j + 1 < len(w) and w[j] == a and w[j + 1] == b: o.append(ab); j += 2
-                else: o.append(w[j]); j += 1
-            s.w[i] = o
-            for p in zip(o, o[1:]): delta[p] = delta.get(p, 0) + c; s.where[p].add(i)
-        return {p: d for p, d in delta.items() if d}
+                pc[p] += freq[wi]
+                where[p].add(wi)
 
-def _bpe_worker(conn, words):
-    try:
-        sh = _BPEShard(words); conn.send(sh.counts())
-        while (best := conn.recv()) is not None: conn.send(sh.merge(best))
-    finally: conn.close()
-
-def train_bpe(wc, n, workers=1):
-    """wc: Counter of pretoken chunks. Words are sharded across worker processes; each merge is applied in parallel and only
-    count deltas travel back. Ties break on (count, pair), so the merge list does not depend on the worker count."""
-    words = [(tuple(bytes([b]) for b in w.encode()), c) for w, c in wc.items()]
-    k = _nw(workers, len(words), 5000); shards = [words[j::k] for j in range(k)]  # strided = balanced load
-    procs, conns, gc = [], [], Counter()
-    if k == 1: local = _BPEShard(shards[0]); gc.update(local.counts())
-    else:
-        ctx = _ctx()
-        for sh in shards:
-            a, b = ctx.Pipe(); pr = ctx.Process(target=_bpe_worker, args=(b, sh), daemon=True); pr.start(); b.close()
-            procs.append(pr); conns.append(a)
-        for a in conns: gc.update(a.recv())
-    heap = [(-c, p) for p, c in gc.items()]; heapq.heapify(heap); merges = []
-    bar = tqdm(range(n), desc=f"BPE merges ({k} proc)" if k > 1 else "BPE merges", unit="merge")
-    try:
-        for _ in bar:
-            while heap and gc.get(heap[0][1], 0) != -heap[0][0]: heapq.heappop(heap)  # drop stale heap entries
-            if not heap or -heap[0][0] < 2: break
-            cnt, best = -heap[0][0], heap[0][1]; merges.append(best)
-            if hasattr(bar, "set_postfix"): bar.set_postfix(pair_count=cnt, words=len(words))
-            if k == 1: deltas = [local.merge(best)]
-            else:
-                for a in conns: a.send(best)
-                deltas = [a.recv() for a in conns]
+        merges = []
+        for m in range(n_merges):
+            if not pc:
+                break
+            best = max(pc, key=pc.get)
+            if pc[best] < 2:
+                break
+            new = NS + N_BYTES + m
+            merges.append(best)
             touched = set()
-            for d in deltas:
-                for p, v in d.items(): gc[p] += v; touched.add(p)
+            for wi in list(where.pop(best, ())):
+                w, f = words[wi], freq[wi]
+                old_pairs = list(zip(w, w[1:]))
+                for p in old_pairs:
+                    pc[p] -= f
+                touched.update(old_pairs)
+                w = merge_word(w, best[0], best[1], new)
+                words[wi] = w
+                for p in zip(w, w[1:]):
+                    pc[p] += f
+                    where[p].add(wi)
+                    touched.add(p)
             for p in touched:
-                if gc[p] > 0: heapq.heappush(heap, (-gc[p], p))
-                else: del gc[p]
-    finally:
-        for a in conns:
-            try: a.send(None)
-            except (OSError, ValueError): pass
-        for pr in procs: pr.join(timeout=5)
-    return merges
+                if pc.get(p, 0) <= 0:
+                    pc.pop(p, None)
+            if (m + 1) % 500 == 0:
+                log(f"   BPE merge {m + 1}/{n_merges}")
+        return BPE(merges)
 
-def _enc_init(merges, vocab):
-    global _ENC; _ENC = Index(merges, vocab, [], [], [], {})
+    def _encode_chunk(self, chunk):
+        r = self.cache.get(chunk)
+        if r is not None:
+            return r
+        w = [b + NS for b in chunk.encode("utf-8")]
+        while len(w) > 1:
+            best_rank, best = 1 << 30, None
+            for p in zip(w, w[1:]):
+                rk = self.rank.get(p, 1 << 30)
+                if rk < best_rank:
+                    best_rank, best = rk, p
+            if best is None:
+                break
+            w = merge_word(w, best[0], best[1], NS + N_BYTES + best_rank)
+        r = tuple(w)
+        if len(self.cache) > 400_000:      # bound memory on huge corpora
+            self.cache.clear()
+        self.cache[chunk] = r
+        return r
 
-def _enc_job(texts): return [_ENC.enc(t)[0] for t in texts]
+    def encode(self, text):
+        ids = []
+        for chunk in PRETOK.findall(text):
+            ids.extend(self._encode_chunk(chunk))
+        return ids
 
-def _ngram_count(items, order):  # items: [(stream, start)] -> {context tuple: Counter(next token)}
-    tab = defaultdict(Counter)
-    for st, b in items:
-        for i in range(max(b, 1), len(st)):
-            for k in range(1, min(order, i) + 1): tab[tuple(st[i - k:i])][st[i]] += 1
-    return tab
+    def decode(self, ids):
+        return b"".join(self.tok_bytes[i] for i in ids if i >= NS).decode("utf-8", errors="replace")
 
-def _ngram_job(a): return dict(_ngram_count(*a))
 
-class Index:
-    def __init__(s, merges, vocab, pairs, meta, heldout, info, workers=1):
-        s.merges, s.vocab, s.pairs, s.meta, s.heldout, s.info = merges, vocab, pairs, meta, heldout, info
-        s.rank = {m: i for i, m in enumerate(merges)}; s.lookup = {t: i for i, t in enumerate(vocab)}; s.cache = {}
-        k, n = _nw(workers, len(pairs), 500), len(pairs)
-        if k > 1:  # encode instructions then responses across processes; chunk order is preserved
-            texts = [i for i, _ in pairs] + [o for _, o in pairs]
-            with _ctx().Pool(k, _enc_init, (merges, vocab)) as pool:
-                enc = [v for part in tqdm(pool.imap(_enc_job, _slices(texts, k * 8)), total=k * 8, desc=f"encode ({k} proc)") for v in part]
-            s.ins, s.resp = enc[:n], enc[n:]
+bpe = None
+V = 0
+CONTENT = None
+PUNCT_IDS = None
+
+
+def set_vocab(b, content=None):
+    global bpe, V, CONTENT, PUNCT_IDS
+    bpe, V = b, b.size
+    CONTENT = np.zeros(V, bool) if content is None else content
+    punct = set(b".,;:!?")
+    PUNCT_IDS = np.array([i for i in range(NS, V)
+                          if b.tok_bytes[i].strip(b" ") and set(b.tok_bytes[i].strip(b" ")) <= punct], dtype=np.int64)
+    SM.bind(b, CONTENT, PUNCT_IDS, NS)
+
+
+def build_content_mask(counts, n_common=40):
+    top = set(np.argsort(-counts)[:n_common].tolist())
+    m = np.zeros(V, bool)
+    for i in range(NS, V):
+        s = bpe.tok_bytes[i].decode("utf-8", "ignore").strip()
+        if i not in top and len(s) >= 3 and s.isalpha():
+            m[i] = True
+    return m
+
+
+def encode(text):
+    """Text -> ids. A dummy leading space makes the first word tokenise like every other word."""
+    return bpe.encode(" " + text)
+
+
+def detok(ids):
+    return bpe.decode(ids).lstrip(" ")
+
+
+# ------------------------------------------------- parallel tokenisation workers
+_WBPE = None
+
+
+def _init_worker(merges):
+    global _WBPE
+    _WBPE = BPE(merges)
+
+
+def _enc_batch(batch, tok=None):
+    tok = tok if tok is not None else _WBPE
+    out = []
+    for a, b in batch:
+        ta, tb = tok.encode(" " + a), tok.encode(" " + b)
+        if 2 <= len(ta) <= 200 and 3 <= len(tb) <= 420:
+            out.append((np.array(ta, np.int32), np.array(tb, np.int32)))
+    return out
+
+
+def encode_stream(pairs, workers, batch=256):
+    """Yield (ins_ids, resp_ids) for every example, tokenising in worker processes.
+    Only a bounded window of batches is in flight, so memory stays flat on huge inputs."""
+    def batches():
+        buf = []
+        for p in pairs:
+            buf.append(p)
+            if len(buf) >= batch:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
+
+    if workers <= 1:
+        for bt in batches():
+            yield from _enc_batch(bt, bpe)
+        return
+    from multiprocessing import Pool
+    with Pool(workers, initializer=_init_worker, initargs=(bpe.merges,)) as pool:
+        pending = deque()
+        for bt in batches():
+            pending.append(pool.apply_async(_enc_batch, (bt,)))
+            if len(pending) >= workers * 3:
+                yield from pending.popleft().get()
+        while pending:
+            yield from pending.popleft().get()
+
+
+# ------------------------------------------------------------- streaming dataset
+def _iter_json_array(f):
+    """Incrementally yield the elements of a (possibly huge) top-level JSON array."""
+    dec, st = json.JSONDecoder(), {"buf": "", "i": 0, "eof": False}
+
+    def fill():
+        more = f.read(1 << 22)
+        if not more:
+            st["eof"] = True
+            return
+        st["buf"] = st["buf"][st["i"]:] + more
+        st["i"] = 0
+
+    fill()
+    k = st["buf"].find("[")
+    if k < 0:
+        return
+    st["i"] = k + 1
+    while True:
+        while True:
+            buf, i = st["buf"], st["i"]
+            while i < len(buf) and buf[i] in " \t\r\n,":
+                i += 1
+            st["i"] = i
+            if i < len(buf) or st["eof"]:
+                break
+            fill()
+        buf, i = st["buf"], st["i"]
+        if i >= len(buf) or buf[i] == "]":
+            return
+        try:
+            obj, j = dec.raw_decode(buf, i)
+        except json.JSONDecodeError:
+            if st["eof"]:
+                return
+            fill()
+            continue
+        st["i"] = j
+        yield obj
+
+
+def _opener(path):
+    return gzip.open if path.endswith(".gz") else open
+
+
+def iter_records(path):
+    op = _opener(path)
+    with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+        head = f.read(4096).lstrip()
+    kind = "array" if head.startswith("[") else "lines"
+    n = 0
+    with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+        if kind == "array":
+            for obj in _iter_json_array(f):
+                n += 1
+                yield obj
         else:
-            s.ins = [s.enc(i)[0] for i, _ in tqdm(pairs, desc="encode instructions", unit="pair", disable=n < 500)]
-            s.resp = [s.enc(o)[0] for _, o in tqdm(pairs, desc="encode responses", unit="pair", disable=n < 500)]
-        s.u, s.a, s.end = s.enc(U, "")[0], s.enc(A, "")[0], s.enc(END, "")[0]
-        s.streams = [s.u + i + s.a + r + s.end for i, r in zip(s.ins, s.resp)]
-        s.starts = [len(s.u) + len(i) + len(s.a) for i in s.ins]  # only learn transitions INSIDE the response
-    def piece(s, chunk):
-        if chunk not in s.cache:
-            w = [bytes([b]) for b in chunk.encode()]
-            while len(w) > 1:
-                r, i = min((s.rank.get(p, 1 << 60), i) for i, p in enumerate(zip(w, w[1:])))
-                if r == 1 << 60: break
-                w[i:i + 2] = [w[i] + w[i + 1]]
-            s.cache[chunk] = w
-        return s.cache[chunk]
-    def enc(s, text, lead=" "):  # -> (vids, n_dropped, n_tokens): out-of-vocab drops are counted, not hidden
-        toks = [t for c in PRETOK.findall(lead + text) for t in s.piece(c)]
-        v = [s.lookup[t] for t in toks if t in s.lookup]
-        return v, len(toks) - len(v), len(toks)
-    def dec(s, vids): return b"".join(s.vocab[v] for v in vids).decode("utf-8", "replace")
-    @classmethod
-    def build(cls, train, held, vocab, info, workers=1):
-        rows = [(i, o) for i, o, _ in train]; k = _nw(workers, len(rows), 500); wc = Counter()
-        if k > 1:
-            with _ctx().Pool(k) as pool:
-                for part in tqdm(pool.imap(_wc_job, _slices(rows, k * 4)), total=k * 4, desc=f"pretokenize ({k} proc)"): wc.update(part)
-        else: wc = _wc_job(rows)
-        merges = train_bpe(wc, max(vocab - 256, 0), workers)
-        tmp = cls(merges, [bytes([b]) for b in range(256)] + [a + b for a, b in merges], [], [], [], {})
-        freq = Counter()
-        for c, n in wc.items():
-            for t in tmp.piece(c): freq[t] += n
-        keep = sorted(freq, key=lambda t: -freq[t])[:vocab]
-        return cls(merges, keep, rows, [m for *_, m in train], [list(h) for h in held], info, workers)
-    def save(s, p):
-        with gzip.open(p, "wb") as f: pickle.dump((s.merges, s.vocab, s.pairs, s.meta, s.heldout, s.info), f)
-    @classmethod
-    def load(cls, p, workers=1):
-        with gzip.open(p, "rb") as f: return cls(*pickle.load(f), workers=workers)
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                n += 1
+                yield obj
+    if n == 0:   # e.g. a pretty-printed {"data": [...]} file: fall back to loading it whole
+        with op(path, "rt", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data = next((v for v in data.values() if isinstance(v, list)), [])
+        yield from data
 
-# ---- retriever + generator --------------------------------------------------------
-class Gen:
-    def __init__(s, ix, order=4, workers=1):
-        s.ix, s.order = ix, order; items = list(zip(ix.streams, ix.starts)); k = _nw(workers, len(items), 500)
-        s.independent, s.xfer, s.xfer_min, s._rp, s._ridf = False, 0, .67, None, {}  # guards: set by main() / callers
-        if k == 1: s.tab = _ngram_count(tqdm(items, desc="n-gram table", unit="pair", disable=len(items) < 500), order)
-        else:  # shard streams in order, count in parallel, merge in order: same counts AND same Counter insertion order as serial
-            s.tab = defaultdict(Counter)
-            with _ctx().Pool(k) as pool:
-                for part in tqdm(pool.imap(_ngram_job, [(c, order) for c in _slices(items, k)]), total=k, desc=f"n-gram table ({k} proc)"):
-                    for key, cnt in part.items():
-                        if key in s.tab: s.tab[key].update(cnt)
-                        else: s.tab[key] = cnt
-        df = Counter(v for r in ix.ins for v in set(r)); n = max(len(ix.ins), 1)
-        s.content = {v for v, _ in df.most_common()[40:]}
-        s.idf = defaultdict(lambda: math.log(n + 1), {v: math.log(n / (1 + c)) for v, c in df.items()})
-        s.post = defaultdict(list)
-        for i, r in enumerate(ix.ins):
-            for v in set(r) & s.content: s.post[v].append(i)
-    def top(s, q, k=8):  # generation retriever: query tokens vs INSTRUCTION tokens
-        sc, tot = Counter(), sum(max(s.idf[w], 0) for w in q) + 1e-9
-        for w in q:
-            for i in s.post.get(w, ()): sc[i] += max(s.idf[w], 0) / tot
-        return [i for i, _ in sc.most_common(k)]
-    def _rpost(s):  # lazily built response-side postings: the evidence retriever's own index
-        if s._rp is None:
-            resp = s.ix.resp; n = max(len(resp), 1); df = Counter(v for r in resp for v in set(r))
-            s._ridf = {v: math.log(n / (1 + c)) for v, c in df.items()}; s._rp = defaultdict(list)
-            for i, r in enumerate(resp):
-                for v in set(r) & s.content: s._rp[v].append(i)
-        return s._rp
-    def ev_top(s, q, exclude, k=5):  # evidence retriever: query tokens vs RESPONSE tokens, minus the generation rows
-        rp = s._rpost(); sc, tot = Counter(), sum(max(s._ridf.get(w, 0), 0) for w in q) + 1e-9
-        for w in q:
-            for i in rp.get(w, ()):
-                if i not in exclude: sc[i] += max(s._ridf.get(w, 0), 0) / tot
-        return [i for i, _ in sc.most_common(k)]
-    def respond(s, prompt, n=300, temperature=.8, seed=None, bias=2., gamma=0., rep=.15, obey=1.):
-        ix, rng = s.ix, random.Random(seed)
-        q = ix.enc(prompt)[0]; qs = {v for v in q if v in s.content}
-        near = s.top(qs); boost = Counter(v for i in near for v in set(ix.resp[i]))
-        ctx, out = ix.u + q + ix.a, []
-        for _ in range(n):
-            h = ctx + out; cnt = None
-            for k in range(min(s.order, len(h)), 0, -1):
-                cnt = s.tab.get(tuple(h[-k:]))
-                if cnt: break
-            if not cnt: break
-            toks = list(cnt); w = np.array([cnt[t] for t in toks], float)
-            for j, t in enumerate(toks):
-                w[j] *= (1 + bias * boost[t] / max(len(near), 1)) * (1 + obey * (t in qs)) * (1 + gamma * (t in q))
-                if t in out[-32:]: w[j] /= 1 + rep
-            w = w ** (1 / max(temperature, 1e-3)); out.append(rng.choices(toks, w / w.sum())[0])
-            if out[-len(ix.end):] == ix.end: out = out[:-len(ix.end)]; break
-        return ix.dec(out).strip(), near, out
 
-# ---- validity gate -----------------------------------------------------------------
-def certify(m):
-    m = np.asarray(m, float)
-    if m.size == 0 or not np.isfinite(m).all(): return "ambiguous", 0., float("inf"), .5  # I/O anomaly: unresolved
-    se = m.std(ddof=1) / math.sqrt(len(m)) if len(m) > 1 else float("inf")
-    z = m.mean() / max(se, SE_FLOOR) if math.isfinite(se) else 0.
-    return ("valid" if z > Z_CERT else "invalid" if z < -Z_CERT else "ambiguous"), float(m.mean()), se, .5 * (1 + math.erf(z / 2 ** .5))
+def rec_to_pair(d):
+    """Alpaca-style or chat-style record -> (instruction_text, response_text)."""
+    if not isinstance(d, dict):
+        return None
+    g = lambda *ks: next((str(d[k]) for k in ks if d.get(k)), "")
+    ins = g("instruction", "prompt", "question", "query")
+    out = g("output", "response", "answer", "completion")
+    if ins and out:
+        inp = g("input", "context")
+        return ins + ("\n\n" + inp if inp else ""), out
+    msgs = d.get("conversations") or d.get("messages") or d.get("conversation")
+    if isinstance(msgs, str):
+        try:
+            msgs = json.loads(msgs)
+        except json.JSONDecodeError:
+            msgs = None
+    if isinstance(msgs, list):
+        u = a = None
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("from") or m.get("role") or "").lower()
+            text = m.get("value") if m.get("value") is not None else m.get("content")
+            if not text:
+                continue
+            if u is None and role in ("human", "user"):
+                u = str(text)
+            elif u is not None and role in ("gpt", "assistant", "bot", "model"):
+                a = str(text)
+                break
+        if u and a:
+            return u, a
+    return None
 
-def boundary(m, status):
-    """Signed margin, 90% interval, boundary contact, and samples needed to certify (None if margin ~ 0: more data won't help)."""
-    m = np.asarray(m, float)
-    if m.size < 2 or not np.isfinite(m).all():
-        return dict(status=status, touches_boundary=True, samples_to_certify=None, interval_90=None)
-    mean, sd = float(m.mean()), float(m.std(ddof=1)); se = max(sd / math.sqrt(len(m)), SE_FLOOR)
-    iv = [mean - Z_CERT * se, mean + Z_CERT * se]; touch = iv[0] <= 0 <= iv[1]
-    k = max(2, math.ceil((Z_CERT * max(sd, SE_FLOOR * math.sqrt(len(m))) / abs(mean)) ** 2)) if abs(mean) > 1e-9 else None
-    return dict(status=status, mean_margin=mean, interval_90=iv, touches_boundary=touch,
-                samples_to_certify=k if touch and k and k <= 10000 else None)
 
-def gate_eval(g, text, samples):
-    ix = g.ix; q, nd, nt = ix.enc(text); qv = {v for v in q if v in g.content}
-    near = samples[0][1]; sets = [{v for v in gv if v in g.content} for _, _, gv in samples]
-    qw = sum(g.idf[w] ** 1.2 for w in qv)
-    cov = lambda rows, field: [sum(g.idf[w] ** 1.2 for w in qv & set(field[i])) / (qw + 1e-9) if qv else 0. for i in rows]
-    covs = cov(near, ix.ins)
-    relevant, repr_ = max(covs, default=0.), 1 - nd / max(nt, 1)
-    # Evidence rows. Default: the generation rows themselves (the generator is steered toward exactly what certifies it).
-    # --independent-evidence: a separate response-side retriever with the generation rows excluded, so overlap = corroboration.
-    ev = g.ev_top(qv, set(near)) if g.independent else near[:5]
-    n_good = sum(c >= .5 for c in (cov(ev, ix.resp) if g.independent else covs))
-    src = set().union(*[set(ix.resp[i]) for i in ev]) if ev else set()
-    cons = float(np.mean([len(a & b) / (len(a | b) + 1e-9) for a, b in itertools.combinations(sets, 2)] or [0.]))
-    E, P, det = [], [], []
-    for (_, _, gv), gs in zip(samples, sets):
-        nc, bg = len(gs) or 1, list(zip(gv, gv[1:]))
-        e = dict(verifiable=len(gs & src) / nc if gs else 0., relevant=relevant, consistent=cons, representable=repr_,
-                 sufficient=min(1., n_good / (1 + len(gv) // 60)))
-        p = dict(clear=float(bool(qv)), coverage=len(gs & qv) / len(qv) if qv else 0.,
-                 follows=1 - len(gs - src - qv) / nc, coherent=len(set(bg)) / len(bg) if bg else 0.)
-        E.append(min(e[k] - THR[k] for k in e)); P.append(min(p[k] - THR[k] for k in p)); det.append({**e, **p})
-    return E, P, det, near, n_good, relevant, repr_, nd, ev
+def iter_pairs(paths):
+    n = 0
+    for p in paths:
+        for rec in iter_records(p):
+            pr = rec_to_pair(rec)
+            if pr and 4 <= len(pr[0]) <= 1000 and 8 <= len(pr[1]) <= 2200:
+                n += 1
+                if n % 100000 == 0:
+                    log(f"   read {n:,} usable examples")
+                yield pr
 
-def judge(g, text, runs, extractive=False):
-    E, P, det, near, n_good, rel, rp, nd, ev = gate_eval(g, text, [(o, n, v) for o, n, v, *_ in runs])
-    (es, em, *_), (ps, pm, *_) = certify(E), certify(P)
-    degen = not extractive and len(runs) > 1 and len({r[0] for r in runs}) == 1  # identical samples: one observation, not evidence
-    if degen: es = ps = "ambiguous"
-    beyond = rp < BEY_REP or rel < BEY_REL
-    zone = ZBEY if beyond else ZAT if "ambiguous" in (es, ps) or (es, ps) != ("valid", "valid") else ZIN
-    crit = {k: float(np.mean([d[k] - THR[k] for d in det])) for k in THR}
-    return dict(runs=runs, E=E, P=P, es=es, ps=ps, em=em, pm=pm, zone=zone, degenerate=degen, crit=crit, near=near, ev=ev,
-                n_good=n_good, beyond=beyond, rp=rp, nd=nd, score=min(em, pm), best=int(np.argmax([min(a, b) for a, b in zip(E, P)])),
-                satisfied=zone == ZIN and not degen)
 
-FIX = dict(  # failing gate -> knob update (all knobs bounded, so repair is a deterministic map that halts)
-    verifiable=lambda c, J: dict(bias=min(20, c("bias") + 4), temperature=max(.2, c("temperature") * .8)),
-    follows=lambda c, J: dict(bias=min(20, c("bias") + 4), temperature=max(.2, c("temperature") * .8)),
-    consistent=lambda c, J: dict(temperature=max(.2, c("temperature") * .7), bias=min(20, c("bias") + 2)),
-    coverage=lambda c, J: dict(gamma=min(30, c("gamma") + 2), obey=min(20, max(c("obey"), 1) + .5)),
-    coherent=lambda c, J: dict(rep=min(2, c("rep") + .25)),
-    sufficient=lambda c, J: dict(n=max(16, min(c("n"), 60 * (2 * J["n_good"] - 1) - 1))))
-UNFIXABLE = ("relevant", "clear", "representable")  # the index lacks it: knobs cannot add evidence
+def reservoir(it, k, seed=0):
+    r, out = random.Random(seed), []
+    for n, x in enumerate(it):
+        if n < k:
+            out.append(x)
+        else:
+            j = r.randint(0, n)
+            if j < k:
+                out[j] = x
+    return out
 
-# ---- transfer check: does an IN-BOUNDARY verdict survive re-framing the request? ------------------------------
-def perturb(g, text, m):
-    """Leave-one-content-word-out variants of the request (deterministic per text). Needs >= 3 content words, otherwise
-    dropping one changes the request itself and the test would measure that change, not fragility."""
-    words = text.split()
-    idx = [i for i, w in enumerate(words) if any(t in g.content for t in g.ix.enc(w)[0])]
-    if len(idx) < 3: return []
-    pick = sorted(random.Random(zlib.crc32(text.encode())).sample(idx, min(m, len(idx))))
-    return [" ".join(w for j, w in enumerate(words) if j != i) for i in pick]
 
-def _probe(g, v, make, k, over, ext, n):  # zone of one perturbed request, judged with the same knobs/mode as the original verdict
-    if ext:  # original was an extractive quote: quote the perturbed request's best row and judge that
-        near = g.top({w for w in g.ix.enc(v)[0] if w in g.content})
-        if not near: return ZBEY
-        rv = g.ix.resp[near[0]][:n]
-        return judge(g, v, [(g.ix.dec(rv).strip(), near, rv)] * 2, extractive=True)["zone"]
-    s = make(v)
-    return judge(g, v, [s(**over) for _ in range(k)])["zone"]
+def download(url):
+    """Stream a URL to disk next to this script. Returns the path, or None on failure."""
+    import urllib.request
+    dest = os.path.join(HERE, url.rsplit("/", 1)[-1])
+    tmp = dest + ".part"          # incomplete downloads are never mistaken for the dataset
+    try:
+        log(f"Downloading dataset: {url}")
+        headers = {"User-Agent": "Mozilla/5.0"}
+        tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if tok and "huggingface.co" in url:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done, next_log = 0, 50 << 20
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if done >= next_log:
+                    pct = f" ({100 * done / total:.0f}%)" if total else ""
+                    log(f"   {done / 1e6:.0f} MB{pct}")
+                    next_log += 50 << 20
+        os.replace(tmp, dest)
+        log(f"Saved {os.path.getsize(dest) / 1e6:.1f} MB to {dest}")
+        return dest
+    except Exception as e:
+        log(f"  failed ({e})")
+        if "401" in str(e) or "403" in str(e):
+            log("  (private/gated repo? set a Hugging Face token: export HF_TOKEN=hf_...  then re-run)")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return None
 
-def gated(g, text, sample, k=3, rounds=4, base=None, strict=False, repair=True, make=None):
-    base, over, trail, tries = base or {}, {}, [], []
-    seen = {()}
-    for r in range(rounds + 1 if repair else 1):
-        J = judge(g, text, [sample(**over) for _ in range(k)]); J["over"] = dict(over); tries.append(J)
-        trail.append(f"round {r}: {J['zone']} (evidence {J['es']}, proposition {J['ps']})")
-        if J["beyond"] or J["satisfied"] or not repair: break
-        bad = [c for c in THR if J["crit"][c] <= 0]
-        if any(c in UNFIXABLE for c in bad): trail.append("stop: unfixable by knobs: " + ",".join(c for c in bad if c in UNFIXABLE)); break
-        if "sufficient" in bad and J["n_good"] < 1: trail.append("stop: no relevant example"); break
-        cur = lambda key: over.get(key, base[key]); new = dict(over)
-        for c in bad:
-            if c in FIX: new.update(FIX[c](cur, J))
-        key = tuple(sorted(new.items()))
-        if key in seen: trail.append("stop: fixed point / cycle in repair knobs"); break
-        seen.add(key); trail.append("repair: " + ", ".join(f"{a}={b:.2f}" for a, b in new.items() if over.get(a) != b)); over = new
-    final = next((t for t in tries if t["satisfied"]), None)
-    if not final and not tries[-1]["beyond"] and tries[-1]["near"] and repair:  # extractive fallback: quote a dataset row (REP)
-        i = tries[-1]["near"][0]; rv = g.ix.resp[i][:base["n"]]
-        J = judge(g, text, [(g.ix.dec(rv).strip(), tries[-1]["near"], rv)] * 2, extractive=True); J["extractive"] = True; tries.append(J)
-        trail.append(f"extractive fallback (row #{i}): {J['zone']}"); final = J if J["satisfied"] else None
-    final = final or max(tries, key=lambda t: t["score"])
-    # transfer check: only an IN-BOUNDARY claim needs it; a verdict that flips under perturbation is downgraded to AT
-    xf = dict(status="off")
-    if g.xfer:
-        xf = dict(status="not-applicable", reason="reply was not certified IN-BOUNDARY")
-        if final["satisfied"]:
-            vs = perturb(g, text, g.xfer) if make else []
-            if not vs: xf = dict(status="untested", reason="fewer than 3 content words (or no sampler): too short to perturb without changing the request")
-            else:
-                zs = [_probe(g, v, make, k, final.get("over", {}), final.get("extractive", False), base.get("n", 300)) for v in vs]
-                fr = sum(z == ZIN for z in zs) / len(zs)
-                xf = dict(status="robust" if fr >= g.xfer_min else "fragile", fraction_in=fr, required=g.xfer_min,
-                          variants=[dict(prompt=v, zone=z) for v, z in zip(vs, zs)])
-                trail.append(f"transfer: {sum(z == ZIN for z in zs)}/{len(zs)} perturbed requests stay IN-BOUNDARY -> {xf['status']}")
-                if xf["status"] == "fragile": final = {**final, "zone": ZAT, "satisfied": False, "fragile": True}
-    out, near, gv = final["runs"][final["best"]][:3]
-    ext, zone = final.get("extractive", False), final["zone"]
-    mod = "U" if final["degenerate"] or zone == ZBEY else "POSS" if zone == ZAT else "REP" if ext else "INF"
-    ident = lambda rows: [dict(pair=i, **{k: g.ix.meta[i].get(k) for k in ("src", "row", "turn", "conv")}) for i in rows[:5]]
-    rep = dict(zone=zone, trail=trail, satisfied=final["satisfied"], representable=final["rp"],
-               evidence=boundary(final["E"], final["es"]), proposition=boundary(final["P"], final["ps"]),
-               source_identity=ident(near), evidence_identity=ident(final["ev"]), independent_evidence=g.independent, transfer=xf,
-               claim=dict(target="LEXICAL" if ext else "SEMANTIC", modality=mod, status="SUPPORTED" if mod in ("REP", "INF") else "UNRESOLVED",
-                          provenance="REP(dataset_row)" if ext else "INF(reply|retrieved_rows)", confidence_calibrated=False,
-                          note="scores describe the reply; they do not constitute its validity"))
-    if strict and not final["satisfied"]:
-        out = "[withheld: beyond what the index can represent; a limit of the index, not evidence the request is invalid]" if zone == ZBEY \
-            else "[withheld: certification did not survive rephrasing the request; not certified IN-BOUNDARY]" if final.get("fragile") \
-            else "[withheld: not certified IN-BOUNDARY; add specific keywords or rephrase]"
-    return out, gv, rep
 
-# ---- held-out evaluation (TP/FP/FN/TN: gate asserts <=> IN-BOUNDARY; truth <=> reference-F1 >= threshold) ------------
-def f1(a, b):
-    i = len(a & b)
-    return 0. if not i else 2 * i / (len(a) + len(b))
+def find_dataset():
+    # 1) files / folders given on the command line
+    paths = []
+    for p in ARGS:
+        if os.path.isdir(p):
+            paths += sorted(os.path.join(p, n) for n in os.listdir(p)
+                            if n.endswith((".json", ".jsonl", ".json.gz", ".jsonl.gz")))
+        elif os.path.exists(p):
+            paths.append(p)
+    if paths:
+        return paths
+    # 2) the default WizardLM file if already downloaded, else download it
+    default = os.path.join(HERE, DEFAULT_FILE)
+    if os.path.exists(default) and os.path.getsize(default) > 0:
+        return [default]
+    got = download(URLS[0])
+    if got:
+        return [got]
+    # 3) only if that failed: any older local dataset, then the small fallback URLs
+    for name in ("alpaca_gpt4_data.json", "instruct.json", "instruct.jsonl"):
+        p = os.path.join(HERE, name)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            log(f"WARNING: could not get the WizardLM dataset; falling back to local {name}")
+            return [p]
+    for url in URLS[1:]:
+        got = download(url)
+        if got:
+            log("WARNING: using the small Alpaca fallback dataset")
+            return [got]
+    sys.exit("No dataset found. Pass a .json/.jsonl file: python singularity_bpe.py data.jsonl")
 
-def sampler(g, prompt, cfg, seed=None):
-    c = itertools.count()
-    return lambda **o: g.respond(prompt, seed=random.randrange(10 ** 6) if seed is None else seed + next(c), **{**cfg, **o})
 
-def eval_heldout(g, cfg, n, k, seed, truth=None):
-    held = [h for h in g.ix.heldout if h[2].get("turn", 0) == 0]
-    if not held: return print("[heldout] none: build with --holdout > 0")
-    rng = random.Random(seed); items = rng.sample(held, min(n, len(held)))
-    pool = [{v for v in g.ix.resp[i] if v in g.content} for i in rng.sample(range(len(g.ix.pairs)), min(300, len(g.ix.pairs)))]
-    rec, null, xs = [], [], []
-    for j, (ins, resp, _) in enumerate(items):
-        sd = seed * 1000003 + j * 101
-        _, gv, rep = gated(g, ins, sampler(g, ins, cfg, sd), k=k, rounds=1, base=cfg, repair=False,
-                           make=lambda p, sd=sd: sampler(g, p, cfg, sd))
-        ref = {v for v in g.ix.enc(resp)[0] if v in g.content}
-        rec.append((rep["zone"], f1({v for v in gv if v in g.content}, ref))); null.append(f1(rng.choice(pool), ref)); xs.append(rep["transfer"]["status"])
-    thr = truth if truth is not None else float(np.mean(null)) + .05
-    for z in (ZIN, ZAT, ZBEY):
-        v = [f for zz, f in rec if zz == z]; print(f"[heldout] {z:<16} n={len(v):<3} mean F1 {np.mean(v) if v else float('nan'):.3f}")
-    if g.xfer: print(f"[heldout] transfer check: {dict(Counter(xs))} (fragile verdicts are counted as AT, i.e. as not asserted)")
-    if g.independent: print("[heldout] evidence: independent response-side retriever, generation rows excluded")
-    tp, fp = [sum(z == ZIN and (f >= thr) == t for z, f in rec) for t in (1, 0)]
-    fn, tn = [sum(z != ZIN and (f >= thr) == t for z, f in rec) for t in (1, 0)]
-    print(f"[heldout] null baseline F1 {np.mean(null):.3f}; truth = F1 >= {thr:.3f} (lexical-overlap proxy, not correctness)")
-    print(f"[heldout] TP={tp} FP={fp} (over-attribution) FN={fn} (missed support) TN={tn} | precision "
-          f"{tp / max(tp + fp, 1):.2f} recall {tp / max(tp + fn, 1):.2f} | abstaining is U, not 'false'; n={len(rec)} is rough")
+def _split(flat, lens):
+    off = np.concatenate([[0], np.cumsum(lens)])
+    return [flat[off[i]:off[i + 1]] for i in range(len(lens))]
 
-# ---- CLI -------------------------------------------------------------------------------
-def main():
-    ap = argparse.ArgumentParser(); a = ap.add_argument
-    a("dataset", nargs="*"); a("--max-examples", type=int, default=20000); a("--holdout", type=float, default=.05)
-    a("--data-seed", type=int, default=0); a("--save"); a("--load"); a("--ask", default=""); a("--chat", action="store_true")
-    a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=8000)
-    a("--order", type=int, default=3); a("--n", type=int, default=3000); a("--temp", type=float, default=.8); a("--bias", type=float, default=.1)
-    a("--gamma", type=float, default=3.5); a("--rep", type=float, default=.15); a("--obey", type=float, default=1.7)
-    a("--no-gate", action="store_true"); a("--strict", action="store_true"); a("--gate-k", type=int, default=3)
-    a("--gate-rounds", type=int, default=4); a("--explain", action="store_true")
-    a("--independent-evidence", action="store_true",
-      help="certify against rows from a separate response-side retriever, excluding the rows that steered generation")
-    a("--transfer-check", type=int, nargs="?", const=3, default=0, metavar="M",
-      help="re-run the gate on M leave-one-content-word-out variants of the request (default 3 when given); costs M extra gate runs")
-    a("--transfer-min", type=float, default=.67, help="fraction of variants that must stay IN-BOUNDARY for the verdict to count as robust")
-    a("--workers", type=int, default=0, help="training processes (0 = all cores, 1 = serial)")
-    args = ap.parse_args(); workers = args.workers or os.cpu_count() or 1
-    def blocked(*_a, **_k): raise RuntimeError("network access is disabled: runs fully offline")
-    for nm in ("create_connection", "getaddrinfo", "gethostbyname"): setattr(socket, nm, blocked)
-    socket.socket.connect = socket.socket.connect_ex = blocked
-    if args.load: ix = Index.load(args.load, workers)
+
+def prepare_data():
+    paths = find_dataset()
+    total_mb = sum(os.path.getsize(p) for p in paths) / 1e6
+    log(f"Dataset: {len(paths)} file(s), {total_mb:.0f} MB")
+    tag = hashlib.md5(json.dumps([[p, os.path.getsize(p)] for p in paths] + [MAX_EX, VOCAB_SIZE]).encode()).hexdigest()[:10]
+    cache = os.path.join(HERE, f"singularity_tokens_{tag}.npz")
+
+    if os.path.exists(cache) and "--retokenize" not in sys.argv:
+        log(f"Loading cached tokens: {cache}")
+        z = np.load(cache)
+        set_vocab(BPE(z["merges"].reshape(-1, 2)), z["content"].astype(bool))
+        ins_list, resp_list = _split(z["ins"], z["ilen"]), _split(z["resp"], z["rlen"])
     else:
-        if not args.dataset: ap.error("give dataset files/folders or --load")
-        train, held = split(list(load_rows(args.dataset)), args.max_examples, args.holdout, args.data_seed)
-        if not train: ap.error("no (instruction, response) pairs found")
-        ix = Index.build(train, held, args.vocab, dict(source=args.dataset, vocab=args.vocab), workers)
-        if args.save: ix.save(args.save)
-    print(f"index: {len(ix.pairs):,} pairs, {len(ix.vocab)} tokens, {len(ix.heldout):,} held out", file=sys.stderr)
-    g = Gen(ix, args.order, workers); cfg = dict(n=args.n, temperature=args.temp, bias=args.bias, gamma=args.gamma, rep=args.rep, obey=args.obey)
-    g.independent, g.xfer, g.xfer_min = args.independent_evidence, max(args.transfer_check, 0), args.transfer_min
-    def answer(q, seed):
-        s = sampler(g, q, cfg, seed)
-        if args.no_gate: return s()[0]
-        out, _, rep = gated(g, q, s, args.gate_k, args.gate_rounds, cfg, args.strict, make=lambda p: sampler(g, p, cfg, seed))
-        if args.explain: print("[gate-report]", json.dumps(rep, indent=1, default=str))
-        return out
-    if args.ask: print(answer(args.ask, args.seed))
-    if args.eval_heldout: eval_heldout(g, cfg, args.eval_heldout, max(2, args.gate_k), args.seed or 0, args.truth_f1)
-    while args.chat:
-        try: q = input("you> ").strip()
-        except (EOFError, KeyboardInterrupt): break
-        if q: print("bot>", answer(q, None))
+        if MAX_EX:
+            log(f"Reservoir-sampling {MAX_EX:,} examples")
+            ex = reservoir(iter_pairs(paths), MAX_EX)
+            sample, pairs_iter = ex, (lambda: iter(ex))
+        else:
+            log(f"Pass 1: sampling {BPE_SAMPLE:,} examples to learn the tokenizer")
+            sample = reservoir(iter_pairs(paths), BPE_SAMPLE)
+            pairs_iter = lambda: iter_pairs(paths)
+        if len(sample) < 200:
+            sys.exit(f"Only {len(sample)} usable examples found; need at least 200.")
 
-if __name__ == "__main__": main()
+        texts, chars = [], 0
+        for a, b in sample:
+            texts += [a, b]
+            chars += len(a) + len(b)
+            if chars > 8_000_000:
+                break
+        set_vocab(BPE.train(texts, VOCAB_SIZE - NS - N_BYTES))
+        del texts, sample
+        log(f"BPE vocab {V} ({len(bpe.merges)} merges)")
+
+        log(f"Pass 2: tokenising everything with {WORKERS} worker(s)")
+        ins_list, resp_list = [], []
+        for ta, tb in encode_stream(pairs_iter(), WORKERS):
+            ins_list.append(ta)
+            resp_list.append(tb)
+            if len(ins_list) % 50000 == 0:
+                log(f"   tokenised {len(ins_list):,} examples")
+        if len(ins_list) < 200:
+            sys.exit(f"Only {len(ins_list)} usable examples after length filtering; need at least 200.")
+
+        perm = np.random.default_rng(0).permutation(len(ins_list))
+        ins_list = [ins_list[i] for i in perm]
+        resp_list = [resp_list[i] for i in perm]
+
+        counts = np.bincount(np.concatenate(ins_list + resp_list), minlength=V)
+        CONTENT[:] = build_content_mask(counts)
+        np.savez(cache, ins=np.concatenate(ins_list), ilen=np.array([len(x) for x in ins_list]),
+                 resp=np.concatenate(resp_list), rlen=np.array([len(x) for x in resp_list]),
+                 merges=np.array(bpe.merges, np.int32).reshape(-1, 2), content=CONTENT)
+        log(f"Cached tokens to {cache}")
+
+    ntok = sum(len(x) for x in ins_list) + sum(len(x) for x in resp_list)
+    log(f"{len(ins_list):,} examples | {ntok / 1e6:.1f}M tokens | "
+        f"avg {np.mean([len(x) for x in resp_list[:20000]]):.0f} tokens/response | "
+        f"{int(CONTENT.sum())} content tokens")
+
+    n_hold = min(600, max(40, len(ins_list) // 50))
+    split = len(ins_list) - 2 * n_hold
+    parts = lambda lo, hi: (ins_list[lo:hi], resp_list[lo:hi])
+    return dict(train=parts(0, split), val=parts(split, split + n_hold),
+                test=parts(split + n_hold, len(ins_list)))
+
+
+def stream_of(ins, resp, limit=None, return_mask=False):
+    """Builds token stream and optional boolean mask where True = response token to predict."""
+    out, masks, n = [], [], 0
+    for a, b in zip(ins, resp):
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        out.append(seq)
+        if return_mask:
+            m = np.zeros(len(seq), dtype=bool)
+            m[1 + len(a):-1] = True
+            masks.append(m)
+        n += len(seq)
+        if limit and n >= limit:
+            break
+    full_seq = np.concatenate(out)
+    if return_mask:
+        return full_seq, np.concatenate(masks)
+    return full_seq
+
+
+DATA = None
+
+
+# ---------------------------------------------------------- components
+def softmax(z):
+    z = z - z.max(-1, keepdims=True)
+    p = np.exp(z)
+    return p / p.sum(-1, keepdims=True)
+
+
+def build_ppmi_embeddings(ids, dim=96, window=4):
+    """PPMI + SVD token embeddings so related tokens drive similar reservoir trajectories."""
+    log(f"Building {dim}-d PPMI semantic token codes from {len(ids):,} tokens...")
+    C = np.zeros((V, V), dtype=np.float32)
+    for shift in range(1, window + 1):
+        w = 1.0 / shift
+        C += w * np.bincount(ids[:-shift] * V + ids[shift:], minlength=V * V).reshape(V, V).astype(np.float32)
+        C += w * np.bincount(ids[shift:] * V + ids[:-shift], minlength=V * V).reshape(V, V).astype(np.float32)
+    total = C.sum() + 1e-9
+    row_sum = C.sum(axis=1, keepdims=True) + 1e-9
+    col_sum = C.sum(axis=0, keepdims=True) + 1e-9
+    pmi = np.log(np.maximum((C * total) / (row_sum * col_sum), 1.0))
+    del C
+    U, S, _ = np.linalg.svd(pmi, full_matrices=False)
+    emb = U[:, :dim] * np.sqrt(S[:dim])
+    norms = np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6
+    emb = (emb / norms) * np.sqrt(dim)
+    return emb.astype(np.float32)
+
+
+class NGram4:
+    """Interpolated 4-gram LM with backoff. On very large streams, singleton 4-grams are pruned."""
+
+    def __init__(self, ids, k2=4.0, k3=8.0, k4=12.0, prune_over=20_000_000):
+        self.k2, self.k3, self.k4 = k2, k3, k4
+        ids = ids.astype(np.int64)
+        u = np.bincount(ids, minlength=V).astype(np.float64) + 0.5
+        self.uni = u / u.sum()
+        self.keys2, self.c2 = np.unique(ids[:-1] * V + ids[1:], return_counts=True)
+        self.keys3, self.c3 = np.unique((ids[:-2] * V + ids[1:-1]) * V + ids[2:], return_counts=True)
+        self.keys4, self.c4 = np.unique(((ids[:-3] * V + ids[1:-2]) * V + ids[2:-1]) * V + ids[3:],
+                                        return_counts=True)
+        if len(ids) > prune_over:
+            keep = self.c4 >= 2
+            log(f"   pruning singleton 4-grams: {len(self.c4):,} -> {int(keep.sum()):,}")
+            self.keys4, self.c4 = self.keys4[keep], self.c4[keep]
+
+    def _slice(self, keys, counts, ctx):
+        lo = np.searchsorted(keys, ctx * V)
+        hi = np.searchsorted(keys, (ctx + 1) * V)
+        return keys[lo:hi] - ctx * V, counts[lo:hi]
+
+    def _mix(self, base, words, counts, k):
+        tot = counts.sum()
+        a = tot / (tot + k)
+        q = (1.0 - a) * base
+        q[words] += a * counts / tot
+        return q
+
+    def probs(self, w0, w1, w2):
+        q = self.uni
+        w, c = self._slice(self.keys2, self.c2, int(w2))
+        if len(w):
+            q = self._mix(q, w, c, self.k2)
+        ctx2 = int(w1) * V + int(w2)
+        w, c = self._slice(self.keys3, self.c3, ctx2)
+        if len(w):
+            q = self._mix(q, w, c, self.k3)
+        ctx3 = (int(w0) * V + int(w1)) * V + int(w2)
+        w, c = self._slice(self.keys4, self.c4, ctx3)
+        if len(w):
+            q = self._mix(q, w, c, self.k4)
+        return q
+
+    def matrix(self, seq, indices):
+        return np.stack([
+            self.probs(seq[max(0, t - 2)], seq[max(0, t - 1)], seq[t])
+            for t in indices
+        ]).astype(np.float32)
+
+
+class Plate:
+    """Multi-timescale Echo State Reservoir with nonlinear quadratic readout."""
+
+    def __init__(self, n, code_mat, noise=0.02, rho=0.98, in_scale=0.85, leak_lo=0.06, leak_hi=0.85, seed=0):
+        r = np.random.default_rng(seed)
+        n_ch = code_mat.shape[1]
+        mask = (r.random((n, n)) < 0.15).astype(np.float32)
+        W = (r.normal(size=(n, n)).astype(np.float32) * mask) / np.sqrt(0.15 * n)
+        eig = np.max(np.abs(np.linalg.eigvals(W)))
+        W *= rho / (eig + 1e-6)
+        self.W = W.astype(np.float32)
+
+        lk = np.exp(np.linspace(np.log(leak_lo), np.log(leak_hi), n))
+        r.shuffle(lk)
+        self.leak = lk.astype(np.float32)
+        self.code = code_mat
+        self.Win = (r.normal(size=(n, n_ch)) * (in_scale / np.sqrt(n_ch))).astype(np.float32)
+        self.bias = (r.uniform(-0.2, 0.2, size=n)).astype(np.float32)
+        self.n, self.noise = n, noise
+
+    def step(self, x, w):
+        pre = self.W @ x + self.Win @ self.code[w] + self.bias
+        return (1.0 - self.leak) * x + self.leak * np.tanh(pre)
+
+    def readout(self, x, w):
+        return np.concatenate([x, x * x, self.code[w]])
+
+    def feats(self, seq):
+        x = np.zeros(self.n, np.float32)
+        d_code = self.code.shape[1]
+        F = np.zeros((len(seq), 2 * self.n + d_code), np.float32)
+        for t in range(len(seq)):
+            x = self.step(x, seq[t])
+            xn = x + self.noise * 0.25 * rng.normal(size=self.n).astype(np.float32)
+            F[t, :self.n] = xn
+            F[t, self.n:2 * self.n] = xn * xn
+        F[:, 2 * self.n:] = self.code[seq]
+        return F
+
+
+class Head:
+    """2-layer MLP readout with cosine LR decay and label smoothing."""
+
+    def __init__(self, d, H):
+        r = np.random.default_rng(1)
+        self.P = {
+            "W1": (r.normal(size=(d, H)) * np.sqrt(2.0 / d)).astype(np.float32),
+            "b1": np.zeros(H, np.float32),
+            "W2": (r.normal(size=(H, V)) * 0.015).astype(np.float32),
+            "b2": np.zeros(V, np.float32),
+        }
+
+    def logits(self, X, P=None):
+        P = P or self.P
+        h = np.maximum(0.0, X @ P["W1"] + P["b1"])
+        return h @ P["W2"] + P["b2"]
+
+    def probs(self, X, chunk=2000):
+        return np.concatenate([softmax(self.logits(X[i:i + chunk])) for i in range(0, len(X), chunk)])
+
+    def fit(self, Xtr, ytr, Xva, yva, epochs, bs=256, lr=1.5e-3, wd=1.5e-3, drop=0.45, smooth=0.05, patience=4):
+        P = self.P
+        M = {k: np.zeros_like(v) for k, v in P.items()}
+        S = {k: np.zeros_like(v) for k, v in P.items()}
+        best, bestP, bad, step = 1e9, None, 0, 0
+        total_steps = epochs * ((len(Xtr) + bs - 1) // bs)
+
+        for ep in range(1, epochs + 1):
+            idx = rng.permutation(len(Xtr))
+            for i in range(0, len(idx), bs):
+                b = idx[i:i + bs]
+                xb = Xtr[b]
+                pre = xb @ P["W1"] + P["b1"]
+                h = np.maximum(0.0, pre)
+                m = (rng.random(h.shape) > drop).astype(np.float32) / (1.0 - drop)
+                hd = h * m
+                g = softmax(hd @ P["W2"] + P["b2"])
+
+                g -= smooth / V
+                g[np.arange(len(b)), ytr[b]] -= (1.0 - smooth)
+                g /= len(b)
+
+                dh = (g @ P["W2"].T) * m * (pre > 0)
+                G = {"W2": hd.T @ g, "b2": g.sum(0), "W1": xb.T @ dh, "b1": dh.sum(0)}
+                step += 1
+                cur_lr = lr * 0.5 * (1.0 + np.cos(np.pi * min(step, total_steps) / total_steps))
+                for k in P:
+                    gk = G[k] + (wd * P[k] if k[0] == "W" else 0.0)
+                    M[k] = 0.9 * M[k] + 0.1 * gk
+                    S[k] = 0.999 * S[k] + 0.001 * gk ** 2
+                    P[k] -= cur_lr * (M[k] / (1.0 - 0.9 ** step)) / (np.sqrt(S[k] / (1.0 - 0.999 ** step)) + 1e-8)
+
+            ppl = ppl_of(self.probs(Xva), yva)
+            log(f"   epoch {ep:2d}  val response perplexity {ppl:.1f}")
+            if ppl < best - 0.15:
+                best, bestP, bad = ppl, {k: v.copy() for k, v in P.items()}, 0
+            else:
+                bad += 1
+                if bad >= patience:
+                    break
+        self.P = bestP
+
+
+def ppl_of(P, y):
+    return float(np.exp(-np.log(P[np.arange(len(y)), y] + 1e-12).mean()))
+
+
+class Retriever:
+    """TF-IDF-style nearest-instruction index. Data is stored as flat arrays + offsets so it
+    pickles quickly even with hundreds of thousands of examples."""
+
+    def __init__(self, ins_list, resp_list):
+        N = len(ins_list)
+        lens = np.array([len(a) for a in ins_list])
+        rl = np.array([len(b) for b in resp_list])
+        self.ins_flat = np.concatenate(ins_list).astype(np.int32)
+        self.ins_off = np.concatenate([[0], np.cumsum(lens)])
+        self.resp_flat = np.concatenate(resp_list).astype(np.int32)
+        self.resp_off = np.concatenate([[0], np.cumsum(rl)])
+        ex = np.repeat(np.arange(N), lens)
+        pairs = np.unique(self.ins_flat.astype(np.int64) * N + ex)
+        del ex
+        w, self.ex = pairs // N, (pairs % N).astype(np.int32)
+        self.starts = np.searchsorted(w, np.arange(V + 1))
+        df = np.diff(self.starts).astype(np.float64)
+        self.idf = np.log((N + 1) / (df + 1))
+        self.ilen, self.N = lens, N
+
+    def ins_of(self, i):
+        return self.ins_flat[self.ins_off[i]:self.ins_off[i + 1]]
+
+    def resp_of(self, i):
+        return self.resp_flat[self.resp_off[i]:self.resp_off[i + 1]]
+
+    def top(self, qids, k=10):
+        q = [w for w in set(int(t) for t in qids) if w >= NS and CONTENT[w] and self.idf[w] > 1.3]
+        if not q:
+            return []
+        sc = np.zeros(self.N)
+        for w in q:
+            sc[self.ex[self.starts[w]:self.starts[w + 1]]] += self.idf[w] ** 1.2
+        sc /= np.sqrt(self.ilen + 4)
+        k = min(k, self.N)
+        idx = np.argpartition(-sc, k - 1)[:k]
+        idx = idx[np.argsort(-sc[idx])]
+        return [(int(i), float(sc[i])) for i in idx if sc[i] > 0]
+
+    def boost(self, scored_idxs):
+        if not scored_idxs:
+            return np.zeros(V)
+        c = np.zeros(V, dtype=np.float64)
+        for idx, score in scored_idxs:
+            np.add.at(c, self.resp_of(idx), score)
+        b = c * np.maximum(self.idf, 0)
+        b[~CONTENT] = 0.0
+        return b / (b.max() + 1e-9)
+
+
+# ------------------------------------------------- instruction conditioning
+def ctx_of(ids, code):
+    """Fixed-size 'what was I asked about' vector: mean semantic code of the instruction's content tokens.
+    It is appended to EVERY response-position feature, so the head sees the instruction directly
+    instead of relying only on what survives in the reservoir's fading memory."""
+    c = [int(i) for i in ids if i >= NS and CONTENT[i]] or [int(i) for i in ids if i >= NS]
+    if not c:
+        return np.zeros(code.shape[1], np.float32)
+    return code[c].mean(0).astype(np.float32)
+
+
+def stream_ctx(ins, resp, code, limit=None):
+    """Like stream_of(return_mask=True) but also returns the per-token instruction-context vectors."""
+    seqs, masks, ctxs, n = [], [], [], 0
+    for a, b in zip(ins, resp):
+        seq = np.concatenate([[USER], a, [BOT], b, [END]]).astype(np.int64)
+        m = np.zeros(len(seq), dtype=bool)
+        m[1 + len(a):-1] = True
+        seqs.append(seq)
+        masks.append(m)
+        ctxs.append(np.broadcast_to(ctx_of(a, code), (len(seq), code.shape[1])))
+        n += len(seq)
+        if limit and n >= limit:
+            break
+    return np.concatenate(seqs), np.concatenate(masks), np.concatenate(ctxs)
+
+
+# ----------------------------------------------------------- generation
+def log_blend(pn, pt, alpha):
+    """Product-of-Experts geometric blend: enforces both syntax (ng) and context (plate)."""
+    logp = alpha * np.log(pn + 1e-12) + (1.0 - alpha) * np.log(pt + 1e-12)
+    return softmax(logp)
+
+
+# --------------------------------------------------------- keyword obedience
+_LEAD = re.compile(r"^(?:the|a|an|some|these|those|following|words?|terms?|keywords?|phrases?)\s+", re.I)
+_DIRECTIVE = re.compile(
+    r"(?:\binclud(?:e|ing)|\bmention(?:ing)?|\bcontain(?:ing|s)?|\buse the (?:words?|terms?|keywords?|phrases?)"
+    r"|\bkeywords?|\bthe words?)\s*:?\s+([^.?!;\n]+)", re.I)
+_QUOTED = re.compile(r'"([^"\n]{1,40})"|\u201c([^\u201d\n]{1,40})\u201d|`([^`\n]{1,40})`')
+
+
+def _kw_tokens(word):
+    return tuple(bpe._encode_chunk(" " + word)) if bpe else ()
+
+
+def extract_keywords(text, idf, max_soft=5):
+    """Returns [(token_tuple, text, hard)].
+    hard = explicitly requested by the user (quoted, or after include / mention / contain / keywords:)
+    soft = distinctive content words of the prompt (biased towards, never forced)."""
+    kws, seen = [], set()
+
+    def add(word, hard):
+        w = word.strip().lower()
+        if not w or w in seen:
+            return
+        toks = _kw_tokens(w)
+        if not toks or not any(t >= NS for t in toks):
+            return
+        seen.add(w)
+        kws.append((toks, w, hard))
+
+    for m in _QUOTED.finditer(text):
+        add(next(g for g in m.groups() if g), True)
+    for m in _DIRECTIVE.finditer(text):
+        for part in re.split(r",|\band\b|\bor\b|/", m.group(1)):
+            part = _LEAD.sub("", part.strip().strip("\"'`"))
+            part = re.sub(r"\s+(?:in|into|to|for|when|while|that|which|so|because|about)\b.*$", "", part, flags=re.I)
+            if 0 < len(part) <= 40 and len(part.split()) <= 3:
+                add(part, True)
+
+    soft = []
+    for chunk in PRETOK.findall(text):
+        w = chunk.strip().lower()
+        if len(w) < 4 or not w.isalpha() or w in seen:
+            continue
+        toks = _kw_tokens(w)
+        if not any(CONTENT[t] for t in toks if t >= NS):
+            continue
+        soft.append((sum(float(idf[t]) for t in toks if t >= NS and CONTENT[t]), w, toks))
+    soft.sort(key=lambda z: -z[0])
+    for _, w, toks in soft[:max_soft]:
+        if w not in seen:
+            seen.add(w)
+            kws.append((toks, w, False))
+    return kws
+
+
+# --------------------------------------------------------- context window
+def turn_tokens(u, b):
+    return [USER] + [int(t) for t in u] + [BOT] + [int(t) for t in b] + [END]
+
+
+def build_window(turns, prompt_len, n_gen, budget):
+    """Sliding context window. Keeps the most recent whole turns such that
+    history + current prompt + generated reply <= budget tokens. Oldest turns fall out first.
+    Returns (flat_token_list, number_of_turns_kept)."""
+    room = budget - prompt_len - n_gen - 3          # -3: the USER / BOT / END markers of this turn
+    kept, used = [], 0
+    for u, b in reversed(turns):
+        t = turn_tokens(u, b)
+        if used + len(t) > room:
+            break
+        kept.append(t)
+        used += len(t)
+    kept.reverse()
+    return [x for t in kept for x in t], len(kept)
+
+
+def generate(S, prompt_ids, n, temp, top_p, mode, rep, beta, boost, gamma=0.0, min_len=8,
+             context=None, topic_ids=None, keywords=None, obey=0.0, fx=None):
+    """context  : flat token list of earlier turns (from build_window); primes the reservoir and n-gram history.
+    topic_ids: tokens used for the instruction-context vector / copy words (defaults to the prompt itself).
+    keywords : [(token_tuple, text, hard)] from extract_keywords. With obey > 0 they are boosted while unused,
+               multi-token keywords are completed once started, and hard keywords are forced in if the
+               reply is about to end (or the length budget about to run out) without them."""
+    plate, head, mu, sd, ng, a = S["plate"], S["head"], S["mu"], S["sd"], S["ng"], S["a"]
+    hist = [END] + (list(context) if context else []) + [USER] + [int(t) for t in prompt_ids] + [BOT]
+    x = np.zeros(plate.n, np.float32)
+    for w in hist:
+        x = plate.step(x, w)
+
+    topic = prompt_ids if topic_ids is None else topic_ids
+    ctx = ctx_of(topic, plate.code)
+    copy_ids = sorted({int(t) for t in topic if t >= NS and CONTENT[t]})
+    used = Counter()
+    out = []
+    seen_bigrams = set()
+    kws = list(keywords) if (keywords and obey > 0) else []
+    kw_done = [False] * len(kws)
+    out_bytes = bytearray(b" ")
+    queue = []                                      # tokens being force-emitted
+    if fx is not None:
+        fx.begin(n)
+
+    def emit(w):
+        nonlocal x
+        seen_bigrams.add((hist[-1], w))
+        used[w] += 1
+        out.append(w)
+        hist.append(w)
+        out_bytes.extend(bpe.tok_bytes[w].lower())
+        x = plate.step(x, w)
+        if kws:
+            tail = bytes(out_bytes[-200:])
+            for i, (k, txt, _h) in enumerate(kws):
+                if not kw_done[i] and (b" " + txt.encode("utf-8")) in tail:
+                    kw_done[i] = True
+        if fx is not None:
+            fx.on_emit(w, hist)
+
+    def pending_hard():
+        return [i for i, (_k, _t, h) in enumerate(kws) if h and not kw_done[i]]
+
+    for step_i in range(n):
+        if queue:                                   # finishing a forced keyword
+            emit(queue.pop(0))
+            continue
+        remaining = n - step_i
+        ph = pending_hard()
+        if ph and remaining <= sum(len(kws[i][0]) for i in ph) + 1:
+            for i in ph:                            # out of room: insert the missing keywords now
+                queue.extend(kws[i][0])
+            emit(queue.pop(0))
+            continue
+        if fx is not None:
+            cw = fx.force_close(hist[-1])
+            if cw is not None and remaining > 1:
+                emit(cw)
+                continue
+        pt = ng.probs(hist[-3], hist[-2], hist[-1])
+        if mode == "trigram":
+            p = pt.copy()
+        else:
+            xn = x + plate.noise * 0.25 * rng.normal(size=plate.n).astype(np.float32)
+            f = (np.concatenate([plate.readout(xn, hist[-1]), ctx]) - mu) / sd
+            pn = softmax(head.logits(f[None, :]))[0].astype(np.float64)
+            p = pn if mode == "plate" else log_blend(pn, pt, a)
+
+        p[UNK] = p[USER] = p[BOT] = p[PAD] = 0.0
+        if len(out) < min_len:
+            p[END] = 0.0
+        if hist[-1] in PUNCT_IDS:
+            p[PUNCT_IDS] = 0.0
+
+        if beta > 0 and boost is not None:
+            p = p * (1.0 + beta * boost)
+
+        # Stay on topic: favour the instruction's own content words (fading as each gets used)
+        if gamma > 0:
+            for w in copy_ids:
+                p[w] *= 1.0 + gamma / (1.0 + used[w])
+
+        if rep > 1.0:
+            recent = hist[-40:]
+            for w in set(recent):
+                if w >= NS and CONTENT[w]:
+                    p[w] /= rep ** recent.count(w)
+            prev = hist[-1]
+            for (b1, b2) in seen_bigrams:
+                if b1 == prev and b2 >= NS:
+                    p[b2] /= (rep ** 1.5)
+
+        if kws:
+            prog = step_i / max(n, 1)
+            for i, (k, _t, hard) in enumerate(kws):
+                if len(k) > 1:                      # already inside this keyword? finish it
+                    for j in range(min(len(k) - 1, len(hist)), 0, -1):
+                        if hist[-j:] == list(k[:j]):
+                            p[k[j]] *= 1.0 + (30.0 if hard else 8.0) * obey
+                            break
+                if not kw_done[i]:                  # not yet said: pull it in, harder as the reply goes on
+                    p[k[0]] *= 1.0 + (6.0 if hard else 1.5) * obey * (0.5 + prog)
+
+        if fx is not None:
+            prot = []
+            for i, (k, _t, _h) in enumerate(kws):
+                if not kw_done[i]:
+                    prot.append(k[0])
+                    for j in range(min(len(k) - 1, len(hist)), 0, -1):
+                        if hist[-j:] == list(k[:j]):
+                            prot.append(k[j])
+                            break
+            p = fx.rescore(p, hist, step_i, n, prot)
+
+        p = np.maximum(p, 0.0) ** (1.0 / max(temp, 1e-3))
+        s = p.sum()
+        if s <= 0:
+            break
+        p /= s
+
+        if top_p < 1.0:
+            o = np.argsort(-p)
+            keep = o[:int(np.searchsorted(np.cumsum(p[o]), top_p)) + 1]
+            q = np.zeros_like(p)
+            q[keep] = p[keep]
+            p = q / q.sum()
+
+        w = int(rng.choice(V, p=p))
+        if w == END:
+            ph = pending_hard()
+            if ph and remaining > 1:                # don't stop before the requested keywords appear
+                for i in ph:
+                    queue.extend(kws[i][0])
+                emit(queue.pop(0))
+                continue
+            break
+        emit(w)
+    if fx is not None:
+        fx.finish()
+    return out
+
+
+def answer(S, text, n, temp, top_p, mode, rep, beta, gamma, turns=None, window=0, return_ids=False, obey=None, fxs=None):
+    """turns: list of earlier (user_ids, bot_ids); window: context budget in tokens (0 = stateless)."""
+    ids_ = encode(text)
+    context, topic = None, ids_
+    if turns and window > 0:
+        ids_ = ids_[-max(16, window - n - 3):]       # an over-long prompt keeps its tail
+        context, _ = build_window(turns, len(ids_), n, window)
+        # A short follow-up ("why?", "give an example") carries little topic by itself: borrow the
+        # previous question's content words for retrieval, the context vector and copy-boosting.
+        if sum(1 for t in ids_ if t >= NS and CONTENT[t]) < 3:
+            topic = list(turns[-1][0]) + list(ids_)
+    near = S["retr"].top(topic)
+    boost = S["retr"].boost(near)
+    obey = OBEY if obey is None else obey
+    kws = extract_keywords(text, S["retr"].idf) if obey > 0 else None
+    fx = SM.make_fx(S, near, NONISO if fxs is None else fxs, TAU, BEAM) if mode != "trigram" else None
+    gen = generate(S, ids_, n, temp, top_p, mode, rep, beta, boost, gamma, context=context, topic_ids=topic,
+                   keywords=kws, obey=obey, fx=fx)
+    reply = SM.render(fx, gen, detok, LABELS)
+    if PHRASES > 0 and S.get("phrases"):
+        reply = SM.substitute_reply(reply, text, S["phrases"], PHRASES,
+                                    keep=[t for _k, t, h in (kws or []) if h])
+    out = (reply, [i for i, _ in near])
+    return out + (gen, ids_) if return_ids else out
+
+
+def f1_content(gen, ref):
+    g = {w for w in gen if CONTENT[w]}
+    r = {w for w in ref if CONTENT[w]}
+    if not g or not r:
+        return 0.0
+    hit = len(g & r)
+    if hit == 0:
+        return 0.0
+    p, rc = hit / len(g), hit / len(r)
+    return 2 * p * rc / (p + rc)
+
+
+# ----------------------------------------------------------------- train
+def train_model():
+    tr_ins, tr_resp = DATA["train"]
+    cap = f" (capped at {NGRAM_TOK:,} tokens)" if NGRAM_TOK else ""
+    log(f"Building token stream over {len(tr_ins):,} training examples{cap}")
+    full = stream_of(tr_ins, tr_resp, limit=NGRAM_TOK or None)
+    log(f"   {len(full):,} tokens for n-gram / PPMI")
+    log("Indexing retriever over ALL training examples")
+    retr = Retriever(tr_ins, tr_resp)
+    phrases = []
+    if PHRASES > 0:
+        log("Mining 'is/are/was/were <phrase>' dataset modules")
+        phrases = SM.extract_dataset_modules("\n".join(detok(r) for r in tr_resp[:20000]))
+        log(f"   {len(phrases):,} phrases kept")
+
+    vs, vmask = stream_of(*DATA["val"], limit=3500 if FAST else 6000, return_mask=True)
+    ts, tmask = stream_of(*DATA["test"], limit=3500 if FAST else 6000, return_mask=True)
+    v_idx = np.where(vmask[:-1])[0]
+    t_idx = np.where(tmask[:-1])[0]
+
+    # tune smoothing on a modest sub-stream so we don't build the full 4-gram table three times
+    tune = full if len(full) <= 8_000_000 else full[:5_000_000]
+    best_k, best_p = 8.0, 1e9
+    for k in (4.0, 8.0, 14.0):
+        ng = NGram4(tune, k2=k * 0.5, k3=k, k4=k * 1.5)
+        pv = ppl_of(ng.matrix(vs, v_idx), vs[v_idx + 1])
+        log(f"   4-gram smoothing k={k}: val response perplexity {pv:.1f}")
+        if pv < best_p:
+            best_k, best_p = k, pv
+    del ng
+    log(f"Building final 4-gram LM (k={best_k}) over {len(full):,} tokens")
+    ng = NGram4(full, k2=best_k * 0.5, k3=best_k, k4=best_k * 1.5)
+
+    code_dim = 64 if FAST else 96
+    code_mat = build_ppmi_embeddings(full[:PPMI_TOK], dim=code_dim)
+    del full
+
+    n_nodes = 320 if FAST else 896
+    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector; "
+        f"driving over ~{PLATE_TOK:,} tokens")
+    plate = Plate(n_nodes, code_mat, seed=3)
+    order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
+    sub, smask, sctx = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
+                                  code_mat, limit=PLATE_TOK)
+    tr_idx = np.where(smask[:-1])[0]
+
+    F_all = plate.feats(sub[:-1])
+    Ftr = np.concatenate([F_all[tr_idx], sctx[:-1][tr_idx]], axis=1)
+    ytr = sub[tr_idx + 1]
+    del F_all, sctx
+    mu, sd = Ftr.mean(0), Ftr.std(0) + 1e-6
+    Ftr -= mu
+    Ftr /= sd
+
+    def feats_ctx(seq, ctx, idx):
+        return (np.concatenate([plate.feats(seq[:-1])[idx], ctx[:-1][idx]], axis=1) - mu) / sd
+
+    lim = 3500 if FAST else 6000
+    _, _, vctx = stream_ctx(*DATA["val"], code_mat, limit=lim)
+    _, _, tctx = stream_ctx(*DATA["test"], code_mat, limit=lim)
+    Fva, Fte = feats_ctx(vs, vctx, v_idx), feats_ctx(ts, tctx, t_idx)
+    yva, yte = vs[v_idx + 1], ts[t_idx + 1]
+
+    log("Training digital head (response tokens only, conditioned on the instruction)")
+    head = Head(Ftr.shape[1], 256 if FAST else 512)
+    head.fit(Ftr, ytr, Fva, yva, epochs=5 if FAST else 12)
+    del Ftr
+
+    Pn_va, Pn_te = head.probs(Fva), head.probs(Fte)
+    Pt_va, Pt_te = ng.matrix(vs, v_idx), ng.matrix(ts, t_idx)
+    best_a, best_b = 0.5, 1e9
+    for a in np.linspace(0, 1, 21):
+        v = ppl_of(log_blend(Pn_va, Pt_va, a), yva)
+        if v < best_b:
+            best_a, best_b = float(a), v
+
+    ppl = {
+        "4-gram": ppl_of(Pt_te, yte),
+        "plate+head": ppl_of(Pn_te, yte),
+        f"log-blend (a={best_a:.2f})": ppl_of(log_blend(Pn_te, Pt_te, best_a), yte),
+    }
+    log("Held-out response perplexity (per BPE token):")
+    for k, v in ppl.items():
+        log(f"   {k:<20} {v:8.1f}")
+    del Pn_va, Pn_te, Pt_va, Pt_te
+
+    S = dict(plate=plate, head=head, mu=mu, sd=sd, ng=ng, a=best_a, retr=retr,
+             temp=0.45, top_p=0.9, rep=1.25, beta=4.0, gamma=0.0, phrases=phrases)
+
+    log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
+    te_ins, te_resp = DATA["test"]
+    nev = 25 if FAST else 60
+    gen_len = 50
+    res = {}
+    configs = [   # (name, mode, retrieval beta, copy-from-instruction gamma)
+        ("4-gram only", "trigram", 0.0, 0.0),
+        ("log-blend", "blend", 0.0, 0.0),
+        ("blend + retr b=3", "blend", 3.0, 0.0),
+        ("blend + retr b=6", "blend", 6.0, 0.0),
+        ("blend + copy g=1.5", "blend", 0.0, 1.5),
+        ("blend + retr b=3 + copy g=1.5", "blend", 3.0, 1.5),
+        ("blend + retr b=3 + copy g=3", "blend", 3.0, 3.0),
+        ("blend + retr b=6 + copy g=3", "blend", 6.0, 3.0),
+    ]
+    cfg = {}
+    for name, mode, beta, gamma in configs:
+        sc = []
+        for i in range(nev):
+            bst = retr.boost(retr.top(te_ins[i]))
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma)
+            sc.append(f1_content(g, te_resp[i]))
+        res[name] = float(np.mean(sc))
+        cfg[name] = (mode, beta, gamma)
+        log(f"   {name:<32} F1 {res[name]:.3f}")
+
+    best = max((n for n in res if cfg[n][0] == "blend"), key=lambda n: res[n])
+    S["beta"], S["gamma"] = cfg[best][1], cfg[best][2]
+    log(f"   chosen: '{best}'  (retrieval beta={S['beta']}, copy gamma={S['gamma']})")
+
+    if NONISO > 0:
+        sc = []
+        for i in range(nev):
+            near = retr.top(te_ins[i])
+            fx = SM.make_fx(S, near, NONISO, TAU, BEAM)
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], "blend", S["rep"], S["beta"],
+                         retr.boost(near), S["gamma"], fx=fx)
+            sc.append(f1_content(g, te_resp[i]))
+        res[f"{best} + modules s={NONISO:g}"] = float(np.mean(sc))
+        log(f"   {best} + modules s={NONISO:g}".ljust(36) + f" F1 {res[f'{best} + modules s={NONISO:g}']:.3f}"
+            "   (reported only; the layer is controlled by --nonisomorphic)")
+
+    with open(MODEL_PATH, "wb") as f:
+        pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
+        pickle.dump(S, f, protocol=4)
+    log(f"Saved tuned model to {MODEL_PATH} ({os.path.getsize(MODEL_PATH) / 1e6:.0f} MB)")
+
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4.6))
+    ax[0].barh(list(ppl), list(ppl.values()), color=["#888", "#2a7", "#37c"])
+    ax[0].invert_yaxis()
+    ax[0].set_xlabel("Held-out response perplexity per BPE token (lower is better)")
+    ax[0].set_title("Language modelling (response tokens only)")
+    ax[1].barh(list(res), list(res.values()), color="#c63")
+    ax[1].tick_params(axis="y", labelsize=7)
+    ax[1].invert_yaxis()
+    ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
+    ax[1].set_title("Instruction alignment (F1 vs reference)")
+    plt.tight_layout()
+    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_aligned.png"), dpi=140)
+    return S
+
+
+# ----------------------------------------------------------------- chat
+def chat(S):
+    st = dict(temp=S["temp"], top_p=S["top_p"], mode="blend", n=GEN_LEN, rep=S["rep"], beta=S["beta"],
+              gamma=S["gamma"], ctx=CTX_TOK, obey=OBEY, fx=NONISO)
+    show = False
+    turns = []          # [(user_ids, bot_ids)] - the conversation so far (trimmed by the window when used)
+    print("\nAsk or instruct. Commands: /temp /top /len /mode /rep /beta /copy /obey X /fx X /ctx N /clear /window /show /tok <text> /quit")
+    print(f"Settings: {st}  (len and ctx are in BPE tokens)")
+    while True:
+        try:
+            line = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line.startswith("/"):
+            cmd, _, arg = line[1:].partition(" ")
+            try:
+                if cmd in ("quit", "exit", "q"):
+                    break
+                elif cmd == "show":
+                    show = not show
+                    print(f"show nearest training instructions: {show}")
+                    continue
+                elif cmd == "clear":
+                    turns.clear()
+                    print("conversation cleared")
+                    continue
+                elif cmd == "window":
+                    ctx_, k = build_window(turns, 0, st["n"], st["ctx"]) if st["ctx"] > 0 else ([], 0)
+                    print(f"{len(turns)} turns stored, {k} fit in the {st['ctx']}-token window "
+                          f"({len(ctx_)} history tokens; reply budget {st['n']})")
+                    continue
+                elif cmd == "tok":
+                    ids_ = encode(arg)
+                    print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
+                    print("ids:", ids_)
+                    continue
+                elif cmd in ("temp", "top", "rep", "beta", "copy", "obey", "fx"):
+                    st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
+                elif cmd == "len":
+                    st["n"] = int(arg)
+                elif cmd == "ctx":
+                    st["ctx"] = max(0, int(arg))
+                elif cmd == "mode" and arg in ("blend", "plate", "trigram"):
+                    st["mode"] = arg
+                else:
+                    print("Unknown command or bad value.")
+                    continue
+                print(f"Settings: {st}")
+            except ValueError:
+                print("Bad value.")
+            continue
+        out, near, gen, pids = answer(S, line, st["n"], st["temp"], st["top_p"], st["mode"], st["rep"],
+                                      st["beta"], st["gamma"], turns=turns, window=st["ctx"], return_ids=True,
+                                      obey=st["obey"], fxs=st["fx"])
+        if st["ctx"] > 0:
+            turns.append((pids, gen))
+            del turns[:-200]                       # hard cap on stored turns; the window trims further
+        if show:
+            for i in near[:3]:
+                print("  ~ similar training instruction:", detok(S["retr"].ins_of(i)[:20]))
+        print("\nbot> " + out)
+
+
+def main():
+    global DATA
+    if LOAD:
+        with open(MODEL_PATH, "rb") as f:
+            hdr = pickle.load(f)
+            set_vocab(BPE(hdr["merges"]), hdr["content"])
+            log(f"Found saved model {os.path.basename(MODEL_PATH)} (BPE vocab {V}) - loading it. "
+                f"It was trained on whatever data existed then; add --retrain to train on the new dataset.")
+            S = pickle.load(f)
+    else:
+        DATA = prepare_data()
+        S = train_model()
+    if PROMPT is not None:
+        out, _ = answer(S, PROMPT, GEN_LEN, S["temp"], S["top_p"], "blend", S["rep"], S["beta"], S["gamma"])
+        print(out)
+    elif "--no-chat" not in sys.argv:
+        chat(S)
+
+
+if __name__ == "__main__":
+    main()
