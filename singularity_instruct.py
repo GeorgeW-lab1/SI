@@ -4,8 +4,13 @@ Gate zones: IN (supported by retrieved rows) / AT (uncertified) / BEYOND (index 
 A generated reply is INF(p|e), never ACT; unresolved is U/POSS, not 'false'. Gate scores are uncalibrated.
 Deps: numpy (required), tqdm (optional, progress bars). Usage: vocabpack.py data.jsonl --save x.pack --ask "..." | --load x.pack --chat | --eval-heldout 40
 Parallel training: --workers N (default: all cores; 1 = serial). Uses processes, not threads (pure-Python hot loops are GIL-bound);
-the result (merges, vocab, n-gram table) is identical for every worker count."""
-import os, re, sys, gzip, json, math, heapq, pickle, random, socket, argparse, itertools
+the result (merges, vocab, n-gram table) is identical for every worker count.
+Two guards against self-certification (both off by default; see --independent-evidence and --transfer-check):
+  1. independent evidence: the rows that steer generation (instruction-side retrieval) are never the rows that certify it
+     (response-side retrieval, generation rows excluded), so 'verifiable' measures corroboration instead of echo.
+  2. transfer check: an IN-BOUNDARY verdict must survive meaning-preserving-ish perturbations of the request
+     (leave-one-content-word-out), otherwise it is downgraded to AT-BOUNDARY and reported as 'fragile'."""
+import os, re, sys, gzip, json, math, heapq, pickle, random, socket, zlib, argparse, itertools
 import multiprocessing as mp
 from collections import Counter, defaultdict
 import numpy as np
@@ -205,6 +210,7 @@ class Index:
 class Gen:
     def __init__(s, ix, order=4, workers=1):
         s.ix, s.order = ix, order; items = list(zip(ix.streams, ix.starts)); k = _nw(workers, len(items), 500)
+        s.independent, s.xfer, s.xfer_min, s._rp, s._ridf = False, 0, .67, None, {}  # guards: set by main() / callers
         if k == 1: s.tab = _ngram_count(tqdm(items, desc="n-gram table", unit="pair", disable=len(items) < 500), order)
         else:  # shard streams in order, count in parallel, merge in order: same counts AND same Counter insertion order as serial
             s.tab = defaultdict(Counter)
@@ -219,10 +225,23 @@ class Gen:
         s.post = defaultdict(list)
         for i, r in enumerate(ix.ins):
             for v in set(r) & s.content: s.post[v].append(i)
-    def top(s, q, k=8):
+    def top(s, q, k=8):  # generation retriever: query tokens vs INSTRUCTION tokens
         sc, tot = Counter(), sum(max(s.idf[w], 0) for w in q) + 1e-9
         for w in q:
             for i in s.post.get(w, ()): sc[i] += max(s.idf[w], 0) / tot
+        return [i for i, _ in sc.most_common(k)]
+    def _rpost(s):  # lazily built response-side postings: the evidence retriever's own index
+        if s._rp is None:
+            resp = s.ix.resp; n = max(len(resp), 1); df = Counter(v for r in resp for v in set(r))
+            s._ridf = {v: math.log(n / (1 + c)) for v, c in df.items()}; s._rp = defaultdict(list)
+            for i, r in enumerate(resp):
+                for v in set(r) & s.content: s._rp[v].append(i)
+        return s._rp
+    def ev_top(s, q, exclude, k=5):  # evidence retriever: query tokens vs RESPONSE tokens, minus the generation rows
+        rp = s._rpost(); sc, tot = Counter(), sum(max(s._ridf.get(w, 0), 0) for w in q) + 1e-9
+        for w in q:
+            for i in rp.get(w, ()):
+                if i not in exclude: sc[i] += max(s._ridf.get(w, 0), 0) / tot
         return [i for i, _ in sc.most_common(k)]
     def respond(s, prompt, n=300, temperature=.8, seed=None, bias=2., gamma=0., rep=.15, obey=1.):
         ix, rng = s.ix, random.Random(seed)
@@ -266,9 +285,14 @@ def gate_eval(g, text, samples):
     ix = g.ix; q, nd, nt = ix.enc(text); qv = {v for v in q if v in g.content}
     near = samples[0][1]; sets = [{v for v in gv if v in g.content} for _, _, gv in samples]
     qw = sum(g.idf[w] ** 1.2 for w in qv)
-    covs = [sum(g.idf[w] ** 1.2 for w in qv & set(ix.ins[i])) / (qw + 1e-9) if qv else 0. for i in near]
-    n_good, relevant, repr_ = sum(c >= .5 for c in covs), max(covs, default=0.), 1 - nd / max(nt, 1)
-    src = set().union(*[set(ix.resp[i]) for i in near[:5]]) if near else set()
+    cov = lambda rows, field: [sum(g.idf[w] ** 1.2 for w in qv & set(field[i])) / (qw + 1e-9) if qv else 0. for i in rows]
+    covs = cov(near, ix.ins)
+    relevant, repr_ = max(covs, default=0.), 1 - nd / max(nt, 1)
+    # Evidence rows. Default: the generation rows themselves (the generator is steered toward exactly what certifies it).
+    # --independent-evidence: a separate response-side retriever with the generation rows excluded, so overlap = corroboration.
+    ev = g.ev_top(qv, set(near)) if g.independent else near[:5]
+    n_good = sum(c >= .5 for c in (cov(ev, ix.resp) if g.independent else covs))
+    src = set().union(*[set(ix.resp[i]) for i in ev]) if ev else set()
     cons = float(np.mean([len(a & b) / (len(a | b) + 1e-9) for a, b in itertools.combinations(sets, 2)] or [0.]))
     E, P, det = [], [], []
     for (_, _, gv), gs in zip(samples, sets):
@@ -278,17 +302,17 @@ def gate_eval(g, text, samples):
         p = dict(clear=float(bool(qv)), coverage=len(gs & qv) / len(qv) if qv else 0.,
                  follows=1 - len(gs - src - qv) / nc, coherent=len(set(bg)) / len(bg) if bg else 0.)
         E.append(min(e[k] - THR[k] for k in e)); P.append(min(p[k] - THR[k] for k in p)); det.append({**e, **p})
-    return E, P, det, near, n_good, relevant, repr_, nd
+    return E, P, det, near, n_good, relevant, repr_, nd, ev
 
 def judge(g, text, runs, extractive=False):
-    E, P, det, near, n_good, rel, rp, nd = gate_eval(g, text, [(o, n, v) for o, n, v, *_ in runs])
+    E, P, det, near, n_good, rel, rp, nd, ev = gate_eval(g, text, [(o, n, v) for o, n, v, *_ in runs])
     (es, em, *_), (ps, pm, *_) = certify(E), certify(P)
     degen = not extractive and len(runs) > 1 and len({r[0] for r in runs}) == 1  # identical samples: one observation, not evidence
     if degen: es = ps = "ambiguous"
     beyond = rp < BEY_REP or rel < BEY_REL
     zone = ZBEY if beyond else ZAT if "ambiguous" in (es, ps) or (es, ps) != ("valid", "valid") else ZIN
     crit = {k: float(np.mean([d[k] - THR[k] for d in det])) for k in THR}
-    return dict(runs=runs, E=E, P=P, es=es, ps=ps, em=em, pm=pm, zone=zone, degenerate=degen, crit=crit, near=near,
+    return dict(runs=runs, E=E, P=P, es=es, ps=ps, em=em, pm=pm, zone=zone, degenerate=degen, crit=crit, near=near, ev=ev,
                 n_good=n_good, beyond=beyond, rp=rp, nd=nd, score=min(em, pm), best=int(np.argmax([min(a, b) for a, b in zip(E, P)])),
                 satisfied=zone == ZIN and not degen)
 
@@ -301,7 +325,26 @@ FIX = dict(  # failing gate -> knob update (all knobs bounded, so repair is a de
     sufficient=lambda c, J: dict(n=max(16, min(c("n"), 60 * (2 * J["n_good"] - 1) - 1))))
 UNFIXABLE = ("relevant", "clear", "representable")  # the index lacks it: knobs cannot add evidence
 
-def gated(g, text, sample, k=3, rounds=4, base=None, strict=False, repair=True):
+# ---- transfer check: does an IN-BOUNDARY verdict survive re-framing the request? ------------------------------
+def perturb(g, text, m):
+    """Leave-one-content-word-out variants of the request (deterministic per text). Needs >= 3 content words, otherwise
+    dropping one changes the request itself and the test would measure that change, not fragility."""
+    words = text.split()
+    idx = [i for i, w in enumerate(words) if any(t in g.content for t in g.ix.enc(w)[0])]
+    if len(idx) < 3: return []
+    pick = sorted(random.Random(zlib.crc32(text.encode())).sample(idx, min(m, len(idx))))
+    return [" ".join(w for j, w in enumerate(words) if j != i) for i in pick]
+
+def _probe(g, v, make, k, over, ext, n):  # zone of one perturbed request, judged with the same knobs/mode as the original verdict
+    if ext:  # original was an extractive quote: quote the perturbed request's best row and judge that
+        near = g.top({w for w in g.ix.enc(v)[0] if w in g.content})
+        if not near: return ZBEY
+        rv = g.ix.resp[near[0]][:n]
+        return judge(g, v, [(g.ix.dec(rv).strip(), near, rv)] * 2, extractive=True)["zone"]
+    s = make(v)
+    return judge(g, v, [s(**over) for _ in range(k)])["zone"]
+
+def gated(g, text, sample, k=3, rounds=4, base=None, strict=False, repair=True, make=None):
     base, over, trail, tries = base or {}, {}, [], []
     seen = {()}
     for r in range(rounds + 1 if repair else 1):
@@ -323,17 +366,33 @@ def gated(g, text, sample, k=3, rounds=4, base=None, strict=False, repair=True):
         J = judge(g, text, [(g.ix.dec(rv).strip(), tries[-1]["near"], rv)] * 2, extractive=True); J["extractive"] = True; tries.append(J)
         trail.append(f"extractive fallback (row #{i}): {J['zone']}"); final = J if J["satisfied"] else None
     final = final or max(tries, key=lambda t: t["score"])
+    # transfer check: only an IN-BOUNDARY claim needs it; a verdict that flips under perturbation is downgraded to AT
+    xf = dict(status="off")
+    if g.xfer:
+        xf = dict(status="not-applicable", reason="reply was not certified IN-BOUNDARY")
+        if final["satisfied"]:
+            vs = perturb(g, text, g.xfer) if make else []
+            if not vs: xf = dict(status="untested", reason="fewer than 3 content words (or no sampler): too short to perturb without changing the request")
+            else:
+                zs = [_probe(g, v, make, k, final.get("over", {}), final.get("extractive", False), base.get("n", 300)) for v in vs]
+                fr = sum(z == ZIN for z in zs) / len(zs)
+                xf = dict(status="robust" if fr >= g.xfer_min else "fragile", fraction_in=fr, required=g.xfer_min,
+                          variants=[dict(prompt=v, zone=z) for v, z in zip(vs, zs)])
+                trail.append(f"transfer: {sum(z == ZIN for z in zs)}/{len(zs)} perturbed requests stay IN-BOUNDARY -> {xf['status']}")
+                if xf["status"] == "fragile": final = {**final, "zone": ZAT, "satisfied": False, "fragile": True}
     out, near, gv = final["runs"][final["best"]][:3]
     ext, zone = final.get("extractive", False), final["zone"]
     mod = "U" if final["degenerate"] or zone == ZBEY else "POSS" if zone == ZAT else "REP" if ext else "INF"
+    ident = lambda rows: [dict(pair=i, **{k: g.ix.meta[i].get(k) for k in ("src", "row", "turn", "conv")}) for i in rows[:5]]
     rep = dict(zone=zone, trail=trail, satisfied=final["satisfied"], representable=final["rp"],
                evidence=boundary(final["E"], final["es"]), proposition=boundary(final["P"], final["ps"]),
-               source_identity=[dict(pair=i, **{k: g.ix.meta[i].get(k) for k in ("src", "row", "turn", "conv")}) for i in near[:5]],
+               source_identity=ident(near), evidence_identity=ident(final["ev"]), independent_evidence=g.independent, transfer=xf,
                claim=dict(target="LEXICAL" if ext else "SEMANTIC", modality=mod, status="SUPPORTED" if mod in ("REP", "INF") else "UNRESOLVED",
                           provenance="REP(dataset_row)" if ext else "INF(reply|retrieved_rows)", confidence_calibrated=False,
                           note="scores describe the reply; they do not constitute its validity"))
     if strict and not final["satisfied"]:
         out = "[withheld: beyond what the index can represent; a limit of the index, not evidence the request is invalid]" if zone == ZBEY \
+            else "[withheld: certification did not survive rephrasing the request; not certified IN-BOUNDARY]" if final.get("fragile") \
             else "[withheld: not certified IN-BOUNDARY; add specific keywords or rephrase]"
     return out, gv, rep
 
@@ -351,14 +410,18 @@ def eval_heldout(g, cfg, n, k, seed, truth=None):
     if not held: return print("[heldout] none: build with --holdout > 0")
     rng = random.Random(seed); items = rng.sample(held, min(n, len(held)))
     pool = [{v for v in g.ix.resp[i] if v in g.content} for i in rng.sample(range(len(g.ix.pairs)), min(300, len(g.ix.pairs)))]
-    rec, null = [], []
+    rec, null, xs = [], [], []
     for j, (ins, resp, _) in enumerate(items):
-        _, gv, rep = gated(g, ins, sampler(g, ins, cfg, seed * 1000003 + j * 101), k=k, rounds=1, base=cfg, repair=False)
+        sd = seed * 1000003 + j * 101
+        _, gv, rep = gated(g, ins, sampler(g, ins, cfg, sd), k=k, rounds=1, base=cfg, repair=False,
+                           make=lambda p, sd=sd: sampler(g, p, cfg, sd))
         ref = {v for v in g.ix.enc(resp)[0] if v in g.content}
-        rec.append((rep["zone"], f1({v for v in gv if v in g.content}, ref))); null.append(f1(rng.choice(pool), ref))
+        rec.append((rep["zone"], f1({v for v in gv if v in g.content}, ref))); null.append(f1(rng.choice(pool), ref)); xs.append(rep["transfer"]["status"])
     thr = truth if truth is not None else float(np.mean(null)) + .05
     for z in (ZIN, ZAT, ZBEY):
         v = [f for zz, f in rec if zz == z]; print(f"[heldout] {z:<16} n={len(v):<3} mean F1 {np.mean(v) if v else float('nan'):.3f}")
+    if g.xfer: print(f"[heldout] transfer check: {dict(Counter(xs))} (fragile verdicts are counted as AT, i.e. as not asserted)")
+    if g.independent: print("[heldout] evidence: independent response-side retriever, generation rows excluded")
     tp, fp = [sum(z == ZIN and (f >= thr) == t for z, f in rec) for t in (1, 0)]
     fn, tn = [sum(z != ZIN and (f >= thr) == t for z, f in rec) for t in (1, 0)]
     print(f"[heldout] null baseline F1 {np.mean(null):.3f}; truth = F1 >= {thr:.3f} (lexical-overlap proxy, not correctness)")
@@ -371,10 +434,15 @@ def main():
     a("dataset", nargs="*"); a("--max-examples", type=int, default=20000); a("--holdout", type=float, default=.05)
     a("--data-seed", type=int, default=0); a("--save"); a("--load"); a("--ask", default=""); a("--chat", action="store_true")
     a("--eval-heldout", type=int, default=0); a("--truth-f1", type=float); a("--seed", type=int); a("--vocab", type=int, default=8000)
-    a("--order", type=int, default=3); a("--n", type=int, default=300); a("--temp", type=float, default=.8); a("--bias", type=float, default=.1)
+    a("--order", type=int, default=3); a("--n", type=int, default=3000); a("--temp", type=float, default=.8); a("--bias", type=float, default=.1)
     a("--gamma", type=float, default=3.5); a("--rep", type=float, default=.15); a("--obey", type=float, default=1.7)
     a("--no-gate", action="store_true"); a("--strict", action="store_true"); a("--gate-k", type=int, default=3)
     a("--gate-rounds", type=int, default=4); a("--explain", action="store_true")
+    a("--independent-evidence", action="store_true",
+      help="certify against rows from a separate response-side retriever, excluding the rows that steered generation")
+    a("--transfer-check", type=int, nargs="?", const=3, default=0, metavar="M",
+      help="re-run the gate on M leave-one-content-word-out variants of the request (default 3 when given); costs M extra gate runs")
+    a("--transfer-min", type=float, default=.67, help="fraction of variants that must stay IN-BOUNDARY for the verdict to count as robust")
     a("--workers", type=int, default=0, help="training processes (0 = all cores, 1 = serial)")
     args = ap.parse_args(); workers = args.workers or os.cpu_count() or 1
     def blocked(*_a, **_k): raise RuntimeError("network access is disabled: runs fully offline")
@@ -389,10 +457,11 @@ def main():
         if args.save: ix.save(args.save)
     print(f"index: {len(ix.pairs):,} pairs, {len(ix.vocab)} tokens, {len(ix.heldout):,} held out", file=sys.stderr)
     g = Gen(ix, args.order, workers); cfg = dict(n=args.n, temperature=args.temp, bias=args.bias, gamma=args.gamma, rep=args.rep, obey=args.obey)
+    g.independent, g.xfer, g.xfer_min = args.independent_evidence, max(args.transfer_check, 0), args.transfer_min
     def answer(q, seed):
         s = sampler(g, q, cfg, seed)
         if args.no_gate: return s()[0]
-        out, _, rep = gated(g, q, s, args.gate_k, args.gate_rounds, cfg, args.strict)
+        out, _, rep = gated(g, q, s, args.gate_k, args.gate_rounds, cfg, args.strict, make=lambda p: sampler(g, p, cfg, seed))
         if args.explain: print("[gate-report]", json.dumps(rep, indent=1, default=str))
         return out
     if args.ask: print(answer(args.ask, args.seed))
