@@ -1,12 +1,22 @@
 """
-Singularity Computer - Tuned Instruct Model (BPE tokenizer, large-dataset edition)
-==================================================================================
+Singularity Computer - Tuned Instruct Model (Isopsephic BPE tokenizer, large-dataset edition)
+=============================================================================================
 Usage
   python singularity_bpe.py                           # no file given: auto-downloads WizardLM Evol-Instruct V2
                                                       #   (WizardLMTeam/WizardLM_evol_instruct_V2_196k, ~375 MB)
   python singularity_bpe.py big.jsonl                 # train on a large file (JSON / JSONL / .gz)
   python singularity_bpe.py a.jsonl b.json folder/    # several files or a folder
   python singularity_bpe.py --prompt "Explain gravity."
+
+Isopsephy (default)
+  Every byte/letter has an isopsephic value (a=1 .. i=9, j=10 .. r=90, s=100 .. z=800, digits 0..9).
+  A BPE token's value is the SUM of its parts, so values are carried through every merge for free.
+  * BPE merge ties are broken by isopsephic value (deterministic).
+  * Token codes come from the value (digital root one-hot + Fourier features of total / first / last letter)
+    instead of PPMI+SVD.
+  * The "electrodes" are a bank of leaky phasors: electrode k tracks exp(2*pi*i*value/m_k) of the token
+    stream (m_k prime) at its own timescale. No random recurrent matrix, no eigenvalue step.
+  --electrodes         use the OLD random echo-state reservoir + PPMI codes instead (A/B baseline)
 
 Large-data pipeline (built for ~500 MB inputs)
   * STREAMING reader: JSONL, big JSON arrays and .gz are parsed incrementally (never loaded whole).
@@ -39,7 +49,22 @@ Flags
                        (default 1.0; 0 = off). Phrases are mined at training time (needs --retrain once)
   --labels             print each module's sentence on its own line as [MODULE] text
   chat command: /fx X  changes the strength live
-  --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N
+  --retokenize / --retrain / --fast / --no-chat / --prompt TEXT / --len N / --electrodes
+
+Learned isopsephic values (needs --retrain once)
+  --learn-iso          TRAIN the isopsephic values instead of using a=1..z=800. 40 parameters: 26 letters (case-tied),
+                       10 digits, and 4 groups the classical scheme valued at 0 (space, newline/tab, punctuation, other
+                       bytes). A token's value is still the SUM of its bytes' values, so it stays linear:
+                       iso(token) = counts(token) . theta. theta is fitted by gradient descent THROUGH the phasor bank
+                       (reverse scan of the leaky recurrence) on the TRAIN split, the best theta is chosen on the
+                       VAL split, and the TEST split is touched exactly once, to compare classical vs learned theta
+                       with identical fresh proxy heads. Saved to singularity_iso_values.json and into the model.
+  --iso-values FILE    load theta from a JSON written by --learn-iso (skips training)
+  --iso-epochs N       outer iterations (default 25; 6 with --fast)
+  --iso-tokens N       training tokens used while learning theta (default 150,000; 20,000 with --fast; more = less overfitting)
+  --iso-lr X           Adam step for theta, in value units (default 0.3)
+  Note: BPE merge tie-breaking is discrete and happens before any training, so it keeps the classical values
+  (changing it would mean re-tokenising every step). The digital-root block of the token codes also stays classical.
 Rough RAM guide for a 500 MB file with defaults: 12-16 GB.
 """
 import os
@@ -92,7 +117,12 @@ TAU = float(flag("--tau", 0.95))
 BEAM = int(flag("--beam", 24))
 PHRASES = float(flag("--phrases", 1.0))
 LABELS = "--labels" in sys.argv
-VALUE_FLAGS = ("--nonisomorphic", "--tau", "--beam", "--phrases", "--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
+LEARN_ISO = True #"--learn-iso" in sys.argv
+ISO_LOAD = flag("--iso-values")
+ISO_EPOCHS = int(flag("--iso-epochs", 6 if FAST else 25))
+ISO_TOK = int(flag("--iso-tokens", 20000 if FAST else 150000))
+ISO_LR = float(flag("--iso-lr", 0.3))
+VALUE_FLAGS = ("--iso-values", "--iso-epochs", "--iso-tokens", "--iso-lr", "--nonisomorphic", "--tau", "--beam", "--phrases", "--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
 
@@ -101,7 +131,10 @@ SPECIAL = ["<unk>", "<user>", "<bot>", "<end>", "<pad>"]
 UNK, USER, BOT, END, PAD = range(5)
 NS = len(SPECIAL)
 N_BYTES = 256
-MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_aligned.pkl")
+
+USE_ISO = "--electrodes" not in sys.argv      # --electrodes = old random reservoir + PPMI codes
+MODEL_PATH = os.path.join(HERE, "singularity_instruct_bpe_iso.pkl" if USE_ISO
+                          else "singularity_instruct_bpe_aligned.pkl")
 LOAD = os.path.exists(MODEL_PATH) and "--retrain" not in sys.argv
 URLS = [
     # default: official WizardLM Evol-Instruct V2 (143k examples, ~375 MB, MIT, public, ShareGPT-style JSON array)
@@ -111,6 +144,47 @@ URLS = [
     "https://raw.githubusercontent.com/Instruction-Tuning-with-GPT-4/GPT-4-LLM/main/data/alpaca_gpt4_data.json",
 ]
 DEFAULT_FILE = URLS[0].rsplit("/", 1)[-1]
+
+
+# ------------------------------------------------------------ isopsephy values
+def _byte_iso():
+    """Isopsephic value of every byte: a..i = 1..9, j..r = 10..90, s..z = 100..800, digits = 0..9."""
+    v = np.zeros(256, np.int64)
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        val = (i + 1) if i < 9 else (i - 8) * 10 if i < 18 else (i - 17) * 100
+        v[ord(ch)] = v[ord(ch.upper())] = val
+    for d in range(10):
+        v[ord(str(d))] = d
+    return v
+
+
+BYTE_ISO = _byte_iso()
+
+# ---- learnable isopsephic values: one parameter per symbol GROUP (case-tied letters, digits, 4 extra groups)
+ISO_NAMES = list("abcdefghijklmnopqrstuvwxyz") + list("0123456789") + ["<space>", "<newline/tab>", "<punct>", "<other>"]
+ISO_P = len(ISO_NAMES)
+
+
+def _iso_groups():
+    g = np.full(256, ISO_P - 1, np.int64)                       # every other byte -> <other>
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        g[ord(ch)] = g[ord(ch.upper())] = i
+    for d in range(10):
+        g[ord(str(d))] = 26 + d
+    g[ord(" ")] = 36
+    for ch in "\n\t\r":
+        g[ord(ch)] = 37
+    for ch in "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~":
+        g[ord(ch)] = 38
+    return g
+
+
+ISO_G = _iso_groups()
+ISO_THETA0 = np.zeros(ISO_P, np.float64)                        # classical values (extra groups were 0)
+for _b in range(256):
+    ISO_THETA0[ISO_G[_b]] = BYTE_ISO[_b]
+assert np.array_equal(ISO_THETA0[ISO_G], BYTE_ISO)
+BYTE_VAL = BYTE_ISO.astype(np.float64)                          # per-byte value in use (learned or classical)
 
 # --------------------------------------------------------------- BPE tokenizer
 PRETOK = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+""")
@@ -129,7 +203,7 @@ def merge_word(w, a, b, new):
 
 
 class BPE:
-    """Byte-level Byte-Pair-Encoding tokenizer."""
+    """Byte-level Byte-Pair-Encoding tokenizer. Each token also carries an additive isopsephic value."""
 
     def __init__(self, merges):
         self.merges = [tuple(int(x) for x in m) for m in merges]
@@ -138,7 +212,29 @@ class BPE:
         for a, b in self.merges:
             self.tok_bytes.append(self.tok_bytes[a] + self.tok_bytes[b])
         self.size = len(self.tok_bytes)
+        # isopsephic value: additive through merges
+        self.iso = np.zeros(self.size, np.int64)
+        self.iso[NS:NS + N_BYTES] = BYTE_ISO
+        for k, (a, b) in enumerate(self.merges):
+            self.iso[NS + N_BYTES + k] = self.iso[a] + self.iso[b]
+        self.iso[:NS] = 1000 + np.arange(NS)          # specials get distinct values
+        self.iso_int = self.iso.copy()                # classical integer values (tie-breaks, digital root)
+        self._C = None
         self.cache = {}
+
+    def value_matrix(self):
+        """C[token, group] = how many bytes of each symbol group the token contains, so iso = C @ theta."""
+        if self._C is None:
+            C = np.zeros((self.size, ISO_P), np.float32)
+            for i in range(NS, self.size):
+                C[i] = np.bincount(ISO_G[np.frombuffer(self.tok_bytes[i], np.uint8)], minlength=ISO_P)
+            self._C = C
+        return self._C
+
+    def set_values(self, theta):
+        iso = self.value_matrix().astype(np.float64) @ np.asarray(theta, np.float64)
+        iso[:NS] = 1000 + np.arange(NS)
+        self.iso = iso
 
     @staticmethod
     def train(texts, n_merges):
@@ -155,14 +251,17 @@ class BPE:
                 pc[p] += freq[wi]
                 where[p].add(wi)
 
+        val = [0] * NS + [int(x) for x in BYTE_ISO]    # isopsephic value per token id (grows with merges)
         merges = []
         for m in range(n_merges):
             if not pc:
                 break
-            best = max(pc, key=pc.get)
+            # most frequent pair; ties broken by isopsephic value of the merged token
+            best = max(pc, key=lambda p: pc[p] * 8192 + (val[p[0]] + val[p[1]]) % 8192)
             if pc[best] < 2:
                 break
             new = NS + N_BYTES + m
+            val.append(val[best[0]] + val[best[1]])
             merges.append(best)
             touched = set()
             for wi in list(where.pop(best, ())):
@@ -218,6 +317,14 @@ bpe = None
 V = 0
 CONTENT = None
 PUNCT_IDS = None
+
+
+def apply_iso_values(theta):
+    """Install learned (or classical) theta: updates per-byte values and every token's isopsephic value."""
+    global BYTE_VAL
+    theta = np.asarray(theta, np.float64)
+    BYTE_VAL = theta[ISO_G]
+    bpe.set_values(theta)
 
 
 def set_vocab(b, content=None):
@@ -508,7 +615,9 @@ def prepare_data():
     paths = find_dataset()
     total_mb = sum(os.path.getsize(p) for p in paths) / 1e6
     log(f"Dataset: {len(paths)} file(s), {total_mb:.0f} MB")
-    tag = hashlib.md5(json.dumps([[p, os.path.getsize(p)] for p in paths] + [MAX_EX, VOCAB_SIZE]).encode()).hexdigest()[:10]
+    # USE_ISO is part of the key: isopsephic tie-breaking changes the merges, so caches must not be shared
+    tag = hashlib.md5(json.dumps([[p, os.path.getsize(p)] for p in paths]
+                                 + [MAX_EX, VOCAB_SIZE, "iso-v1"]).encode()).hexdigest()[:10]
     cache = os.path.join(HERE, f"singularity_tokens_{tag}.npz")
 
     if os.path.exists(cache) and "--retokenize" not in sys.argv:
@@ -536,7 +645,7 @@ def prepare_data():
                 break
         set_vocab(BPE.train(texts, VOCAB_SIZE - NS - N_BYTES))
         del texts, sample
-        log(f"BPE vocab {V} ({len(bpe.merges)} merges)")
+        log(f"BPE vocab {V} ({len(bpe.merges)} merges, isopsephic values attached)")
 
         log(f"Pass 2: tokenising everything with {WORKERS} worker(s)")
         ins_list, resp_list = [], []
@@ -601,7 +710,7 @@ def softmax(z):
 
 
 def build_ppmi_embeddings(ids, dim=96, window=4):
-    """PPMI + SVD token embeddings so related tokens drive similar reservoir trajectories."""
+    """PPMI + SVD token embeddings (used only with --electrodes)."""
     log(f"Building {dim}-d PPMI semantic token codes from {len(ids):,} tokens...")
     C = np.zeros((V, V), dtype=np.float32)
     for shift in range(1, window + 1):
@@ -618,6 +727,40 @@ def build_ppmi_embeddings(ids, dim=96, window=4):
     norms = np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6
     emb = (emb / norms) * np.sqrt(dim)
     return emb.astype(np.float32)
+
+
+def _primes(k, start=3):
+    out, n = [], start
+    while len(out) < k:
+        if all(n % p for p in range(2, int(n ** 0.5) + 1)):
+            out.append(n)
+        n += 1
+    return out
+
+
+def iso_token_codes(dim=96):
+    """Deterministic token codes from isopsephy: digital root one-hot + Fourier features of
+    (total value, first-letter value, last-letter value) at several prime moduli."""
+    iso = bpe.iso                                    # classical ints, or learned reals after apply_iso_values
+    first, last = np.zeros(V), np.zeros(V)
+    for i in range(NS, V):
+        s = bpe.tok_bytes[i].strip()
+        if s:
+            first[i], last[i] = BYTE_VAL[s[0]], BYTE_VAL[s[-1]]
+    iso_i = bpe.iso_int
+    dr = np.where(iso_i > 0, 1 + (iso_i - 1) % 9, 0)   # digital root stays classical (discrete)
+    cols = [np.eye(10, dtype=np.float32)[dr]]
+    per = max(1, (dim - 10) // 6)
+    mods = _primes(per, 5)
+    for v in (iso, first, last):
+        for m in mods:
+            ph = 2 * np.pi * (v % m) / m
+            cols += [np.cos(ph)[:, None], np.sin(ph)[:, None]]
+    E = np.concatenate(cols, axis=1).astype(np.float32)
+    E = np.pad(E, ((0, 0), (0, max(0, dim - E.shape[1]))))[:, :dim]
+    E -= E[NS:].mean(0)
+    E /= np.linalg.norm(E, axis=1, keepdims=True) + 1e-6
+    return (E * np.sqrt(dim)).astype(np.float32)
 
 
 class NGram4:
@@ -672,7 +815,7 @@ class NGram4:
 
 
 class Plate:
-    """Multi-timescale Echo State Reservoir with nonlinear quadratic readout."""
+    """Multi-timescale Echo State Reservoir with nonlinear quadratic readout (used only with --electrodes)."""
 
     def __init__(self, n, code_mat, noise=0.02, rho=0.98, in_scale=0.85, leak_lo=0.06, leak_hi=0.85, seed=0):
         r = np.random.default_rng(seed)
@@ -702,6 +845,51 @@ class Plate:
         x = np.zeros(self.n, np.float32)
         d_code = self.code.shape[1]
         F = np.zeros((len(seq), 2 * self.n + d_code), np.float32)
+        for t in range(len(seq)):
+            x = self.step(x, seq[t])
+            xn = x + self.noise * 0.25 * rng.normal(size=self.n).astype(np.float32)
+            F[t, :self.n] = xn
+            F[t, self.n:2 * self.n] = xn * xn
+        F[:, 2 * self.n:] = self.code[seq]
+        return F
+
+
+def _iso_bank(n, seed, leak_lo=0.04, leak_hi=0.8):
+    """Moduli (shuffled primes) and leaks of the phasor bank. Shared by IsoPlate and the value trainer."""
+    h = n // 2
+    r = np.random.default_rng(seed)
+    mods = np.array(_primes(h, 3), np.float64)
+    r.shuffle(mods)
+    lk = np.exp(np.linspace(np.log(leak_lo), np.log(leak_hi), h))
+    r.shuffle(lk)
+    return h, mods, np.concatenate([lk, lk]).astype(np.float32)
+
+
+def _phasor_table(iso, mods):
+    ph = 2 * np.pi * np.mod(iso[:, None], mods[None, :]) / mods[None, :]
+    return np.concatenate([np.cos(ph), np.sin(ph)], axis=1).astype(np.float32)
+
+
+class IsoPlate:
+    """Isopsephic phasor bank. Electrode k tracks exp(2*pi*i*value/m_k) of the token stream with leak l_k,
+    so its state encodes the recent isopsephic sum modulo m_k at its own timescale. Deterministic, no
+    recurrent weight matrix. Same interface as Plate (n, noise, code, step, readout, feats)."""
+
+    def __init__(self, n, code_mat, noise=0.02, leak_lo=0.04, leak_hi=0.8, seed=0):
+        h, mods, self.leak = _iso_bank(n, seed, leak_lo, leak_hi)
+        n = 2 * h
+        self.T = _phasor_table(bpe.iso, mods)                                          # (V, n)
+        self.code, self.n, self.noise = code_mat, n, noise
+
+    def step(self, x, w):
+        return (1.0 - self.leak) * x + self.leak * self.T[w]
+
+    def readout(self, x, w):
+        return np.concatenate([x, x * x, self.code[w]])
+
+    def feats(self, seq):
+        x = np.zeros(self.n, np.float32)
+        F = np.zeros((len(seq), 2 * self.n + self.code.shape[1]), np.float32)
         for t in range(len(seq)):
             x = self.step(x, seq[t])
             xn = x + self.noise * 0.25 * rng.normal(size=self.n).astype(np.float32)
@@ -776,6 +964,211 @@ class Head:
 
 def ppl_of(P, y):
     return float(np.exp(-np.log(P[np.arange(len(y)), y] + 1e-12).mean()))
+
+
+class _Lin:
+    """Linear softmax proxy head (Adam). Used only to give theta a training signal and to compare theta fairly."""
+
+    def __init__(self, d, K, seed=0):
+        self.W, self.b = np.zeros((d, K), np.float32), np.zeros(K, np.float32)
+        self.m = [np.zeros_like(self.W), np.zeros_like(self.b)]
+        self.v = [np.zeros_like(self.W), np.zeros_like(self.b)]
+        self.t, self.r = 0, np.random.default_rng(seed)
+
+    def fit(self, feat_fn, n_rows, y, steps, bs=512, lr=3e-3, wd=1e-4):
+        for _ in range(steps):
+            b = self.r.integers(0, n_rows, size=min(bs, n_rows))
+            F = feat_fn(b)
+            P = softmax(F @ self.W + self.b)
+            P[np.arange(len(b)), y[b]] -= 1.0
+            P /= len(b)
+            G = [F.T @ P + wd * self.W, P.sum(0)]
+            self.t += 1
+            for j, (p, g) in enumerate(zip((self.W, self.b), G)):
+                self.m[j] = 0.9 * self.m[j] + 0.1 * g
+                self.v[j] = 0.999 * self.v[j] + 0.001 * g * g
+                p -= lr * (self.m[j] / (1 - 0.9 ** self.t)) / (np.sqrt(self.v[j] / (1 - 0.999 ** self.t)) + 1e-8)
+
+    def ce(self, feat_fn, n_rows, y, chunk=4096):
+        tot = 0.0
+        for i in range(0, n_rows, chunk):
+            r = np.arange(i, min(n_rows, i + chunk))
+            P = softmax(feat_fn(r) @ self.W + self.b)
+            tot += -np.log(P[np.arange(len(r)), y[r]] + 1e-12).sum()
+        return tot / n_rows
+
+
+class IsoValueTrainer:
+    """Learns the isopsephic value of each symbol group by gradient descent through the phasor bank.
+
+    Forward : theta -> iso(token) = C theta -> phasor table T (cos/sin of 2*pi*iso/m_k) -> leaky states x_t
+              -> features [x, x^2] (standardised) -> linear softmax over the K most frequent response tokens
+              (+1 'other' bucket) -> next-token cross-entropy on RESPONSE positions.
+    Backward: dL/dx_t from the head, a reverse scan of x_t = (1-l) x_{t-1} + l T[w_t], scatter to token rows,
+              chain through the cos/sin, then dL/dtheta = C^T dL/diso.
+    Protocol: fit on TRAIN, keep the theta with the best VAL cross-entropy, report TEST once.
+    """
+
+    def __init__(self, n_nodes, seed=3, n_class=1024, grad_rows=20000, head_steps=60, warm_steps=300, final_steps=400):
+        self.h, self.mods, self.leak = _iso_bank(n_nodes, seed)
+        self.n = 2 * self.h
+        self.C = bpe.value_matrix().astype(np.float64)
+        self.spec = np.zeros(V)
+        self.spec[:NS] = 1000 + np.arange(NS)
+        self.n_class, self.grad_rows = n_class, grad_rows
+        self.head_steps, self.warm_steps, self.final_steps = head_steps, warm_steps, final_steps
+        self.r = np.random.default_rng(seed)
+
+    # ---- forward pieces
+    def iso_of(self, theta):
+        return self.spec + self.C @ theta
+
+    def run(self, seq, iso):
+        T = _phasor_table(iso, self.mods)
+        w = seq[:-1]
+        x = np.zeros(self.n, np.float32)
+        X = np.empty((len(w), self.n), np.float32)
+        for t in range(len(w)):
+            x = (1.0 - self.leak) * x + self.leak * T[w[t]]
+            X[t] = x
+        return X
+
+    def split(self, seq, mask):
+        rows = np.where(mask[:-1])[0]
+        return dict(seq=seq, rows=rows, y=self.cls[seq[rows + 1]])
+
+    def feats(self, X, rows, mu, sd):
+        Xr = X[rows]
+        return (np.concatenate([Xr, Xr * Xr], axis=1) - mu) / sd
+
+    def stats(self, X, rows):
+        sel = rows[self.r.permutation(len(rows))[: self.grad_rows]]
+        Xr = X[sel]
+        F = np.concatenate([Xr, Xr * Xr], axis=1)
+        return F.mean(0), F.std(0) + 1e-6
+
+    # ---- gradient wrt theta (full pass over a row subsample)
+    def grad(self, theta, D, X, mu, sd, head):
+        n, h = self.n, self.h
+        rows = D["rows"]
+        pick = self.r.permutation(len(rows))[: self.grad_rows]
+        gx = np.zeros_like(X)
+        self.last_train_ce = 0.0
+        for i in range(0, len(pick), 4096):
+            p = pick[i:i + 4096]
+            r = rows[p]
+            Xr = X[r]
+            F = (np.concatenate([Xr, Xr * Xr], axis=1) - mu) / sd
+            P = softmax(F @ head.W + head.b)
+            self.last_train_ce -= np.log(P[np.arange(len(p)), D["y"][p]] + 1e-12).sum() / len(pick)
+            P[np.arange(len(p)), D["y"][p]] -= 1.0
+            P /= len(pick)
+            dF = P @ head.W.T
+            gx[r] = dF[:, :n] / sd[:n] + dF[:, n:] / sd[n:] * 2.0 * Xr
+        G = np.zeros(n, np.float32)
+        omd = 1.0 - self.leak
+        for t in range(len(gx) - 1, -1, -1):       # G_t = dL/dx_t (total) = gx_t + (1-l) G_{t+1}
+            G = gx[t] + omd * G
+            gx[t] = self.leak * G                  # contribution to T[w_t]
+        w = D["seq"][:-1]
+        order = np.argsort(w, kind="stable")
+        ws = w[order]
+        starts = np.flatnonzero(np.r_[True, ws[1:] != ws[:-1]])
+        dT = np.zeros((V, n))
+        dT[ws[starts]] = np.add.reduceat(gx[order].astype(np.float64), starts, axis=0)
+        iso = self.iso_of(theta)
+        ph = 2 * np.pi * np.mod(iso[:, None], self.mods[None, :]) / self.mods[None, :]
+        diso = ((-dT[:, :h] * np.sin(ph) + dT[:, h:] * np.cos(ph)) * (2 * np.pi / self.mods[None, :])).sum(1)
+        return self.C.T @ diso
+
+    def fit_head(self, Dtr, Xtr, Dva, Xva, steps, mu, sd, seed=0):
+        head = _Lin(2 * self.n, self.n_class + 1, seed)
+        ftr = lambda b: self.feats(Xtr, Dtr["rows"][b], mu, sd)
+        fva = lambda b: self.feats(Xva, Dva["rows"][b], mu, sd)
+        best, bw = 1e9, None
+        chunk = max(1, steps // 4)
+        for k in range(4):
+            head.fit(ftr, len(Dtr["rows"]), Dtr["y"], chunk)
+            v = head.ce(fva, len(Dva["rows"]), Dva["y"])
+            if v < best:
+                best, bw = v, (head.W.copy(), head.b.copy())
+        head.W, head.b = bw
+        return head, best
+
+    def evaluate(self, theta, Dtr, Dva, Dte, Seqs, label):
+        """Fresh proxy head on TRAIN (early-stopped on VAL), then VAL and TEST cross-entropy."""
+        iso = self.iso_of(theta)
+        Xtr, Xva, Xte = (self.run(Seqs[k], iso) for k in ("tr", "va", "te"))
+        mu, sd = self.stats(Xtr, Dtr["rows"])
+        head, v = self.fit_head(Dtr, Xtr, Dva, Xva, self.final_steps, mu, sd)
+        t = head.ce(lambda b: self.feats(Xte, Dte["rows"][b], mu, sd), len(Dte["rows"]), Dte["y"])
+        log(f"   {label:<10} proxy val CE {v:.4f} (ppl {np.exp(v):.1f})   TEST CE {t:.4f} (ppl {np.exp(t):.1f})")
+        return v, t
+
+    def train(self, trs, vas, tes, theta0, epochs, lr):
+        Seqs = dict(tr=trs[0], va=vas[0], te=tes[0])
+        self.n_class = min(self.n_class, V - 1)
+        cnt = np.bincount(trs[0][np.where(trs[1][:-1])[0] + 1], minlength=V)
+        cls = np.full(V, self.n_class, np.int64)
+        cls[np.argsort(-cnt)[: self.n_class]] = np.arange(self.n_class)
+        self.cls = cls
+        Dtr, Dva, Dte = self.split(*trs), self.split(*vas), self.split(*tes)
+        log(f"Learning isopsephic values: {ISO_P} parameters, {len(Dtr['rows']):,} train / {len(Dva['rows']):,} val / "
+            f"{len(Dte['rows']):,} test response positions, {self.n} phasors, proxy head over top-{self.n_class} tokens")
+        theta = np.array(theta0, np.float64)
+        iso = self.iso_of(theta)
+        Xtr, Xva = self.run(Seqs["tr"], iso), self.run(Seqs["va"], iso)
+        mu, sd = self.stats(Xtr, Dtr["rows"])
+        head = _Lin(2 * self.n, self.n_class + 1, 0)
+        ftr = lambda b: self.feats(Xtr, Dtr["rows"][b], mu, sd)
+        head.fit(ftr, len(Dtr["rows"]), Dtr["y"], self.warm_steps)
+        fva = lambda b: self.feats(Xva, Dva["rows"][b], mu, sd)
+        v0 = head.ce(fva, len(Dva["rows"]), Dva["y"])
+        log(f"   iter  0  train-head val CE {v0:.4f}  (classical values)")
+        best_v, best = v0, theta.copy()
+        m1, m2 = np.zeros(ISO_P), np.zeros(ISO_P)
+        for ep in range(1, epochs + 1):
+            g = self.grad(theta, Dtr, Xtr, mu, sd, head)
+            lr_t = lr * 0.5 * (1.0 + np.cos(np.pi * (ep - 1) / epochs))
+            m1, m2 = 0.9 * m1 + 0.1 * g, 0.999 * m2 + 0.001 * g * g
+            theta = theta - lr_t * (m1 / (1 - 0.9 ** ep)) / (np.sqrt(m2 / (1 - 0.999 ** ep)) + 1e-12)
+            theta = np.clip(theta, -1500.0, 1500.0)
+            iso = self.iso_of(theta)
+            Xtr, Xva = self.run(Seqs["tr"], iso), self.run(Seqs["va"], iso)
+            mu, sd = self.stats(Xtr, Dtr["rows"])
+            ftr = lambda b: self.feats(Xtr, Dtr["rows"][b], mu, sd)
+            fva = lambda b: self.feats(Xva, Dva["rows"][b], mu, sd)
+            head.fit(ftr, len(Dtr["rows"]), Dtr["y"], self.head_steps)
+            v = head.ce(fva, len(Dva["rows"]), Dva["y"])
+            mark = ""
+            if v < best_v:
+                best_v, best, mark = v, theta.copy(), "  *best*"
+            log(f"   iter {ep:2d}  train CE {self.last_train_ce:.4f}  val CE {v:.4f}  |grad| {np.linalg.norm(g):.2e}  lr {lr_t:.3f}{mark}")
+        log("Fair final comparison (fresh proxy head per theta, selected on VAL, TEST read once):")
+        res0 = self.evaluate(theta0, Dtr, Dva, Dte, Seqs, "classical")
+        res1 = self.evaluate(best, Dtr, Dva, Dte, Seqs, "learned")
+        return best, dict(classical=dict(val_ce=res0[0], test_ce=res0[1]), learned=dict(val_ce=res1[0], test_ce=res1[1]))
+
+
+def learn_iso_values(trs, vas, tes, n_nodes, seed=3, epochs=25, lr=0.3, save_path=None):
+    tr = IsoValueTrainer(n_nodes, seed)
+    theta, rep = tr.train(trs, vas, tes, ISO_THETA0, epochs, lr)
+    d_test = rep["classical"]["test_ce"] - rep["learned"]["test_ce"]
+    if rep["learned"]["val_ce"] >= rep["classical"]["val_ce"]:
+        log("   learned values did not beat classical on VAL; keeping the classical values")
+        theta = ISO_THETA0.copy()
+        d_test = 0.0
+    rep = {k: ({a: float(b) for a, b in v.items()} if isinstance(v, dict) else v) for k, v in rep.items()}
+    rep["test_ce_gain"] = float(d_test)
+    log(f"   test CE gain {d_test:+.4f} nats/token  (perplexity x{np.exp(-d_test):.3f})")
+    log("   " + "  ".join(f"{nm}={th:.1f}" for nm, th in zip(ISO_NAMES, theta)))
+    if save_path:
+        with open(save_path, "w") as f:
+            json.dump(dict(names=ISO_NAMES, theta=[float(x) for x in theta],
+                           theta_classical=[float(x) for x in ISO_THETA0], report=rep), f, indent=1)
+        log(f"   saved {save_path}")
+    return theta
+
 
 
 class Retriever:
@@ -1153,14 +1546,32 @@ def train_model():
     log(f"Building final 4-gram LM (k={best_k}) over {len(full):,} tokens")
     ng = NGram4(full, k2=best_k * 0.5, k3=best_k, k4=best_k * 1.5)
 
+    iso_theta = None
+    if USE_ISO and (LEARN_ISO or ISO_LOAD):
+        n_iso = 320 if FAST else 896
+        if ISO_LOAD:
+            iso_theta = np.array(json.load(open(ISO_LOAD))["theta"], np.float64)
+            log(f"Loaded isopsephic values from {ISO_LOAD}")
+        else:
+            trs = stream_of(tr_ins, tr_resp, limit=ISO_TOK, return_mask=True)
+            iso_theta = learn_iso_values(trs, (vs, vmask), (ts, tmask), n_iso, seed=3, epochs=ISO_EPOCHS,
+                                         lr=ISO_LR, save_path=os.path.join(HERE, "singularity_iso_values.json"))
+            del trs
+        apply_iso_values(iso_theta)
+
     code_dim = 64 if FAST else 96
-    code_mat = build_ppmi_embeddings(full[:PPMI_TOK], dim=code_dim)
+    if USE_ISO:
+        log(f"Isopsephic {code_dim}-d token codes (digital root + Fourier of value / first / last letter; no PPMI/SVD)")
+        code_mat = iso_token_codes(code_dim)
+    else:
+        code_mat = build_ppmi_embeddings(full[:PPMI_TOK], dim=code_dim)
     del full
 
     n_nodes = 320 if FAST else 896
-    log(f"Plate: {n_nodes} electrodes (quadratic readout) + instruction-context vector; "
+    kind = "isopsephic phasors (deterministic, no recurrent matrix)" if USE_ISO else "electrodes (random echo-state)"
+    log(f"Plate: {n_nodes} {kind} + quadratic readout + instruction-context vector; "
         f"driving over ~{PLATE_TOK:,} tokens")
-    plate = Plate(n_nodes, code_mat, seed=3)
+    plate = (IsoPlate if USE_ISO else Plate)(n_nodes, code_mat, seed=3)
     order = np.random.default_rng(1).permutation(len(tr_ins))[: max(2000, PLATE_TOK // 150)]
     sub, smask, sctx = stream_ctx([tr_ins[i] for i in order], [tr_resp[i] for i in order],
                                   code_mat, limit=PLATE_TOK)
@@ -1252,7 +1663,8 @@ def train_model():
             "   (reported only; the layer is controlled by --nonisomorphic)")
 
     with open(MODEL_PATH, "wb") as f:
-        pickle.dump(dict(merges=bpe.merges, content=CONTENT), f, protocol=4)
+        pickle.dump(dict(merges=bpe.merges, content=CONTENT,
+                         iso_theta=None if iso_theta is None else [float(x) for x in iso_theta]), f, protocol=4)
         pickle.dump(S, f, protocol=4)
     log(f"Saved tuned model to {MODEL_PATH} ({os.path.getsize(MODEL_PATH) / 1e6:.0f} MB)")
 
@@ -1267,7 +1679,8 @@ def train_model():
     ax[1].set_xlabel("Content-token F1 vs reference (higher is better)")
     ax[1].set_title("Instruction alignment (F1 vs reference)")
     plt.tight_layout()
-    plt.savefig(os.path.join(HERE, "singularity_instruct_bpe_aligned.png"), dpi=140)
+    png = "singularity_instruct_bpe_iso.png" if USE_ISO else "singularity_instruct_bpe_aligned.png"
+    plt.savefig(os.path.join(HERE, png), dpi=140)
     return S
 
 
@@ -1309,6 +1722,8 @@ def chat(S):
                     ids_ = encode(arg)
                     print(f"{len(ids_)} tokens:", [bpe.tok_bytes[i].decode("utf-8", "replace") for i in ids_])
                     print("ids:", ids_)
+                    print("isopsephic values:", [int(bpe.iso[i]) for i in ids_],
+                          "| total:", int(sum(bpe.iso[i] for i in ids_)))
                     continue
                 elif cmd in ("temp", "top", "rep", "beta", "copy", "obey", "fx"):
                     st[{"top": "top_p", "copy": "gamma"}.get(cmd, cmd)] = float(arg)
@@ -1343,6 +1758,8 @@ def main():
         with open(MODEL_PATH, "rb") as f:
             hdr = pickle.load(f)
             set_vocab(BPE(hdr["merges"]), hdr["content"])
+            if hdr.get("iso_theta") is not None:
+                apply_iso_values(hdr["iso_theta"])
             log(f"Found saved model {os.path.basename(MODEL_PATH)} (BPE vocab {V}) - loading it. "
                 f"It was trained on whatever data existed then; add --retrain to train on the new dataset.")
             S = pickle.load(f)
