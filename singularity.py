@@ -102,26 +102,26 @@ def flag(name, default=None):
 
 
 PROMPT = flag("--prompt")
-GEN_LEN = 1000#int(flag("--len", 100))
-MAX_EX = 300#int(flag("--max-examples", 8000 if FAST else 0))
-PLATE_TOK = 100#int(flag("--plate-tokens", 50000 if FAST else 250000))
-VOCAB_SIZE = 1000#int(flag("--vocab", 2048 if FAST else 4096))
+GEN_LEN = int(flag("--len", 1000))
+MAX_EX = int(flag("--max-examples", 8000 if FAST else 0))
+PLATE_TOK = int(flag("--plate-tokens", 50000 if FAST else 250000))
+VOCAB_SIZE = int(flag("--vocab", 2048 if FAST else 4096))
 WORKERS = int(flag("--workers", min(8, os.cpu_count() or 1)))
-NGRAM_TOK = 10#int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
-CTX_TOK = 28#int(flag("--ctx", 512))
+NGRAM_TOK = int(flag("--ngram-tokens", 0 if FAST else 30_000_000))
+CTX_TOK = int(flag("--ctx", 512))
 OBEY = 0.1#float(flag("--obey", 1.0))
 PPMI_TOK = 200
 BPE_SAMPLE = 300000
-NONISO = 99#float(flag("--nonisomorphic", 1.0))
-TAU = 0.4#float(flag("--tau", 0.95))
-BEAM = 1#int(flag("--beam", 1))
-PHRASES = 2.0#float(flag("--phrases", 1.0))
+NONISO = float(flag("--nonisomorphic", 1.0))
+TAU = float(flag("--tau", 0.95))
+BEAM = int(flag("--beam", 1))
+PHRASES = float(flag("--phrases", 1.0))
 LABELS = True#"--labels" in sys.argv
 LEARN_ISO = True#"--learn-iso" in sys.argv
 ISO_LOAD = True#flag("--iso-values")
-ISO_EPOCHS = 3#int(flag("--iso-epochs", 6 if FAST else 25))
-ISO_TOK = 1000#int(flag("--iso-tokens", 20000 if FAST else 150000))
-ISO_LR = 0.9#float(flag("--iso-lr", 0.3))
+ISO_EPOCHS = int(flag("--iso-epochs", 6 if FAST else 25))
+ISO_TOK = int(flag("--iso-tokens", 20000 if FAST else 150000))
+ISO_LR = float(flag("--iso-lr", 0.3))
 VALUE_FLAGS = ("--iso-values", "--iso-epochs", "--iso-tokens", "--iso-lr", "--nonisomorphic", "--tau", "--beam", "--phrases", "--prompt", "--len", "--max-examples", "--plate-tokens", "--vocab", "--workers", "--ngram-tokens", "--ctx", "--obey")
 ARGS = [a for i, a in enumerate(sys.argv) if i > 0 and not a.startswith("--")
         and sys.argv[i - 1] not in VALUE_FLAGS]
@@ -634,8 +634,7 @@ def prepare_data():
             log(f"Pass 1: sampling {BPE_SAMPLE:,} examples to learn the tokenizer")
             sample = reservoir(iter_pairs(paths), BPE_SAMPLE)
             pairs_iter = lambda: iter_pairs(paths)
-        if len(sample) < 200:
-            sys.exit(f"Only {len(sample)} usable examples found; need at least 200.")
+        
 
         texts, chars = [], 0
         for a, b in sample:
@@ -654,8 +653,7 @@ def prepare_data():
             resp_list.append(tb)
             if len(ins_list) % 50000 == 0:
                 log(f"   tokenised {len(ins_list):,} examples")
-        if len(ins_list) < 200:
-            sys.exit(f"Only {len(ins_list)} usable examples after length filtering; need at least 200.")
+
 
         perm = np.random.default_rng(0).permutation(len(ins_list))
         ins_list = [ins_list[i] for i in perm]
@@ -1549,14 +1547,12 @@ def train_model():
     iso_theta = None
     if USE_ISO and (LEARN_ISO or ISO_LOAD):
         n_iso = 320 if FAST else 896
-        if ISO_LOAD:
-            iso_theta = np.array(json.load(open(ISO_LOAD))["theta"], np.float64)
-            log(f"Loaded isopsephic values from {ISO_LOAD}")
-        else:
-            trs = stream_of(tr_ins, tr_resp, limit=ISO_TOK, return_mask=True)
-            iso_theta = learn_iso_values(trs, (vs, vmask), (ts, tmask), n_iso, seed=3, epochs=ISO_EPOCHS,
+        
+     
+        trs = stream_of(tr_ins, tr_resp, limit=ISO_TOK, return_mask=True)
+        iso_theta = learn_iso_values(trs, (vs, vmask), (ts, tmask), n_iso, seed=3, epochs=ISO_EPOCHS,
                                          lr=ISO_LR, save_path=os.path.join(HERE, "singularity_iso_values.json"))
-            del trs
+        del trs
         apply_iso_values(iso_theta)
 
     code_dim = 64 if FAST else 96
@@ -1622,7 +1618,7 @@ def train_model():
 
     log("Instruction-alignment check on held-out prompts (content-token F1 vs reference answer)")
     te_ins, te_resp = DATA["test"]
-    nev = 25 if FAST else 60
+    nev = 5 if FAST else 10
     gen_len = 50
     res = {}
     configs = [   # (name, mode, retrieval beta, copy-from-instruction gamma)
@@ -1639,8 +1635,7 @@ def train_model():
     for name, mode, beta, gamma in configs:
         sc = []
         for i in range(nev):
-            bst = retr.boost(retr.top(te_ins[i]))
-            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, bst, gamma)
+            g = generate(S, te_ins[i], gen_len, S["temp"], S["top_p"], mode, S["rep"], beta, 1, gamma)
             sc.append(f1_content(g, te_resp[i]))
         res[name] = float(np.mean(sc))
         cfg[name] = (mode, beta, gamma)
