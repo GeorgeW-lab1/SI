@@ -613,7 +613,7 @@ class MarkovStructureModel:
                 return (enc[0] if enc else None), w
         return None, role.lower()
     
-    def _extract_prompt_segments(topic: str) -> list[str]:
+    def _extract_prompt_segments(self, topic: str) -> list[str]:
         """
         Extracts the important parts of the user's prompt in order of salience:
           1. Quoted phrases ("..." or `...`)
