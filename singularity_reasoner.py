@@ -2,8 +2,11 @@
 """vocabpack_struct_bpe.py - compact structure-aware BPE + Markov role templates + n-gram generator + validity gate.
  pip install datasets numpy
  python vocabpack_struct_bpe.py --max-examples 20000 --vocab 4096 --save w.pack    (or local .jsonl/.json files as arguments)
+ python vocabpack_struct_bpe.py --load w.pack --ask "how does tidal energy work?"
  python vocabpack_struct_bpe.py --load w.pack --template "tidal energy" [--all-roles | --min-roles 8 --max-roles 16]
- python vocabpack_struct_bpe.py --load w.pack --chat [--no-gate] [--no-max-gate]   (chat: /roles 8 16|all /mode /quit)
+ python vocabpack_struct_bpe.py --load w.pack --meta "@DEFINE -> @CAUSE{arises from} -> @EFFECT -> @CONCLUDE" --ask "tidal energy"
+ python vocabpack_struct_bpe.py --load w.pack --chat [--no-gate] [--no-max-gate]   (chat: /roles 8 16|all /mode /raw /meta ... /quit)
+ python vocabpack_struct_bpe.py --load w.pack --raw-chat
 """
 import os,re,math,json,random,argparse
 from itertools import combinations
@@ -11,6 +14,7 @@ from collections import Counter as C,defaultdict as DD
 import numpy as np
 os.environ.setdefault("MULTIPROCESSING_START_METHOD","spawn")
 U,A,END,CL="<|user|>\n","<|assistant|>\n","<|end|>","<|/p|>"
+M_END="<|/m|>"
 ROLE=dict(l.split("|") for l in """LEAD|Specifically, {a}
 ELAB|In particular, {a} works by
 EVIDENCE|Because {a} shows that
@@ -37,11 +41,25 @@ IMPLICATION|More broadly, {a} implies that
 QUESTION|An open question is how {a}
 TRANSITION|Building on {a}, next""".splitlines())
 RO=tuple(ROLE);OPEN={r:f"<|p:{r}|>" for r in RO}
+M_OPEN={r:f"<|m:{r}|>" for r in RO}
 CANON="LEAD DEFINE CONTEXT HISTORY CAUSE PROCESS ELAB ANALOGY COMPARE ASSUMPTION PREREQ QUANTIFY EVIDENCE EXAMPLE EFFECT BENEFIT CONTRAST CAVEAT RISK REBUT RECOMMEND IMPLICATION QUESTION TRANSITION CONCLUDE".split()
 assert len(RO)==25 and set(CANON)==set(RO)
-SPECIAL=[U.strip(),A.strip(),END,*OPEN.values(),CL]
+SPECIAL=[U.strip(),A.strip(),END,*OPEN.values(),CL,*M_OPEN.values(),M_END]
 SRE=re.compile("("+"|".join(map(re.escape,sorted(SPECIAL,key=len,reverse=True)))+")")
 PRE=re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+")
+VERB_RE=re.compile(r"^(?:is|are|was|were|be|been|being|have|has|had|do|does|did|will|would|shall|should|can|could|may|might|must|make|makes|made|take|takes|took|give|gives|gave|use|uses|used|work|works|worked|show|shows|showed|lead|leads|led|cause|causes|caused|allow|allows|allowed|create|creates|created|build|builds|built|run|runs|ran|move|moves|moved|change|changes|changed|form|forms|formed|grow|grows|grew|set|sets|put|puts|get|gets|got|go|goes|went|come|comes|came|see|sees|saw|know|knows|knew|find|finds|found|think|thinks|thought|say|says|said|[a-z]{3,}(?:ing|ed|ize|ise|ate|ify|en))$",re.I)
+ROLE_TAG_RE=re.compile(r"<\|/?(?:p|m)(?::[A-Z]+)?\|>")
+ROLE_PREFIX_RE=re.compile(r"^(?:Specifically,|In particular,|Because .*? shows that|However, .*? faces|For example,|In summary,|By definition,|In context,|Step by step,|Unlike alternatives,|Put simply,|Contrary to belief,|Historically,|The advantage is that|In practice,|More broadly,|An open question is how|Building on .*?, next)\s*",re.I|re.M)
+Q_LEVELS=16
+Q_TAU_BINS=16
+def quantise_asym(val,lo=0.0,hi=2.0,levels=Q_LEVELS):
+ clamped=max(lo,min(hi,float(val)))
+ q_idx=int(round(((clamped-lo)/max(hi-lo,1e-9))*(levels-1)))
+ return q_idx,lo+(q_idx/max(levels-1,1))*(hi-lo)
+def strip_role_tokens(text):
+ t=ROLE_TAG_RE.sub("",text)
+ t=ROLE_PREFIX_RE.sub("",t)
+ return re.sub(r"[ \t]{2,}"," ",t).strip()
 CUE=[(r,re.compile(p if p[0] in "^\\" else r"\b(?:"+p+")",re.I)) for r,p in (l.split("=",1) for l in r"""EXAMPLE=for (?:example|instance)|such as
 CONTRAST=however|although|but|yet|whereas
 QUESTION=\?\s*$
@@ -64,6 +82,78 @@ RECOMMEND=should|recommend|avoid
 BENEFIT=advantages?|benefits?|allows?|enables?
 CONTEXT=in the context of|in general
 EVIDENCE=because|since|therefore|thus|data""".splitlines())]
+CUE_MAP=dict((r,p.split("|")[0].replace(r"\b","").replace("(?:","").replace(")","").replace("?","").replace("\\","")) for r,p in (l.split("=",1) for l in r"""EXAMPLE=for (?:example|instance)|such as
+CONTRAST=however|although|but|yet|whereas
+QUESTION=\?\s*$
+DEFINE=is defined as|refers? to
+ANALOGY=is like|analog|akin to
+REBUT=misconception|myth|contrary
+PREREQ=prerequisite|you(?:'ll| will)? need
+HISTORY=in (?:1\d|20)\d\d|century|historically
+PROCESS=^(?:first|then|next|finally|step \d)
+COMPARE=compared (?:to|with)|versus|unlike
+ASSUMPTION=assum|provided that
+CAVEAT=only when|only if|unless
+CAUSE=caused by|due to|arises? from
+EFFECT=leads? to|results? in
+QUANTIFY=\d+(?:\.\d+)?\s?(?:%|percent|times|ms|kg|km|years?)\b
+IMPLICATION=implies|implications?|more broadly
+TRANSITION=moving on|building on
+RISK=risks?|danger|fail|pitfall
+RECOMMEND=should|recommend|avoid
+BENEFIT=advantages?|benefits?|allows?|enables?
+CONTEXT=in the context of|in general
+EVIDENCE=because|since|therefore|thus|data""".splitlines()))
+META_STEP_RE=re.compile(r"@([A-Z]+)(?:\{([^}]*)\})?(?:\[(.*?)\])?")
+def parse_meta(spec):
+ """Parse a cue metalanguage program like '@DEFINE -> @CAUSE{arises from}[heat] -> @EFFECT' into [(role, cue_phrase, target)]."""
+ steps=[]
+ for m in META_STEP_RE.finditer(spec or ""):
+  role=m.group(1).upper()
+  if role not in ROLE: continue
+  cue_txt=(m.group(2) if m.group(2) is not None else CUE_MAP.get(role,"")).strip()
+  subj=(m.group(3) or "").strip()
+  steps.append((role,cue_txt,subj))
+ return steps
+def render_meta_program(steps,topic):
+ """Compile parsed cue metalanguage steps into explicit <|m:ROLE|>...<|/m|> metalanguage blocks."""
+ out=[]
+ for role,cue_txt,subj in steps:
+  focus=subj or topic.strip() or "subject"
+  body=f"{focus} {cue_txt}".strip() if cue_txt else focus
+  out.append(f"{M_OPEN[role]}{body}{M_END}")
+ return " ".join(out)
+def auto_construct_meta(prompt,rng=None):
+ """Automatically construct a cue metalanguage program from the prompt's cues and salient segments."""
+ rng=rng or random.Random(0)
+ segs=segments(prompt)
+ clean_words=[w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}",prompt) if w.lower() not in {"what","how","why","when","where","which","does","do","is","are","the","and","for","with","from","that","this","explain","tell","about"}]
+ primary_anchor=segs[0] if segs else (" ".join(clean_words[:3]) if clean_words else (prompt.strip() or "topic"))
+ secondary_anchor=segs[1] if len(segs)>1 else primary_anchor
+ matched=[r for r,pat in CUE if pat.search(prompt)]
+ if re.search(r"\b(?:how|process|steps?|work|build|create|run)\b",prompt,re.I):
+  chain=["DEFINE","PROCESS","CAUSE","EFFECT","BENEFIT","CONCLUDE"]
+ elif re.search(r"\b(?:why|cause|reason|lead|effect|impact)\b",prompt,re.I):
+  chain=["CONTEXT","CAUSE","EVIDENCE","EFFECT","IMPLICATION","CONCLUDE"]
+ elif re.search(r"\b(?:vs|versus|compare|difference|better|pros|cons)\b",prompt,re.I):
+  chain=["DEFINE","COMPARE","BENEFIT","RISK","CAVEAT","CONCLUDE"]
+ elif matched:
+  chain=["CONTEXT"]+[r for r in matched if r in ROLE][:4]+["CONCLUDE"]
+ else:
+  pool=["ELAB","CAUSE","EFFECT","EXAMPLE","BENEFIT","CONTRAST"]
+  rng.shuffle(pool)
+  chain=["LEAD"]+pool[:3]+["CONCLUDE"]
+ dedup=[]
+ for r in chain:
+  if not dedup or dedup[-1]!=r:
+   dedup.append(r)
+ steps=[]
+ for idx,r in enumerate(dedup):
+  anc=secondary_anchor if (idx%2==1 and secondary_anchor) else primary_anchor
+  cue_txt=CUE_MAP.get(r,"").strip()
+  steps.append((r,cue_txt,anc))
+ spec=" -> ".join(f"@{r}"+(f"{{{c}}}" if c else "")+(f"[{a}]" if a else "") for r,c,a in steps)
+ return spec,steps
 def classify(s,i,n):
  if i==n-1 and n>1 and re.search(r"\b(?:in summary|overall|in conclusion|to sum up)\b",s,re.I): return "CONCLUDE"
  return next((r for r,x in CUE if x.search(s)),"LEAD" if i==0 else "CONCLUDE" if i==n-1 and n>=3 else "ELAB")
@@ -187,11 +277,33 @@ class Markov:
   return ch
 # ---- token stream + position index (the n-gram "model"), saved as one compressed .npz
 class Index:
- def __init__(s,bpe,ids,pairs,order):
+ def __init__(s,bpe,ids,pairs,order,q_asym_table=None):
   s.bpe,s.ids,s.pairs,s.order=bpe,np.asarray(ids,np.uint32),pairs,order;s.n=len(s.ids);s.mk=Markov(pairs,order)
   o=np.argsort(s.ids,kind="stable");u,st=np.unique(s.ids[o],return_index=True);s.pos={int(t):o[a:b] for t,a,b in zip(u,st,np.append(st[1:],len(o)))}
   top=set(np.argsort(-np.bincount(s.ids,minlength=len(bpe.tb)))[:40].tolist());dt=[b.decode("utf-8","ignore").strip() for b in bpe.tb]
   s.content=np.array([i not in top and len(x)>=3 and x.isalpha() for i,x in enumerate(dt)])
+  # Verb-bound token mask: identifies dynamic predicates/auxiliaries/inflections for non-T-symmetric progression
+  s.verb=np.array([i>=256+len(SPECIAL) and bool(VERB_RE.match(x)) for i,x in enumerate(dt)])
+  # Role tag token set: only exact special role/paragraph/metalanguage markers
+  s.role_tok={
+   tid for tid,tok_str in bpe.isp.items()
+   if tok_str.startswith("<|p:") or tok_str==CL or tok_str.startswith("<|m:") or tok_str==M_END
+  }
+  # Quantised T-symmetry state attached to bytewise loading:
+  byte_cnt=np.zeros(256,np.float64)
+  for tid,cnt_t in zip(u,np.diff(np.append(st,len(o)))):
+   for b_val in bpe.tb[int(tid)]:
+    byte_cnt[b_val]+=float(cnt_t)
+  if q_asym_table is not None:
+   s.byte_q_asym=np.asarray(q_asym_table,np.uint8)[:256]
+  else:
+   max_b=max(float(byte_cnt.max()),1.0)
+   norm_b=byte_cnt/max_b
+   s.byte_q_asym=np.clip(np.round(norm_b*(Q_LEVELS-1)),0,Q_LEVELS-1).astype(np.uint8)
+  s.tok_q_asym=np.array([
+   int(np.clip(round(float(np.mean([s.byte_q_asym[bv] for bv in raw]))),0,Q_LEVELS-1)) if raw else 0
+   for raw in bpe.tb
+  ],np.uint8)
  def nxt(s,ctx,order):
   for k in range(min(order,len(ctx)),0,-1):
    t=ctx[-k:];a=min(range(k),key=lambda i:len(s.pos.get(t[i],())));c=C()
@@ -202,10 +314,13 @@ class Index:
   return C()
  def save(s,path):
   m=json.dumps(dict(pairs=s.pairs,order=s.order),ensure_ascii=False).encode()
-  with open(path,"wb") as f: np.savez_compressed(f,ids=s.ids,merges=np.array(s.bpe.merges,np.uint32).reshape(-1,2),meta=np.frombuffer(m,np.uint8))
+  with open(path,"wb") as f: np.savez_compressed(f,ids=s.ids,merges=np.array(s.bpe.merges,np.uint32).reshape(-1,2),meta=np.frombuffer(m,np.uint8),byte_q_asym=s.byte_q_asym)
  @staticmethod
  def load(path):
-  z=np.load(path);m=json.loads(bytes(z["meta"]).decode());return Index(BPE(z["merges"].tolist()),z["ids"],m["pairs"],m["order"])
+  z=np.load(path);m=json.loads(bytes(z["meta"]).decode())
+  raw_ids=np.frombuffer(np.asarray(z["ids"],np.uint32).tobytes(),dtype=np.uint32)
+  q_tbl=z["byte_q_asym"] if "byte_q_asym" in z else None
+  return Index(BPE(z["merges"].tolist()),raw_ids,m["pairs"],m["order"],q_asym_table=q_tbl)
 class Retr:  # TF-IDF over training instructions: grounds generation and supplies evidence for the gate
  def __init__(s,ix):
   s.ix=ix;s.N=len(ix.pairs);s.iv,s.rv,s.inv=[],[],DD(list)
@@ -226,28 +341,52 @@ class Retr:  # TF-IDF over training instructions: grounds generation and supplie
   return {t:v/m for t,v in b.items()} if m>0 else {}
 class Gen:
  def __init__(s,ix,order=12): s.ix=ix;s.o=order;s.r=Retr(ix)
- def walk(s,ctx,n,rng,boost,copy,temp=.8,bias=2.,gamma=0.,rep=1.15,arc=(),slot=False):
+ def walk(s,ctx,n,rng,boost,copy,temp=.8,bias=2.,gamma=0.,rep=1.15,arc=(),slot=False,t_asym=.85,raw=False):
   ix=s.ix;ctx=list(ctx);out=list(arc[:1]);ctx+=out;ai=1;seen=set();cnt=C()
-  for _ in range(n):
+  _,q_asym=quantise_asym(t_asym)
+  denom=max(n-1,1)
+  min_toks=16 if raw else 12
+  for step in range(n):
    c=ix.nxt(ctx,s.o)
    if not c:
-    if len(out)>=12: break
-    ctx.append(int(ix.ids[rng.randrange(ix.n)]));continue
+    if len(out)>=min_toks: break
+    rtok=int(ix.ids[rng.randrange(ix.n)])
+    if raw and rtok in ix.role_tok: continue
+    out.append(rtok);ctx.append(rtok);continue
+   raw_tau=min(1.,0.7*(step/denom)+0.3*(ai/max(len(arc),1)))
+   q_bin=min(Q_TAU_BINS-1,int(raw_tau*Q_TAU_BINS))
+   q_tau=(q_bin+0.5)/Q_TAU_BINS
+   prev_v=bool(out and ix.verb[out[-1]])
    cs=list(c);ws=[];want=arc[ai] if ai<len(arc) else None;rec=out[-40:]
    for t in cs:
+    if raw and t in ix.role_tok:
+     ws.append(0.0);continue
     w=float(c[t])**(1/max(temp,1e-3))
+    tok_q_scale=0.5+(int(ix.tok_q_asym[t])/max(Q_LEVELS-1,1))
+    eff_asym=q_asym*tok_q_scale
     if t in ix.bpe.isp:
      if slot: w=.05 if len(out)>=8 else 0.
-     elif t==want: w*=3.5
+     elif raw and ix.bpe.isp[t]==END: w=0.01 if len(out)>=min_toks else 0.
+     elif t==want: w*=3.5*(1.+0.25*eff_asym*q_tau)
     else:
      w*=1+bias*boost.get(t,0)
      if t in copy: w*=1+gamma/(1+cnt[t])
+     is_v=bool(ix.verb[t])
+     if is_v:
+      w*=max(0.15,1.+eff_asym*(0.65-1.3*q_tau)*(1.35 if prev_v else 1.0))
+     elif prev_v:
+      w*=max(0.15,1.+eff_asym*(0.8*q_tau-0.25))
+     if out and (t,out[-1]) in seen: w/=rep**(2.0+eff_asym)
      if ix.content[t] and t in rec: w/=rep**rec.count(t)
      if out and (out[-1],t) in seen: w/=rep**1.5
     ws.append(w)
-   if sum(ws)<=0: break
+   if sum(ws)<=0:
+    if len(out)>=min_toks: break
+    rtok=int(ix.ids[rng.randrange(ix.n)])
+    if raw and rtok in ix.role_tok: continue
+    out.append(rtok);ctx.append(rtok);continue
    t=rng.choices(cs,ws)[0]
-   if t in ix.bpe.isp and (slot or ix.bpe.isp[t]==END): break
+   if t in ix.bpe.isp and (slot or (ix.bpe.isp[t]==END and len(out)>=min_toks)): break
    if out: seen.add((out[-1],t))
    cnt[t]+=1;out.append(t);ctx.append(t)
    if t==want: ai+=1
@@ -263,11 +402,53 @@ class Gen:
   rng=random.Random(seed);ch=s.ix.mk.chain(lo,hi,rng,allr);sg=segments(topic) or [topic.strip() or "the topic"];L=[]
   for i,r in enumerate(ch): a=sg[i%len(sg)];L.append((r,ROLE[r].format(a="{"+a+"}")+" "+s.fill(topic,r,a,rng.randrange(10**6))+"."))
   return L
- def respond(s,ins,n=300,temperature=.8,seed=None,bias=2.,gamma=0.,rep=1.15,ctx=()):
-  ix=s.ix;rng=random.Random(seed);p=ix.bpe.encode(f"{U}{ins.strip()}\n{A}")
-  near=s.r.top(list(ctx[-48:])+p if sum(bool(ix.content[t]) for t in p)<3 else p,8);arc=ix.mk.chain(6,12,rng)
-  out=s.walk(list(ctx)+p,n,rng,s.r.boost(near),{t for t in p if ix.content[t]},temperature,bias,gamma,rep,[ix.bpe.sid[OPEN[r]] for r in arc])
-  return ix.bpe.decode(out,True).split(END)[0].strip(),[e for e,_ in near],out,p
+ def generate_meta(s,meta_spec,topic,seed=0,temp=.8,bias=3.0,gamma=1.5,rep=1.15,t_asym=.85,natural=False):
+  """Execute a cue metalanguage program to emit either tagged blocks or cohesive natural text."""
+  ix=s.ix;rng=random.Random(seed)
+  steps=parse_meta(meta_spec) or [(r,CUE_MAP.get(r,""),"") for r in ("LEAD","ELAB","CAUSE","EFFECT","CONCLUDE")]
+  compiled=render_meta_program(steps,topic)
+  blocks=[]
+  seen_sents=set()
+  for role,cue_txt,subj in steps:
+   anchor=subj or (segments(topic)[0] if segments(topic) else (topic.strip() or "topic"))
+   cue_seed=f" {anchor} {cue_txt} {ROLE[role].format(a=anchor)}".strip()
+   q=ix.bpe.encode(f" {topic} {anchor} {cue_txt} {role.lower()}")
+   ctx=ix.bpe.encode(f"{M_OPEN[role]}{cue_seed}{M_END}{OPEN[role]}{ROLE[role].format(a=anchor)}")
+   out=s.walk(ctx,40,rng,s.r.boost(s.r.top(q,6)),{t for t in q if ix.content[t]},temp,bias,gamma,rep,slot=True,t_asym=t_asym)
+   cont=re.sub(r"\s+(?:and|or|but|with|to|of|for|in|on|at|by|from|that|which|the|a|an)\s*$","",ix.bpe.decode(out,True).strip(),flags=re.I)
+   if len(cont.split())<3:
+    ex=ix.mk.ex.get(role)
+    cont=rng.choice(ex) if ex else f"{cue_txt or role.lower()} {anchor}"
+   cont=cont.strip().rstrip(".!?")
+   if natural:
+    prefix=ROLE[role].format(a=anchor)
+    sent=f"{prefix} {cont}.".strip()
+    sent=re.sub(r"\s+([.,!?;:])",r"\1",sent)
+    norm_key=re.sub(r"\W+"," ",sent.lower()).strip()
+    if norm_key and norm_key not in seen_sents:
+     seen_sents.add(norm_key)
+     blocks.append((role,cue_txt,sent))
+   else:
+    line=f"{ROLE[role].format(a=anchor)} {cont}."
+    blocks.append((role,cue_txt,line))
+  if natural:
+   prose=" ".join(line for _,_,line in blocks).strip()
+   return compiled,blocks,prose
+  return compiled,blocks," ".join(line for _,_,line in blocks).strip()
+ def respond(s,ins,n=300,temperature=.8,seed=None,bias=2.,gamma=0.,rep=1.15,t_asym=.85,ctx=(),raw=False,meta_spec=""):
+  ix=s.ix;rng=random.Random(seed)
+  if raw:
+   p=ix.bpe.encode(f"{U}{ins.strip()}\n{A}")
+   near=s.r.top(list(ctx[-48:])+p if sum(bool(ix.content[t]) for t in p)<3 else p,8)
+   out=s.walk(list(ctx)+p,n,rng,s.r.boost(near),{t for t in p if ix.content[t]},temperature,bias,gamma,rep,(),t_asym=t_asym,raw=True)
+   txt=strip_role_tokens(ix.bpe.decode(out,strip=False).split(END)[0])
+   return txt,[e for e,_ in near],out,p
+  spec,steps=parse_meta(meta_spec) and (meta_spec,parse_meta(meta_spec)) or auto_construct_meta(ins,rng)
+  _,_,prose=s.generate_meta(spec,ins,seed=rng.randrange(10**6),temp=temperature,bias=max(bias,3.0),gamma=max(gamma,1.5),rep=rep,t_asym=t_asym,natural=True)
+  p=ix.bpe.encode(f"{U}{ins.strip()}\n{A}")
+  near=s.r.top(list(ctx[-48:])+p if sum(bool(ix.content[t]) for t in p)<3 else p,8)
+  out_ids=ix.bpe.encode(prose)
+  return prose,[e for e,_ in near],out_ids,p
 # ---- validity gate: evidence axis x proposition axis, each z-certified over k samples
 GT=dict(verifiable=.5,relevant=.5,sufficient=.5,consistent=.15,clear=.5,coverage=.25,follows=.5,coherent=.6)
 def cert(m):
@@ -296,10 +477,10 @@ def gated(g,text,sample,k,rounds,maxg,base):
  f=next((t for t in tries if t["verdict"]=="REAL"),None) or max(tries,key=lambda t:t["score"]);return f["runs"][f["best"]],f["verdict"]
 def main():
  ap=argparse.ArgumentParser();ap.add_argument("dataset",nargs="*")
- for k,d in [("hf","WizardLM/WizardLM_evol_instruct_V2_196k"),("split","train"),("save",""),("load",""),("ask",""),("template",""),("max-examples",40000),("min-roles",6),
-  ("max-roles",12),("markov-order",4),("vocab",8192),("order",12),("ctx",512),("n",1200),("seed",0),("gate-k",5),("gate-rounds",3),("rep",1.15),("temp",.8),("bias",6.),("gamma",1.5)]:
+ for k,d in [("hf","WizardLM/WizardLM_evol_instruct_V2_196k"),("split","train"),("save",""),("load",""),("ask",""),("template",""),("meta",""),("max-examples",40000),("min-roles",6),
+  ("max-roles",12),("markov-order",4),("vocab",8192),("order",12),("ctx",512),("n",1200),("seed",0),("gate-k",5),("gate-rounds",3),("rep",1.15),("temp",.8),("bias",6.),("gamma",1.5),("t-asym",.85)]:
   ap.add_argument("--"+k,default=d,type=type(d))
- ap.add_argument("--all-roles",action="store_true");ap.add_argument("--chat",action="store_true")
+ ap.add_argument("--all-roles",action="store_true");ap.add_argument("--chat",action="store_true");ap.add_argument("--raw-chat",action="store_true")
  for k in ("gate","max-gate"): ap.add_argument("--"+k,action=argparse.BooleanOptionalAction,default=True)
  a=ap.parse_args()
  if a.load: ix=Index.load(a.load)
@@ -307,24 +488,34 @@ def main():
   ps=load_pairs(a);text="".join(f"{U}{i}\n{A}{o}\n{END}\n" for i,o in ps);bpe=BPE.train(text,max(0,a.vocab-256-len(SPECIAL)));ids=bpe.encode(text);ix=Index(bpe,ids,ps,a.markov_order)
   if a.save: ix.save(a.save)
   print(f"{len(text):,} chars -> {len(ids):,} tokens ({len(text)/max(len(ids),1):.2f} chars/token), {len(ps):,} pairs, roundtrip={bpe.decode(ids)==text}")
- g=Gen(ix,a.order);base=dict(n=a.n,temperature=a.temp,bias=a.bias,gamma=a.gamma,rep=a.rep);rc=dict(lo=a.min_roles,hi=a.max_roles,allr=a.all_roles)
- st=dict(base,gate=a.gate,maxg=a.gate and a.max_gate,tm=True);rs=random.Random(a.seed);hist=[]
+ g=Gen(ix,a.order);base=dict(n=a.n,temperature=a.temp,bias=a.bias,gamma=a.gamma,rep=a.rep,t_asym=a.t_asym);rc=dict(lo=a.min_roles,hi=a.max_roles,allr=a.all_roles)
+ st=dict(base,gate=a.gate,maxg=a.gate and a.max_gate,tm=False,raw=a.raw_chat,meta=a.meta);rs=random.Random(a.seed);hist=[]
  def show(t):
   L=g.template(t,rc["lo"],rc["hi"],rs.randrange(10**6),rc["allr"])
   print(f"roles ({len(L)}) > "+" -> ".join(r for r,_ in L)+"\n"+"\n".join(f"[{r}] {c}" for r,c in L)+"\n\nparagraph> "+" ".join(c for _,c in L))
+ def show_meta(spec,t):
+  compiled,blocks,prose=g.generate_meta(spec,t,seed=rs.randrange(10**6),temp=st["temperature"],bias=st["bias"],gamma=st["gamma"],rep=st["rep"],t_asym=st["t_asym"],natural=True)
+  print(f"meta-ir> {compiled}\n"+"\n".join(f"[{r} | cue={c or 'default'}] {line}" for r,c,line in blocks)+"\n\nparagraph> "+prose)
  def answer(q):
-  smp=lambda **o:g.respond(q,seed=rs.randrange(10**6),ctx=hist,**{**{k:st[k] for k in base},**o})
+  if st["raw"]:
+   r=g.respond(q,seed=rs.randrange(10**6),ctx=hist,raw=True,**{k:st[k] for k in base})
+   return r,"raw"
+  smp=lambda **o:g.respond(q,seed=rs.randrange(10**6),ctx=hist,meta_spec=st["meta"],**{**{k:st[k] for k in base},**o})
   return gated(g,q,smp,max(2,a.gate_k),a.gate_rounds,st["maxg"],{k:st[k] for k in base}) if st["gate"] else (smp(),"gate off")
- if a.template: show(a.template)
- if a.ask: r,v=answer(a.ask);print(r[0]);print(f"[{v}]")
- while a.chat:
-  try: q=input("\nyou> ").strip()
+ if a.meta: show_meta(a.meta,a.ask or a.template or "system")
+ elif a.template: show(a.template)
+ elif a.ask: r,v=answer(a.ask);print(r[0]);print(f"[{v}]")
+ chat_active=a.chat or a.raw_chat
+ while chat_active:
+  try: q=input("\nraw> " if st["raw"] else "\nyou> ").strip()
   except (EOFError,KeyboardInterrupt): break
   if q[:1]=="/":
-   c,_,x=q[1:].partition(" ");k={"temp":"temperature","copy":"gamma","len":"n"}.get(c,c)
+   c,_,x=q[1:].partition(" ");k={"temp":"temperature","copy":"gamma","len":"n","tasym":"t_asym"}.get(c,c)
    try:
     if c in ("quit","q"): break
     elif c=="mode": st["tm"]=not st["tm"]
+    elif c=="raw": st["raw"]=not st["raw"]
+    elif c=="meta": st["meta"]=x.strip()
     elif c=="roles": rc.update(allr=True) if x=="all" else rc.update(allr=False,lo=int(x.split()[0]),hi=int(x.split()[-1]))
     elif c=="gate": st["gate"]=not st["gate"]
     elif c=="maxgate": st["maxg"]=not st["maxg"];st["gate"]|=st["maxg"]
@@ -333,7 +524,10 @@ def main():
     else: print("unknown command");continue
    except (ValueError,IndexError): print("bad argument");continue
    print(st,rc)
-  elif q and st["tm"]: show(q)
+  elif q and not st["raw"] and st["tm"]: show(q)
   elif q:
-   r,v=answer(q);print(f"bot> {r[0]}\n[{v}]");hist=(hist+r[3]+r[2])[-a.ctx:] if a.ctx>0 else []
+   r,v=answer(q)
+   if st["raw"]: print(r[0])
+   else: print(f"bot> {r[0]}\n[{v}]")
+   hist=(hist+r[3]+r[2])[-a.ctx:] if a.ctx>0 else []
 if __name__=="__main__": main()
