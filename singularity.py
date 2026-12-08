@@ -51,32 +51,32 @@ SPECIAL_TOKENS = [U.strip(), A.strip(), END_TAG] + [ROLE_OPEN_TAGS[r] for r in R
 ROLE_SLOT_META = {
     "LEAD": {
         "slot_name": "PRIMARY_CLAIM",
-        "guide": "State the core thesis regarding '{anchor}' and frame {{PRIMARY_CLAIM}}.",
+        "guide": "State the core thesis regarding {{{anchor}}} and frame {{{PRIMARY_CLAIM}}}.",
         "seed_prefix": "Specifically, {anchor}",
     },
     "ELAB": {
         "slot_name": "MECHANISM_OR_DETAIL",
-        "guide": "Elaborate on '{anchor}' by explaining {{MECHANISM_OR_DETAIL}}.",
+        "guide": "Elaborate on {{{anchor}}} by explaining {{{MECHANISM_OR_DETAIL}}}.",
         "seed_prefix": "In particular, {anchor} works by",
     },
     "EVIDENCE": {
         "slot_name": "SUPPORTING_PROOF",
-        "guide": "Provide empirical or logical evidence around '{anchor}': {{SUPPORTING_PROOF}}.",
+        "guide": "Provide empirical or logical evidence around {{{anchor}}}: {{{SUPPORTING_PROOF}}}.",
         "seed_prefix": "Because {anchor} demonstrates that",
     },
     "CONTRAST": {
         "slot_name": "COUNTERPOINT_OR_LIMIT",
-        "guide": "Introduce a nuance, boundary condition, or counterpoint to '{anchor}': {{COUNTERPOINT_OR_LIMIT}}.",
+        "guide": "Introduce a nuance, boundary condition, or counterpoint to {{{anchor}}}: {{{COUNTERPOINT_OR_LIMIT}}}.",
         "seed_prefix": "However, {anchor} also faces",
     },
     "EXAMPLE": {
         "slot_name": "SPECIFIC_EXAMPLE",
-        "guide": "Ground '{anchor}' with a concrete instantiation: {{SPECIFIC_EXAMPLE}}.",
+        "guide": "Ground {{{anchor}}} with a concrete instantiation: {{{SPECIFIC_EXAMPLE}}}.",
         "seed_prefix": "For example, {anchor} appears when",
     },
     "CONCLUDE": {
         "slot_name": "FINAL_IMPLICATION",
-        "guide": "Synthesize the takeaway on '{anchor}' into {{FINAL_IMPLICATION}}.",
+        "guide": "Synthesize the takeaway on {{{anchor}}} into {{{FINAL_IMPLICATION}}}.",
         "seed_prefix": "In summary, {anchor} ensures that",
     },
 }
@@ -612,7 +612,44 @@ class MarkovStructureModel:
                 enc = bpe.encode(" " + w)
                 return (enc[0] if enc else None), w
         return None, role.lower()
+    
+    def _extract_prompt_segments(topic: str) -> list[str]:
+        """
+        Extracts the important parts of the user's prompt in order of salience:
+          1. Quoted phrases ("..." or `...`)
+          2. Meaningful content phrases/words (length >= 3, non-stopwords)
+        """
+        stopwords = {
+            "the", "and", "for", "with", "that", "this", "from", "into", "about",
+            "write", "explain", "describe", "how", "what", "why", "when", "where",
+            "make", "create", "generate", "give", "show", "using", "based", "are",
+            "can", "could", "would", "should", "please", "tell", "me", "an", "a",
+        }
+        segments = []
+        seen = set()
 
+        # 1. Quoted spans from the prompt
+        for m in _QUOTED.finditer(topic):
+            span = next(g for g in m.groups() if g).strip()
+            low = span.lower()
+            if span and low not in seen:
+                seen.add(low)
+                segments.append(span)
+
+        # 2. Significant content tokens/terms from the prompt
+        candidates = []
+        for chunk in PRETOK.findall(topic):
+            tok = chunk.strip(" \t\r\n.,!?;:\"'()[]{}")
+            low = tok.lower()
+            if len(tok) >= 3 and low not in stopwords and low not in seen and re.search(r"[a-zA-Z0-9]", tok):
+                seen.add(low)
+                candidates.append(tok)
+
+        # Sort longer / more specific prompt terms first
+        candidates.sort(key=lambda s: (-len(s), s.lower()))
+        segments.extend(candidates)
+        return segments
+    
     def build_template(
         self,
         topic: str,
@@ -622,13 +659,8 @@ class MarkovStructureModel:
         max_len: int = 5,
         seed=None,
     ) -> dict:
-        """
-        Builds a Markov-sampled paragraph template and populates every slot guide
-        using `slot_filler(topic, role, anchor, slot_name, seed)` if supplied (or
-        role-exemplar fallback).
-        """
         rng = random.Random(seed)
-        topic_tids = set(bpe.encode(" " + topic.strip())) if topic.strip() else set()
+        prompt_segs = self._extract_prompt_segments(topic)
         chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng)
 
         bpe_skeleton_ids = []
@@ -639,39 +671,48 @@ class MarkovStructureModel:
         plain_clauses = []
         slots_detail = []
 
+        role_frames = {
+            "LEAD": "State the core thesis for {prompt_part} and frame {DETAIL}.",
+            "ELAB": "Elaborate on {prompt_part} by detailing {DETAIL}.",
+            "EVIDENCE": "Provide supporting evidence for {prompt_part}: {DETAIL}.",
+            "CONTRAST": "Address boundary conditions or contrast {prompt_part} with {DETAIL}.",
+            "EXAMPLE": "Illustrate {prompt_part} using {DETAIL}.",
+            "CONCLUDE": "Synthesize the takeaway on {prompt_part} around {DETAIL}.",
+        }
+
         for step_idx, role in enumerate(chain):
             open_tag = ROLE_OPEN_TAGS[role]
             bpe_skeleton_ids.append(bpe.special_to_id[open_tag])
-            tid, anchor = self._pick_anchor(role, topic_tids, topic, bpe, rng)
-            if tid is not None:
-                bpe_skeleton_ids.append(tid)
 
-            meta = ROLE_SLOT_META[role]
-            slot_name = meta["slot_name"]
-            raw_clause = meta["guide"].format(anchor=anchor)
+            if prompt_segs:
+                raw_part = prompt_segs[step_idx % len(prompt_segs)]
+            else:
+                raw_part = topic.strip() or role.lower()
 
-            # Populate the slot guide dynamically
+            # Encapsulate the important part of the prompt in `{...}`
+            wrapped_prompt_part = f"{{{raw_part}}}"
+
+            tids = bpe.encode(" " + raw_part)
+            if tids and tids[0] in bpe.tok_bytes:
+                bpe_skeleton_ids.append(tids[0])
+
+            frame = role_frames[role]
+            raw_clause = frame.format(prompt_part=wrapped_prompt_part, DETAIL="{DETAIL}")
+
             if slot_filler is not None:
-                slot_value = slot_filler(
+                detail_val = slot_filler(
                     topic=topic,
                     role=role,
-                    anchor=anchor,
-                    slot_name=slot_name,
+                    anchor=raw_part,
+                    slot_name="DETAIL",
                     seed=(seed + step_idx * 97) if seed is not None else rng.randrange(1_000_000),
                 )
             else:
                 exemplars = self.role_exemplars.get(role)
-                if exemplars:
-                    slot_value = rng.choice(exemplars).strip()
-                else:
-                    slot_value = f"how {anchor} governs {topic.strip() or 'the core mechanism'}."
+                detail_val = rng.choice(exemplars).strip() if exemplars else f"key aspects of {raw_part}"
 
-            slot_value = slot_value.strip()
-            if slot_value and slot_value[-1] not in ".!?":
-                slot_value += "."
-
-            filled_clause = raw_clause.replace(f"{{{slot_name}}}", slot_value)
-            # Clean double periods if slot_value ended with punctuation before guide's trailing period
+            detail_val = detail_val.strip().rstrip(".!?").strip()
+            filled_clause = frame.format(prompt_part=wrapped_prompt_part, DETAIL=detail_val)
             filled_clause = re.sub(r"\.\.+", ".", filled_clause)
 
             raw_slot_lines.append(f"[{role}] {raw_clause}")
@@ -681,9 +722,9 @@ class MarkovStructureModel:
             plain_clauses.append(filled_clause)
             slots_detail.append({
                 "role": role,
-                "anchor": anchor,
-                "slot_name": slot_name,
-                "slot_value": slot_value,
+                "prompt_part": raw_part,
+                "wrapped_prompt_part": wrapped_prompt_part,
+                "detail": detail_val,
                 "populated_clause": filled_clause,
             })
 
@@ -694,6 +735,7 @@ class MarkovStructureModel:
 
         return {
             "topic": topic,
+            "prompt_segments": [f"{{{s}}}" for s in prompt_segs],
             "role_chain": chain,
             "bpe_skeleton_ids": bpe_skeleton_ids,
             "template_slots": "\n".join(raw_slot_lines),
