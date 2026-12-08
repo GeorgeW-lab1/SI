@@ -4,14 +4,16 @@ vocabpack_struct_bpe.py  (Structure-Encoded BPE + Populated Markov Paragraph Tem
 
 Full standalone pipeline extending vocabpack_instruct.py:
   1. Loads HuggingFace datasets (default: WizardLM/WizardLM_evol_instruct_V2_196k) or local files
-  2. Tags paragraph & clause discourse roles (LEAD, ELAB, EVIDENCE, CONTRAST, EXAMPLE, CONCLUDE)
+  2. Tags paragraph & clause discourse roles (25 roles: LEAD, ELAB, EVIDENCE, CONTRAST, EXAMPLE, CONCLUDE,
+     DEFINE, CONTEXT, CAUSE, EFFECT, PROCESS, COMPARE, ANALOGY, ASSUMPTION, CAVEAT, REBUT, QUANTIFY,
+     HISTORY, RISK, BENEFIT, RECOMMEND, PREREQ, IMPLICATION, QUESTION, TRANSITION)
   3. Injects structural role tokens (<|p:ROLE|>, <|/p|>) directly into BPE training & encoding
      so subword merges respect structural boundaries and encode discourse structure natively
-  4. Fits a higher-order Markov transition model over structural role chains + role-conditioned BPE anchors
-  5. Synthesizes reusable paragraph templates AND dynamically populates every slot guide
-     ({PRIMARY_CLAIM}, {MECHANISM_OR_DETAIL}, {SUPPORTING_PROOF}, {COUNTERPOINT_OR_LIMIT},
-     {SPECIFIC_EXAMPLE}, {FINAL_IMPLICATION}) using role-conditioned n-gram generation and
-     corpus retrieval, exporting both populated templates and clean paragraphs for training
+  4. Fits a higher-order Markov transition model (with backoff) over structural role chains +
+     role-conditioned BPE anchors
+  5. Synthesizes reusable paragraph templates AND dynamically populates every slot guide using
+     role-conditioned n-gram generation and corpus retrieval, exporting both populated templates and
+     clean paragraphs for training
   6. Packs everything into a VPK5 binary index with delta+varint position encoding, n-gram retrieval,
      and the statistical Validity Gate
 
@@ -20,7 +22,9 @@ Usage:
   python vocabpack_struct_bpe.py --hf WizardLM/WizardLM_evol_instruct_V2_196k --max-examples 20000 \
       --vocab 4096 --order 6 --export-dataset templates_train.jsonl --save wiz_struct.pack
   python vocabpack_struct_bpe.py --load wiz_struct.pack --template "quantum tunneling in semiconductors"
-  python vocabpack_struct_bpe.py --load wiz_struct.pack --chat --max-gate
+  python vocabpack_struct_bpe.py --load wiz_struct.pack --template "tidal energy" --all-roles
+  python vocabpack_struct_bpe.py --load wiz_struct.pack --template "tidal energy" --min-roles 10 --max-roles 18
+  python vocabpack_struct_bpe.py --load wiz_struct.pack --chat --max-gate        (chat: /roles 8 16 | /roles all)
 """
 import os
 
@@ -42,44 +46,181 @@ import numpy as np
 U, A, END_TAG = "<|user|>\n", "<|assistant|>\n", "<|end|>"
 T0 = time.time()
 
+# ============================================================================
 # Structural discourse tokens encoded directly into the BPE vocabulary
-ROLE_NAMES = ("LEAD", "ELAB", "EVIDENCE", "CONTRAST", "EXAMPLE", "CONCLUDE")
-ROLE_OPEN_TAGS = {r: f"<|p:{r}|>" for r in ROLE_NAMES}
-ROLE_CLOSE_TAG = "<|/p|>"
-SPECIAL_TOKENS = [U.strip(), A.strip(), END_TAG] + [ROLE_OPEN_TAGS[r] for r in ROLE_NAMES] + [ROLE_CLOSE_TAG]
-
+# 25 discourse roles. ROLE_SLOT_META is the single source of truth: role names, open tags and
+# SPECIAL_TOKENS are all derived from it, so adding a role here is the only edit needed.
+#   slot_name   : the slot this role fills
+#   guide       : instruction text for the slot (anchor + slot placeholders)
+#   seed_prefix : how a sentence in this role begins; the n-gram generator continues from it
+#   frame       : the template clause used by MarkovStructureModel.build_template
+#                 (placeholders: {prompt_part}, {DETAIL})
+# ============================================================================
 ROLE_SLOT_META = {
+    # ---- original six
     "LEAD": {
         "slot_name": "PRIMARY_CLAIM",
-        "guide": "State the core thesis regarding {{{anchor}}} and frame {{{PRIMARY_CLAIM}}}.",
+        "guide": "State the core thesis regarding {{{anchor}}} and {{{PRIMARY_CLAIM}}}.",
         "seed_prefix": "Specifically, {anchor}",
+        "frame": "State the core thesis for {prompt_part} and frame {DETAIL}.",
     },
     "ELAB": {
         "slot_name": "MECHANISM_OR_DETAIL",
         "guide": "Elaborate on {{{anchor}}} by explaining {{{MECHANISM_OR_DETAIL}}}.",
         "seed_prefix": "In particular, {anchor} works by",
+        "frame": "Elaborate on {prompt_part} by detailing {DETAIL}.",
     },
     "EVIDENCE": {
         "slot_name": "SUPPORTING_PROOF",
         "guide": "Provide empirical or logical evidence around {{{anchor}}}: {{{SUPPORTING_PROOF}}}.",
         "seed_prefix": "Because {anchor} demonstrates that",
+        "frame": "Provide supporting evidence for {prompt_part}: {DETAIL}.",
     },
     "CONTRAST": {
         "slot_name": "COUNTERPOINT_OR_LIMIT",
         "guide": "Introduce a nuance, boundary condition, or counterpoint to {{{anchor}}}: {{{COUNTERPOINT_OR_LIMIT}}}.",
         "seed_prefix": "However, {anchor} also faces",
+        "frame": "Address boundary conditions or contrast {prompt_part} with {DETAIL}.",
     },
     "EXAMPLE": {
         "slot_name": "SPECIFIC_EXAMPLE",
         "guide": "Ground {{{anchor}}} with a concrete instantiation: {{{SPECIFIC_EXAMPLE}}}.",
         "seed_prefix": "For example, {anchor} appears when",
+        "frame": "Illustrate {prompt_part} using {DETAIL}.",
     },
     "CONCLUDE": {
         "slot_name": "FINAL_IMPLICATION",
         "guide": "Synthesize the takeaway on {{{anchor}}} into {{{FINAL_IMPLICATION}}}.",
         "seed_prefix": "In summary, {anchor} ensures that",
+        "frame": "Synthesize the takeaway on {prompt_part} around {DETAIL}.",
+    },
+    # ---- nineteen more
+    "DEFINE": {
+        "slot_name": "PRECISE_DEFINITION",
+        "guide": "Define {{{anchor}}} precisely: {{{PRECISE_DEFINITION}}}.",
+        "seed_prefix": "By definition, {anchor} refers to",
+        "frame": "Define {prompt_part} precisely, stating {DETAIL}.",
+    },
+    "CONTEXT": {
+        "slot_name": "BACKGROUND_CONTEXT",
+        "guide": "Situate {{{anchor}}} within its wider field: {{{BACKGROUND_CONTEXT}}}.",
+        "seed_prefix": "In context, {anchor} sits within",
+        "frame": "Place {prompt_part} in its wider context by noting {DETAIL}.",
+    },
+    "CAUSE": {
+        "slot_name": "ROOT_CAUSE",
+        "guide": "Identify what gives rise to {{{anchor}}}: {{{ROOT_CAUSE}}}.",
+        "seed_prefix": "At root, {anchor} arises from",
+        "frame": "Explain what causes {prompt_part}, namely {DETAIL}.",
+    },
+    "EFFECT": {
+        "slot_name": "DOWNSTREAM_EFFECT",
+        "guide": "Describe what follows from {{{anchor}}}: {{{DOWNSTREAM_EFFECT}}}.",
+        "seed_prefix": "As a result, {anchor} leads to",
+        "frame": "Describe the consequences of {prompt_part}, including {DETAIL}.",
+    },
+    "PROCESS": {
+        "slot_name": "ORDERED_STEPS",
+        "guide": "Lay out how {{{anchor}}} unfolds in order: {{{ORDERED_STEPS}}}.",
+        "seed_prefix": "Step by step, {anchor} proceeds as",
+        "frame": "Walk through how {prompt_part} unfolds, step by step: {DETAIL}.",
+    },
+    "COMPARE": {
+        "slot_name": "COMPARISON_TARGET",
+        "guide": "Contrast {{{anchor}}} with a close alternative: {{{COMPARISON_TARGET}}}.",
+        "seed_prefix": "Compared with alternatives, {anchor} differs in that",
+        "frame": "Compare {prompt_part} with a close alternative, highlighting {DETAIL}.",
+    },
+    "ANALOGY": {
+        "slot_name": "ANALOGY_SOURCE",
+        "guide": "Offer an everyday analogy for {{{anchor}}}: {{{ANALOGY_SOURCE}}}.",
+        "seed_prefix": "Put another way, {anchor} is like",
+        "frame": "Offer an analogy for {prompt_part}, likening it to {DETAIL}.",
+    },
+    "ASSUMPTION": {
+        "slot_name": "KEY_ASSUMPTION",
+        "guide": "Surface the assumption that {{{anchor}}} depends on: {{{KEY_ASSUMPTION}}}.",
+        "seed_prefix": "Underlying this, {anchor} assumes that",
+        "frame": "State the key assumption behind {prompt_part}: {DETAIL}.",
+    },
+    "CAVEAT": {
+        "slot_name": "SCOPE_CONDITION",
+        "guide": "State the conditions under which {{{anchor}}} holds: {{{SCOPE_CONDITION}}}.",
+        "seed_prefix": "Note that {anchor} holds only when",
+        "frame": "Note the scope limit of {prompt_part}; it holds only when {DETAIL}.",
+    },
+    "REBUT": {
+        "slot_name": "COMMON_MISCONCEPTION",
+        "guide": "Correct a frequent misunderstanding of {{{anchor}}}: {{{COMMON_MISCONCEPTION}}}.",
+        "seed_prefix": "Contrary to a common belief, {anchor} does not",
+        "frame": "Correct a common misconception about {prompt_part}: {DETAIL}.",
+    },
+    "QUANTIFY": {
+        "slot_name": "KEY_METRIC",
+        "guide": "Attach a concrete measure to {{{anchor}}}: {{{KEY_METRIC}}}.",
+        "seed_prefix": "Quantitatively, {anchor} is measured by",
+        "frame": "Quantify {prompt_part} with a concrete measure: {DETAIL}.",
+    },
+    "HISTORY": {
+        "slot_name": "HISTORICAL_MILESTONE",
+        "guide": "Trace how {{{anchor}}} came about: {{{HISTORICAL_MILESTONE}}}.",
+        "seed_prefix": "Historically, {anchor} developed when",
+        "frame": "Trace the history of {prompt_part}, including {DETAIL}.",
+    },
+    "RISK": {
+        "slot_name": "FAILURE_MODE",
+        "guide": "Flag how {{{anchor}}} can go wrong: {{{FAILURE_MODE}}}.",
+        "seed_prefix": "A key risk is that {anchor} fails when",
+        "frame": "Flag the main risk or failure mode of {prompt_part}: {DETAIL}.",
+    },
+    "BENEFIT": {
+        "slot_name": "PRIMARY_BENEFIT",
+        "guide": "Name the main advantage of {{{anchor}}}: {{{PRIMARY_BENEFIT}}}.",
+        "seed_prefix": "The main advantage is that {anchor} allows",
+        "frame": "Highlight the main advantage of {prompt_part}: {DETAIL}.",
+    },
+    "RECOMMEND": {
+        "slot_name": "ACTIONABLE_ADVICE",
+        "guide": "Give practical guidance on {{{anchor}}}: {{{ACTIONABLE_ADVICE}}}.",
+        "seed_prefix": "In practice, {anchor} is best approached by",
+        "frame": "Give actionable advice on {prompt_part}: {DETAIL}.",
+    },
+    "PREREQ": {
+        "slot_name": "PREREQUISITE",
+        "guide": "State what must be in place before {{{anchor}}}: {{{PREREQUISITE}}}.",
+        "seed_prefix": "Before relying on {anchor}, one needs",
+        "frame": "List what must be in place before {prompt_part}: {DETAIL}.",
+    },
+    "IMPLICATION": {
+        "slot_name": "BROADER_IMPLICATION",
+        "guide": "Draw out the wider consequence of {{{anchor}}}: {{{BROADER_IMPLICATION}}}.",
+        "seed_prefix": "More broadly, {anchor} implies that",
+        "frame": "Draw out the broader implication of {prompt_part}: {DETAIL}.",
+    },
+    "QUESTION": {
+        "slot_name": "OPEN_QUESTION",
+        "guide": "Pose an unresolved question about {{{anchor}}}: {{{OPEN_QUESTION}}}.",
+        "seed_prefix": "An open question is how {anchor}",
+        "frame": "Pose an open question about {prompt_part}: {DETAIL}.",
+    },
+    "TRANSITION": {
+        "slot_name": "BRIDGE_TO_NEXT",
+        "guide": "Bridge from {{{anchor}}} to what comes next: {{{BRIDGE_TO_NEXT}}}.",
+        "seed_prefix": "Building on {anchor}, the next consideration is",
+        "frame": "Bridge from {prompt_part} to the next consideration: {DETAIL}.",
     },
 }
+
+ROLE_NAMES = tuple(ROLE_SLOT_META)
+ROLE_OPEN_TAGS = {r: f"<|p:{r}|>" for r in ROLE_NAMES}
+ROLE_CLOSE_TAG = "<|/p|>"
+ROLE_FRAMES = {r: m["frame"] for r, m in ROLE_SLOT_META.items()}
+SPECIAL_TOKENS = [U.strip(), A.strip(), END_TAG] + [ROLE_OPEN_TAGS[r] for r in ROLE_NAMES] + [ROLE_CLOSE_TAG]
+
+assert len(ROLE_NAMES) == 25, f"expected 25 roles, got {len(ROLE_NAMES)}"
+assert len({m["slot_name"] for m in ROLE_SLOT_META.values()}) == 25, "slot names must be unique"
+assert all(re.fullmatch(r"[A-Z]+", r) for r in ROLE_NAMES), "role names must be A-Z only (the Markov fit regex is <|p:[A-Z]+|>)"
+assert len(set(SPECIAL_TOKENS)) == len(SPECIAL_TOKENS), "duplicate special token"
 
 _SPECIAL_RE = re.compile("|".join(re.escape(t) for t in sorted(SPECIAL_TOKENS, key=len, reverse=True)))
 PRETOK = re.compile(
@@ -91,6 +232,53 @@ _CONTRAST_RE = re.compile(r"\b(however|although|though|but|yet|conversely|wherea
 _EVIDENCE_RE = re.compile(r"\b(because|since|therefore|thus|hence|consequently|data|shows?|proves?|evidence|measure|rate|percent|\d+%)\b", re.I)
 _EXAMPLE_RE = re.compile(r"\b(for example|for instance|e\.g\.|such as|suppose|consider|specifically|to illustrate)\b", re.I)
 _CONCLUDE_RE = re.compile(r"\b(in summary|overall|ultimately|in conclusion|to sum up|as a result|taken together)\b", re.I)
+
+# cues for the nineteen added roles
+_QUESTION_RE = re.compile(r"\?\s*$")
+_DEFINE_RE = re.compile(r"\b(is defined as|are defined as|refers? to|is known as|stands for|is a (?:type|kind|form) of)\b", re.I)
+_ANALOGY_RE = re.compile(r"\b(is like|are like|analogous|analogy|as if|akin to|similar to|think of)\b", re.I)
+_COMPARE_RE = re.compile(r"\b(compared (?:to|with)|in comparison|versus|rather than|better than|worse than|unlike)\b", re.I)
+_REBUT_RE = re.compile(r"\b(common misconception|myth|contrary to|not actually|despite popular belief|commonly believed)\b", re.I)
+_ASSUME_RE = re.compile(r"\b(assum(?:e|es|ed|ing|ption|ptions)|presuppos\w*|provided that|given that|on the premise)\b", re.I)
+_PREREQ_RE = re.compile(r"\b(before you|prerequisites?|you(?:'ll| will)? need|requires? (?:a|an|the)|must first|make sure you have)\b", re.I)
+_RECOMMEND_RE = re.compile(r"\b(should|recommend\w*|best practice|it is advisable|make sure|try to|avoid)\b", re.I)
+_RISK_RE = re.compile(r"\b(risks?|danger\w*|fail(?:s|ure|ures)?|vulnerab\w+|pitfalls?|hazards?|drawbacks?)\b", re.I)
+_BENEFIT_RE = re.compile(r"\b(advantages?|benefits?|allows?|enables?|improves?)\b", re.I)
+_QUANT_RE = re.compile(r"(\d+(?:\.\d+)?\s?(?:%|percent\b|x\b|times\b|ms\b|kg\b|km\b|seconds?\b|hours?\b|years?\b)|\bon average\b|\bmeasured (?:by|in)\b)", re.I)
+_HISTORY_RE = re.compile(r"\b(in (?:1\d|20)\d\d|\d{1,2}(?:st|nd|rd|th) century|historically|originally|was (?:invented|founded|introduced|developed)|first (?:introduced|developed|proposed))\b", re.I)
+_PROCESS_RE = re.compile(r"^(?:first|second|third|then|next|finally|step \d+)\b|\bbegins by\b|\bproceeds (?:by|as)\b", re.I)
+_CAUSE_RE = re.compile(r"\b(caused by|due to|arises? from|results? from|stems? from|driven by|owing to)\b", re.I)
+_EFFECT_RE = re.compile(r"\b(leads? to|results? in|consequently|so that|gives? rise to|brings? about)\b", re.I)
+_TRANSITION_RE = re.compile(r"\b(moving on|building on|turning to|let(?:'s| us) (?:now )?(?:consider|turn)|next,? we|now consider)\b", re.I)
+_IMPLICATION_RE = re.compile(r"\b(implies|implications?|more broadly|this means|suggests that|it follows that)\b", re.I)
+_CONTEXT_RE = re.compile(r"\b(in the context of|in general|broadly speaking|within the field|background)\b", re.I)
+_CAVEAT_RE = re.compile(r"\b(only when|only if|holds only|as long as|unless|except (?:when|if)|note that|keep in mind)\b", re.I)
+
+# first match wins; EXAMPLE and CONTRAST keep their original priority, EVIDENCE stays the broad last cue
+_CUE_RULES = (
+    ("EXAMPLE", _EXAMPLE_RE),
+    ("CONTRAST", _CONTRAST_RE),
+    ("QUESTION", _QUESTION_RE),
+    ("DEFINE", _DEFINE_RE),
+    ("ANALOGY", _ANALOGY_RE),
+    ("REBUT", _REBUT_RE),
+    ("PREREQ", _PREREQ_RE),
+    ("HISTORY", _HISTORY_RE),
+    ("PROCESS", _PROCESS_RE),
+    ("COMPARE", _COMPARE_RE),
+    ("ASSUMPTION", _ASSUME_RE),
+    ("CAVEAT", _CAVEAT_RE),
+    ("CAUSE", _CAUSE_RE),
+    ("EFFECT", _EFFECT_RE),
+    ("QUANTIFY", _QUANT_RE),
+    ("IMPLICATION", _IMPLICATION_RE),
+    ("TRANSITION", _TRANSITION_RE),
+    ("RISK", _RISK_RE),
+    ("RECOMMEND", _RECOMMEND_RE),
+    ("BENEFIT", _BENEFIT_RE),
+    ("CONTEXT", _CONTEXT_RE),
+    ("EVIDENCE", _EVIDENCE_RE),
+)
 
 
 def log(*msg):
@@ -112,12 +300,9 @@ def classify_sentence_role(sent: str, idx: int, total: int) -> str:
         return "ELAB"
     if idx == total - 1 and total > 1 and _CONCLUDE_RE.search(s):
         return "CONCLUDE"
-    if _EXAMPLE_RE.search(s):
-        return "EXAMPLE"
-    if _CONTRAST_RE.search(s):
-        return "CONTRAST"
-    if _EVIDENCE_RE.search(s):
-        return "EVIDENCE"
+    for role, rx in _CUE_RULES:
+        if rx.search(s):
+            return role
     if idx == 0:
         return "LEAD"
     if idx == total - 1 and total >= 3:
@@ -480,7 +665,7 @@ class StructuredBPE:
     def encode(self, text):
         ids = []
         for is_spec, seg in split_preserving_specials(text):
-            if is_spec:
+            if is_spec and seg in self.special_to_id:       # a tag this pack doesn't know is plain text
                 ids.append(self.special_to_id[seg])
             else:
                 for chunk in PRETOK.findall(seg):
@@ -500,11 +685,31 @@ class StructuredBPE:
 
 
 # ---- Markov Structural Paragraph Template Engine ----------------------------
+# A readable default arc for --all-roles: setup -> mechanism -> support -> limits -> action -> close.
+_PREFERRED_ROLE_ORDER = (
+    "LEAD", "DEFINE", "CONTEXT", "HISTORY", "CAUSE", "PROCESS", "ELAB", "ANALOGY", "COMPARE",
+    "ASSUMPTION", "PREREQ", "QUANTIFY", "EVIDENCE", "EXAMPLE", "EFFECT", "BENEFIT", "CONTRAST",
+    "CAVEAT", "RISK", "REBUT", "RECOMMEND", "IMPLICATION", "QUESTION", "TRANSITION", "CONCLUDE",
+)
+# Built from the roles that actually exist, so it can never disagree with ROLE_NAMES: preferred order first
+# (skipping any role not defined), then any other defined role in the order ROLE_SLOT_META lists it.
+CANONICAL_ROLE_ORDER = tuple(
+    [r for r in _PREFERRED_ROLE_ORDER if r in ROLE_NAMES]
+    + [r for r in ROLE_NAMES if r not in _PREFERRED_ROLE_ORDER]
+)
+if len(ROLE_NAMES) != 25:
+    print(f"[warn] ROLE_NAMES has {len(ROLE_NAMES)} roles, not 25 - splice in role_slot_meta_25_block.py "
+          f"if you expected all 25 (missing: {sorted(set(_PREFERRED_ROLE_ORDER) - set(ROLE_NAMES))[:6]}...)")
+
+
 class MarkovStructureModel:
     """
     Learns a Markov chain over structural discourse roles (<|p:LEAD|> -> <|p:EVIDENCE|> -> ...)
     as well as role-conditioned BPE starter/anchor motifs and exemplars, enabling generation
     and slot-population of paragraph templates.
+
+    Transitions are stored for EVERY history length 1..order, so sampling can back off to a shorter
+    history when the full one was never seen (instead of ending the chain early).
     """
 
     def __init__(self, order: int = 2):
@@ -514,8 +719,10 @@ class MarkovStructureModel:
         self.length_counts = Counter()
         self.role_anchors = defaultdict(Counter)
         self.role_exemplars = defaultdict(list)
+        self._prior_cache = None
 
     def fit(self, pairs, bpe: StructuredBPE, lookup: dict, content_mask: np.ndarray):
+        self._prior_cache = None
         for _ins, resp in pairs:
             for p_block in resp.split(ROLE_CLOSE_TAG):
                 p_block = p_block.strip()
@@ -543,8 +750,8 @@ class MarkovStructureModel:
                 self.length_counts[len(roles_in_para)] += 1
                 padded = ["<BOS>"] * self.order + roles_in_para + ["<EOS>"]
                 for i in range(self.order, len(padded)):
-                    state = tuple(padded[i - self.order:i])
-                    self.transitions[state][padded[i]] += 1
+                    for k in range(1, self.order + 1):          # every history length, for backoff
+                        self.transitions[tuple(padded[i - k:i])][padded[i]] += 1
 
         if not self.start_counts:
             self.start_counts["LEAD"] = 10
@@ -558,34 +765,57 @@ class MarkovStructureModel:
             self.transitions[("CONTRAST", "CONCLUDE")]["<EOS>"] = 10
         return self
 
-    def sample_role_chain(self, min_len: int = 3, max_len: int = 5, rng=None) -> list[str]:
+    def _prior(self) -> Counter:
+        """How often each role appears anywhere in the data (last-resort distribution)."""
+        if self._prior_cache is None:
+            c = Counter()
+            for dist in self.transitions.values():
+                for role, n in dist.items():
+                    if role != "<EOS>":
+                        c[role] += n
+            self._prior_cache = c
+        return self._prior_cache
+
+    def sample_role_chain(self, min_len: int = 6, max_len: int = 12, rng=None, all_roles: bool = False) -> list[str]:
+        """Sample a role chain of min_len..max_len roles (or every role in canonical order if all_roles)."""
+        if all_roles:
+            return list(CANONICAL_ROLE_ORDER)
         rng = rng or random.Random()
+        min_len = max(1, int(min_len))
+        max_len = max(min_len, int(max_len))
         starts = list(self.start_counts.keys())
-        s_weights = [self.start_counts[s] for s in starts]
-        chain = [rng.choices(starts, weights=s_weights, k=1)[0]]
+        chain = [rng.choices(starts, weights=[self.start_counts[s] for s in starts], k=1)[0]]
 
         while len(chain) < max_len:
-            padded = ["<BOS>"] * max(0, self.order - len(chain)) + chain[-self.order:]
-            state = tuple(padded[-self.order:])
-            dist = self.transitions.get(state)
+            hist = ["<BOS>"] * self.order + chain
+            dist = None
+            for k in range(self.order, 0, -1):             # back off to shorter histories
+                d = self.transitions.get(tuple(hist[-k:]))
+                if d:
+                    dist = d
+                    break
             if not dist:
-                dist = self.transitions.get((chain[-1],))
-            if not dist:
-                nxt = "CONCLUDE" if len(chain) >= min_len - 1 else "ELAB"
-            else:
-                cands = list(dist.keys())
-                wts = [dist[c] for c in cands]
-                nxt = rng.choices(cands, weights=wts, k=1)[0]
+                dist = self._prior()
+
+            cands = [c for c in dist if c != "<EOS>" or len(chain) >= min_len]
+            if not cands:                                   # still too short: pull in roles not used yet
+                cands = [r for r in ROLE_NAMES if r not in chain] or list(ROLE_NAMES)
+            wts = []
+            for c in cands:
+                w = float(dist.get(c, 1))
+                if c != "<EOS>" and c in chain:             # discourage repeating a role already used
+                    w *= 0.35
+                wts.append(w)
+            nxt = rng.choices(cands, weights=wts, k=1)[0]
 
             if nxt == "<EOS>":
-                if len(chain) >= min_len:
-                    break
-                nxt = "CONCLUDE" if len(chain) == min_len - 1 else "ELAB"
-
+                break
             chain.append(nxt)
             if nxt == "CONCLUDE" and len(chain) >= min_len:
                 break
 
+        if chain[-1] != "CONCLUDE" and len(chain) < max_len:
+            chain.append("CONCLUDE")                        # close the arc
         return chain
 
     def _pick_anchor(self, role: str, topic_tids: set[int], topic: str, bpe: StructuredBPE, rng: random.Random) -> tuple[int | None, str]:
@@ -612,7 +842,7 @@ class MarkovStructureModel:
                 enc = bpe.encode(" " + w)
                 return (enc[0] if enc else None), w
         return None, role.lower()
-    
+
     def _extract_prompt_segments(self, topic: str) -> list[str]:
         """
         Extracts the important parts of the user's prompt in order of salience:
@@ -628,7 +858,6 @@ class MarkovStructureModel:
         segments = []
         seen = set()
 
-        # 1. Quoted spans from the prompt
         for m in _QUOTED.finditer(topic):
             span = next(g for g in m.groups() if g).strip()
             low = span.lower()
@@ -636,7 +865,6 @@ class MarkovStructureModel:
                 seen.add(low)
                 segments.append(span)
 
-        # 2. Significant content tokens/terms from the prompt
         candidates = []
         for chunk in PRETOK.findall(topic):
             tok = chunk.strip(" \t\r\n.,!?;:\"'()[]{}")
@@ -645,23 +873,23 @@ class MarkovStructureModel:
                 seen.add(low)
                 candidates.append(tok)
 
-        # Sort longer / more specific prompt terms first
         candidates.sort(key=lambda s: (-len(s), s.lower()))
         segments.extend(candidates)
         return segments
-    
+
     def build_template(
         self,
         topic: str,
         bpe: StructuredBPE,
         slot_filler=None,
-        min_len: int = 3,
-        max_len: int = 5,
+        min_len: int = 6,
+        max_len: int = 12,
         seed=None,
+        all_roles: bool = False,
     ) -> dict:
         rng = random.Random(seed)
         prompt_segs = self._extract_prompt_segments(topic)
-        chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng)
+        chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng, all_roles=all_roles)
 
         bpe_skeleton_ids = []
         raw_slot_lines = []
@@ -671,14 +899,7 @@ class MarkovStructureModel:
         plain_clauses = []
         slots_detail = []
 
-        role_frames = {
-            "LEAD": "State the core thesis for {prompt_part} and frame {DETAIL}.",
-            "ELAB": "Elaborate on {prompt_part} by detailing {DETAIL}.",
-            "EVIDENCE": "Provide supporting evidence for {prompt_part}: {DETAIL}.",
-            "CONTRAST": "Address boundary conditions or contrast {prompt_part} with {DETAIL}.",
-            "EXAMPLE": "Illustrate {prompt_part} using {DETAIL}.",
-            "CONCLUDE": "Synthesize the takeaway on {prompt_part} around {DETAIL}.",
-        }
+        role_frames = ROLE_FRAMES                           # one frame per role, defined in ROLE_SLOT_META
 
         for step_idx, role in enumerate(chain):
             open_tag = ROLE_OPEN_TAGS[role]
@@ -693,7 +914,7 @@ class MarkovStructureModel:
             wrapped_prompt_part = f"{{{raw_part}}}"
 
             tids = bpe.encode(" " + raw_part)
-            if tids and tids[0] in bpe.tok_bytes:
+            if tids:                                        # (was `tids[0] in bpe.tok_bytes`, always False)
                 bpe_skeleton_ids.append(tids[0])
 
             frame = role_frames[role]
@@ -1066,86 +1287,14 @@ class InstructGenerator:
             if index.bpe.tok_bytes[tok_id].strip(b" ")
             and set(index.bpe.tok_bytes[tok_id].strip(b" ")) <= set(b".,;:!?")
         }
+        # only roles this pack actually knows (older packs may have fewer role tags)
         self.role_vids = {
             r: index.lookup[index.bpe.special_to_id[ROLE_OPEN_TAGS[r]]]
             for r in ROLE_NAMES
-            if index.bpe.special_to_id[ROLE_OPEN_TAGS[r]] in index.lookup
+            if ROLE_OPEN_TAGS[r] in index.bpe.special_to_id
+            and index.bpe.special_to_id[ROLE_OPEN_TAGS[r]] in index.lookup
         }
-        
-    def raw_generate(
-        self,
-        prompt_text: str,
-        n: int = 300,
-        temperature: float = 0.8,
-        seed=None,
-        rep: float = 1.15,
-        context_vids=None,
-        raw_prompt: bool = False,
-    ):
-        n = max(1, int(n))
-        rng = random.Random(seed)
-        formatted = prompt_text if raw_prompt else f"{U}{prompt_text.strip()}\n{A}"
-        prompt_ids = self.index.bpe.encode(formatted)
-        prompt_vids = [
-            self.index.lookup[t] for t in prompt_ids if t in self.index.lookup
-        ]
 
-        context = list(context_vids) if context_vids else []
-        context.extend(prompt_vids)
-        if not context and self.sequence:
-            context = [rng.choice(self.sequence)]
-
-        used = Counter()
-        seen_bigrams = set()
-        response_vids = []
-        inv_temp = 1.0 / max(temperature, 1e-3)
-
-        for _ in range(n):
-            counts = self._next_counts(context)
-            if not counts:
-                if response_vids:
-                    break
-                context.append(rng.choice(self.sequence))
-                continue
-
-            candidates = list(counts.keys())
-            weights = []
-            last_v = response_vids[-1] if response_vids else None
-            recent = response_vids[-40:]
-
-            for cand in candidates:
-                w = float(counts[cand]) ** inv_temp
-                if rep > 1.0:
-                    if self.content[cand] and cand in recent:
-                        w /= rep ** recent.count(cand)
-                    if last_v is not None and (last_v, cand) in seen_bigrams:
-                        w /= rep ** 1.5
-                weights.append(max(0.0, w))
-
-            if sum(weights) <= 0.0:
-                break
-
-            next_v = rng.choices(candidates, weights=weights, k=1)[0]
-            if response_vids:
-                seen_bigrams.add((response_vids[-1], next_v))
-            used[next_v] += 1
-            response_vids.append(next_v)
-            context.append(next_v)
-
-            if not raw_prompt and END_TAG in self.index.bpe.decode(
-                [self.index.vocab[v] for v in response_vids[-8:]], errors="replace"
-            ):
-                break
-
-        decoded = self.index.bpe.decode(
-            [self.index.vocab[v] for v in response_vids],
-            errors="replace",
-            strip_structure=False,
-        )
-        if not raw_prompt:
-            decoded = decoded.split(END_TAG)[0]
-        return decoded.strip(), response_vids, prompt_vids
-    
     def _positions(self, vocab_index):
         if vocab_index not in self._position_cache:
             if len(self._position_cache) > 2000:
@@ -1181,8 +1330,7 @@ class InstructGenerator:
     ) -> str:
         """
         Generates a concise, corpus-grounded clause for a single structural slot
-        ({PRIMARY_CLAIM}, {MECHANISM_OR_DETAIL}, {SUPPORTING_PROOF}, etc.) by
-        conditioning the BPE n-gram generator on `<|p:ROLE|>` + topic + anchor.
+        by conditioning the BPE n-gram generator on `<|p:ROLE|>` + topic + anchor.
         """
         rng = random.Random(seed)
         role_tag = ROLE_OPEN_TAGS[role]
@@ -1286,7 +1434,6 @@ class InstructGenerator:
         ).strip()
 
         if len(continuation.split()) >= 3:
-            # Extract the predicate/claim portion that fits inside {SLOT_NAME}
             # Strip leading repetition of anchor if present
             cleaned_cont = re.sub(rf"^(?:{re.escape(anchor)}\b[\s,:-]*)", "", continuation, flags=re.I).strip()
             if len(cleaned_cont.split()) >= 3:
@@ -1305,14 +1452,16 @@ class InstructGenerator:
     def generate_paragraph_template(
         self,
         topic: str,
-        min_len: int = 3,
-        max_len: int = 5,
+        min_len: int = 6,
+        max_len: int = 12,
         seed=None,
         populate_slots: bool = True,
+        all_roles: bool = False,
     ) -> dict:
         """
         Uses the embedded MarkovStructureModel + BPE vocabulary to emit a paragraph
-        template and populates its slot guides via `_populate_slot_clause`.
+        template (min_len..max_len roles, or every role with all_roles=True) and populates its
+        slot guides via `_populate_slot_clause`.
         """
         if self.index.markov_struct is None:
             raise RuntimeError("Index does not contain a MarkovStructureModel.")
@@ -1324,6 +1473,7 @@ class InstructGenerator:
             min_len=min_len,
             max_len=max_len,
             seed=seed,
+            all_roles=all_roles,
         )
 
     def export_template_training_dataset(
@@ -1332,6 +1482,9 @@ class InstructGenerator:
         templates_per_topic: int = 3,
         out_path: str = "markov_bpe_templates_train.jsonl",
         include_realized: bool = True,
+        min_len: int = 6,
+        max_len: int = 12,
+        all_roles: bool = False,
     ) -> list[dict]:
         """
         Generates a training dataset of Markov-structured paragraph templates with
@@ -1344,8 +1497,11 @@ class InstructGenerator:
                 seed = t_idx * 10_000 + r_idx
                 tpl = self.generate_paragraph_template(
                     topic=topic,
+                    min_len=min_len,
+                    max_len=max_len,
                     seed=seed,
                     populate_slots=True,
+                    all_roles=all_roles,
                 )
                 arc_str = " -> ".join(tpl["role_chain"])
 
@@ -1433,7 +1589,7 @@ class InstructGenerator:
             context = [rng.choice(self.sequence)]
 
         if role_arc is None and self.index.markov_struct is not None:
-            role_arc = self.index.markov_struct.sample_role_chain(min_len=3, max_len=5, rng=rng)
+            role_arc = self.index.markov_struct.sample_role_chain(min_len=6, max_len=12, rng=rng)
         target_role_vids = [self.role_vids[r] for r in (role_arc or []) if r in self.role_vids]
 
         kws = extract_keywords(self.index, self.content, self.retr.idf, instruction) if obey > 0 else []
@@ -1758,7 +1914,7 @@ def gated_respond(gen_engine, text, sample_fn, k=5, strict=False, max_gate=False
         trail=trail,
         extractive=bool(final.get("extractive")),
     )
-   
+
     return out, near, gen_vids, pids, rep
 
 
@@ -1767,24 +1923,27 @@ def main():
     parser.add_argument("dataset", nargs="*", help="optional local .json/.jsonl/.txt/.gz files or folders")
     parser.add_argument("--hf", default="WizardLM/WizardLM_evol_instruct_V2_196k")
     parser.add_argument("--split", default="train")
-    parser.add_argument("--max-examples", type=int, default=20000)
+    parser.add_argument("--max-examples", type=int, default=40000)
     parser.add_argument("--save")
     parser.add_argument("--load")
     parser.add_argument("--ask", default="")
     parser.add_argument("--template", default="", help="generate & populate a Markov-BPE paragraph template for a topic")
+    parser.add_argument("--min-roles", type=int, default=6, help="fewest roles in a generated template")
+    parser.add_argument("--max-roles", type=int, default=12, help="most roles in a generated template")
+    parser.add_argument("--all-roles", action="store_true", help="use every role, in canonical order")
     parser.add_argument("--export-dataset", default="", help="export populated paragraph template dataset (.jsonl)")
-    parser.add_argument("--templates-per-topic", type=int, default=3)
-    parser.add_argument("--max-topics", type=int, default=50)
+    parser.add_argument("--templates-per-topic", type=int, default=8)
+    parser.add_argument("--max-topics", type=int, default=150)
     parser.add_argument("--markov-order", type=int, default=4)
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--vocab", type=int, default=4096)
-    parser.add_argument("--order", type=int, default=6)
+    parser.add_argument("--vocab", type=int, default=8192)
+    parser.add_argument("--order", type=int, default=12)
     parser.add_argument("--rep", type=float, default=1.15)
     parser.add_argument("--obey", type=float, default=1.0)
     parser.add_argument("--ctx", type=int, default=512)
     parser.add_argument("--n", type=int, default=1200)
-    parser.add_argument("--temp", type=float, default=0.5)
+    parser.add_argument("--temp", type=float, default=0.8)
     parser.add_argument("--bias", type=float, default=6.0)
     parser.add_argument("--gamma", type=float, default=1.5)
     parser.add_argument("--gate", default=True, action="store_true")
@@ -1792,8 +1951,7 @@ def main():
     parser.add_argument("--max-gate", default=True, action="store_true")
     parser.add_argument("--gate-k", type=int, default=5)
     parser.add_argument("--gate-rounds", type=int, default=3)
-    parser.add_argument("--raw-chat", action="store_true", help="start chat in raw un-gated, template-free mode")
-    parser.add_argument("--raw-prompt", action="store_true", help="feed raw text directly into BPE without <|user|>/<|assistant|> wrappers")
+
     args = parser.parse_args()
     gate_on = args.gate or args.strict_gate or args.max_gate
 
@@ -1834,9 +1992,22 @@ def main():
         obey=args.obey,
     )
 
+    # how many roles a generated template uses (change live in chat with /roles)
+    roles_cfg = dict(min=args.min_roles, max=args.max_roles, all=args.all_roles)
+
+    def tpl_for(topic, seed):
+        return generator.generate_paragraph_template(
+            topic,
+            min_len=roles_cfg["min"],
+            max_len=roles_cfg["max"],
+            seed=seed,
+            populate_slots=True,
+            all_roles=roles_cfg["all"],
+        )
+
     if args.template:
-        tpl = generator.generate_paragraph_template(args.template, seed=args.seed, populate_slots=True)
-        print("\n=== POPULATED MARKOV-BPE PARAGRAPH TEMPLATE ===")
+        tpl = tpl_for(args.template, args.seed)
+        print(f"\n=== POPULATED MARKOV-BPE PARAGRAPH TEMPLATE ({len(tpl['role_chain'])} roles) ===")
         print("Role Chain :", " -> ".join(tpl["role_chain"]))
         print("BPE IDs    :", tpl["bpe_skeleton_ids"])
         print("Blueprint  :\n" + tpl["template_slots"])
@@ -1862,6 +2033,9 @@ def main():
             templates_per_topic=args.templates_per_topic,
             out_path=args.export_dataset,
             include_realized=True,
+            min_len=roles_cfg["min"],
+            max_len=roles_cfg["max"],
+            all_roles=roles_cfg["all"],
         )
         log(f"Exported {len(rows):,} populated template training rows -> {args.export_dataset}")
 
@@ -1903,14 +2077,12 @@ def main():
             base_cfg,
             ctx=max(0, args.ctx),
             gate=gate_on,
-            template_mode=not args.raw_chat,
-            raw_mode=args.raw_chat,
-            raw_prompt=args.raw_prompt,
+            template_mode=True,
         )
         turns = []
         print(
-            f"\nChat started (template_mode={st['template_mode']}). "
-            "Commands: /mode /template <topic> /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit"
+            f"\nChat started (template_mode={st['template_mode']}, roles={roles_cfg}). "
+            "Commands: /mode /template <topic> /roles <min> <max>|all /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit"
         )
         while True:
             try:
@@ -1923,27 +2095,26 @@ def main():
                 cmd, _, arg = question[1:].partition(" ")
                 if cmd in ("quit", "exit", "q"):
                     break
-                if cmd == "raw":
-                    st["raw_mode"] = not st["raw_mode"]
-                    if st["raw_mode"]:
-                        st["template_mode"] = False
-                    print(f"raw_mode={st['raw_mode']} (template_mode={st['template_mode']})")
-                    continue
-                if cmd == "rawprompt":
-                    st["raw_prompt"] = not st["raw_prompt"]
-                    print(f"raw_prompt={st['raw_prompt']}")
-                    continue
                 if cmd == "mode":
                     st["template_mode"] = not st["template_mode"]
                     print(f"template_mode={st['template_mode']}")
                     continue
+                if cmd == "roles":                      # /roles 8 16   or   /roles all   or   /roles 10
+                    a = arg.strip()
+                    try:
+                        if a == "all":
+                            roles_cfg["all"] = True
+                        else:
+                            lo, _, hi = a.partition(" ")
+                            roles_cfg.update(all=False, min=int(lo), max=int(hi or lo))
+                    except ValueError:
+                        print("usage: /roles <min> <max>   |   /roles all")
+                        continue
+                    print(f"roles: {roles_cfg}")
+                    continue
                 if cmd == "template":
-                    tpl = generator.generate_paragraph_template(
-                        arg or "general topic",
-                        seed=args.seed,
-                        populate_slots=True,
-                    )
-                    print("roles    >", " -> ".join(tpl["role_chain"]))
+                    tpl = tpl_for(arg or "general topic", args.seed)
+                    print(f"roles ({len(tpl['role_chain'])}) >", " -> ".join(tpl["role_chain"]))
                     print("populated>\n" + tpl["populated_slots"])
                     print("paragraph>", tpl["populated_paragraph"])
                     continue
@@ -1968,30 +2139,10 @@ def main():
                 else:
                     print("unknown command")
                 continue
-            if st["raw_mode"]:
-                p_toks = [index.lookup[t] for t in index.bpe.encode(" " + question) if t in index.lookup]
-                ctx_vids, _ = build_window(turns, len(p_toks), st["n"], st["ctx"])
-                reply, gen_vids, pids = generator.raw_generate(
-                    question,
-                    n=st["n"],
-                    temperature=st["temperature"],
-                    seed=random.randrange(1_000_000),
-                    rep=st["rep"],
-                    context_vids=ctx_vids,
-                    raw_prompt=st["raw_prompt"],
-                )
-                if st["ctx"] > 0:
-                    turns.append((pids, gen_vids))
-                    del turns[:-200]
-                print("raw> ", reply)
-                continue
+
             if st["template_mode"]:
-                tpl = generator.generate_paragraph_template(
-                    question,
-                    seed=random.randrange(1_000_000),
-                    populate_slots=True,
-                )
-                print("roles    >", " -> ".join(tpl["role_chain"]))
+                tpl = tpl_for(question, random.randrange(1_000_000))
+                print(f"roles ({len(tpl['role_chain'])}) >", " -> ".join(tpl["role_chain"]))
                 print("populated>\n" + tpl["populated_slots"])
                 print("bot>      ", tpl["populated_paragraph"])
                 if st["ctx"] > 0:
@@ -2005,38 +2156,6 @@ def main():
 
             p_toks = [index.lookup[t] for t in index.bpe.encode(" " + question) if t in index.lookup]
             ctx_vids, _ = build_window(turns, len(p_toks), st["n"], st["ctx"])
-
-            def chat_sampler(**over):
-                return generator.respond_with_meta(
-                    question,
-                    n=over.get("n", st["n"]),
-                    temperature=over.get("temperature", st["temperature"]),
-                    seed=random.randrange(1_000_000),
-                    bias=over.get("bias", st["bias"]),
-                    gamma=over.get("gamma", st["gamma"]),
-                    rep=over.get("rep", st["rep"]),
-                    obey=over.get("obey", st["obey"]),
-                    context_vids=ctx_vids,
-                )
-
-            if st["gate"]:
-                reply, _, gen_vids, pids, _ = gated_respond(
-                    generator,
-                    question,
-                    chat_sampler,
-                    k=max(2, args.gate_k),
-                    strict=args.strict_gate,
-                    max_gate=args.max_gate,
-                    rounds=max(1, args.gate_rounds),
-                    base=st,
-                )
-            else:
-                reply, _, gen_vids, pids = chat_sampler()
-
-            if st["ctx"] > 0:
-                turns.append((pids, gen_vids))
-                del turns[:-200]
-            print("bot>", reply)
 
             def chat_sampler(**over):
                 return generator.respond_with_meta(
