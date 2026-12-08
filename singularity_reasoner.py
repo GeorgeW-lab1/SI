@@ -103,79 +103,7 @@ def disable_broken_resource_tracker():
         resource_tracker.ResourceTracker.__del__ = lambda self: None
     except Exception:
         pass
-def raw_generate(
-        self,
-        prompt_text: str,
-        n: int = 300,
-        temperature: float = 0.8,
-        seed=None,
-        rep: float = 1.15,
-        context_vids=None,
-        raw_prompt: bool = False,
-    ):
-        n = max(1, int(n))
-        rng = random.Random(seed)
-        formatted = prompt_text if raw_prompt else f"{U}{prompt_text.strip()}\n{A}"
-        prompt_ids = self.index.bpe.encode(formatted)
-        prompt_vids = [
-            self.index.lookup[t] for t in prompt_ids if t in self.index.lookup
-        ]
 
-        context = list(context_vids) if context_vids else []
-        context.extend(prompt_vids)
-        if not context and self.sequence:
-            context = [rng.choice(self.sequence)]
-
-        used = Counter()
-        seen_bigrams = set()
-        response_vids = []
-        inv_temp = 1.0 / max(temperature, 1e-3)
-
-        for _ in range(n):
-            counts = self._next_counts(context)
-            if not counts:
-                if response_vids:
-                    break
-                context.append(rng.choice(self.sequence))
-                continue
-
-            candidates = list(counts.keys())
-            weights = []
-            last_v = response_vids[-1] if response_vids else None
-            recent = response_vids[-40:]
-
-            for cand in candidates:
-                w = float(counts[cand]) ** inv_temp
-                if rep > 1.0:
-                    if self.content[cand] and cand in recent:
-                        w /= rep ** recent.count(cand)
-                    if last_v is not None and (last_v, cand) in seen_bigrams:
-                        w /= rep ** 1.5
-                weights.append(max(0.0, w))
-
-            if sum(weights) <= 0.0:
-                break
-
-            next_v = rng.choices(candidates, weights=weights, k=1)[0]
-            if response_vids:
-                seen_bigrams.add((response_vids[-1], next_v))
-            used[next_v] += 1
-            response_vids.append(next_v)
-            context.append(next_v)
-
-            if not raw_prompt and END_TAG in self.index.bpe.decode(
-                [self.index.vocab[v] for v in response_vids[-8:]], errors="replace"
-            ):
-                break
-
-        decoded = self.index.bpe.decode(
-            [self.index.vocab[v] for v in response_vids],
-            errors="replace",
-            strip_structure=False,
-        )
-        if not raw_prompt:
-            decoded = decoded.split(END_TAG)[0]
-        return decoded.strip(), response_vids, prompt_vids
 
 # ---- Structural Paragraph & Sentence Tagging ----------------------------------
 def classify_sentence_role(sent: str, idx: int, total: int) -> str:
@@ -1143,7 +1071,81 @@ class InstructGenerator:
             for r in ROLE_NAMES
             if index.bpe.special_to_id[ROLE_OPEN_TAGS[r]] in index.lookup
         }
+        
+    def raw_generate(
+        self,
+        prompt_text: str,
+        n: int = 300,
+        temperature: float = 0.8,
+        seed=None,
+        rep: float = 1.15,
+        context_vids=None,
+        raw_prompt: bool = False,
+    ):
+        n = max(1, int(n))
+        rng = random.Random(seed)
+        formatted = prompt_text if raw_prompt else f"{U}{prompt_text.strip()}\n{A}"
+        prompt_ids = self.index.bpe.encode(formatted)
+        prompt_vids = [
+            self.index.lookup[t] for t in prompt_ids if t in self.index.lookup
+        ]
 
+        context = list(context_vids) if context_vids else []
+        context.extend(prompt_vids)
+        if not context and self.sequence:
+            context = [rng.choice(self.sequence)]
+
+        used = Counter()
+        seen_bigrams = set()
+        response_vids = []
+        inv_temp = 1.0 / max(temperature, 1e-3)
+
+        for _ in range(n):
+            counts = self._next_counts(context)
+            if not counts:
+                if response_vids:
+                    break
+                context.append(rng.choice(self.sequence))
+                continue
+
+            candidates = list(counts.keys())
+            weights = []
+            last_v = response_vids[-1] if response_vids else None
+            recent = response_vids[-40:]
+
+            for cand in candidates:
+                w = float(counts[cand]) ** inv_temp
+                if rep > 1.0:
+                    if self.content[cand] and cand in recent:
+                        w /= rep ** recent.count(cand)
+                    if last_v is not None and (last_v, cand) in seen_bigrams:
+                        w /= rep ** 1.5
+                weights.append(max(0.0, w))
+
+            if sum(weights) <= 0.0:
+                break
+
+            next_v = rng.choices(candidates, weights=weights, k=1)[0]
+            if response_vids:
+                seen_bigrams.add((response_vids[-1], next_v))
+            used[next_v] += 1
+            response_vids.append(next_v)
+            context.append(next_v)
+
+            if not raw_prompt and END_TAG in self.index.bpe.decode(
+                [self.index.vocab[v] for v in response_vids[-8:]], errors="replace"
+            ):
+                break
+
+        decoded = self.index.bpe.decode(
+            [self.index.vocab[v] for v in response_vids],
+            errors="replace",
+            strip_structure=False,
+        )
+        if not raw_prompt:
+            decoded = decoded.split(END_TAG)[0]
+        return decoded.strip(), response_vids, prompt_vids
+    
     def _positions(self, vocab_index):
         if vocab_index not in self._position_cache:
             if len(self._position_cache) > 2000:
