@@ -1275,9 +1275,11 @@ def build_window(turns, prompt_len, n_gen, budget):
 
 # ---- n-gram generator with structural Markov priming & slot population --------
 class InstructGenerator:
-    def __init__(self, index, order=6):
+    def __init__(self, index, order=6, transpose_loops=2, dropout=0.08):
         self.index = index
         self.order = max(1, order)
+        self.transpose_loops = max(0, int(transpose_loops))
+        self.dropout = min(0.95, max(0.0, float(dropout)))
         self.sequence = index.reconstruct_ids()
         self.content = build_content_mask(index.bpe, index.vocab, index.blobs)
         self.retr = InstructRetriever(index, self.content)
@@ -1294,6 +1296,66 @@ class InstructGenerator:
             if ROLE_OPEN_TAGS[r] in index.bpe.special_to_id
             and index.bpe.special_to_id[ROLE_OPEN_TAGS[r]] in index.lookup
         }
+
+    def _transpose_cluster_dynamics(self, candidates, weights, rng, astrocyte_state):
+        """
+        Sparse neuron/astrocyte-inspired candidate dynamics.
+
+        Candidate activity is laid out on a square sheet. Each transpose loop
+        exchanges row/column neighbourhood activity, while a slow astrocyte
+        field integrates repeated activity across steps. Random dropout removes
+        a fraction of candidate activity on each loop. This is a sampling
+        heuristic, not a biological neuron simulation.
+        """
+        w = np.asarray(weights, dtype=np.float64)
+        if not len(w) or self.transpose_loops <= 0:
+            return w.tolist()
+
+        side = int(math.ceil(math.sqrt(len(w))))
+        size = side * side
+        activity = np.zeros(size, dtype=np.float64)
+        activity[:len(w)] = w / (w.max() + 1e-12)
+        grid = activity.reshape(side, side)
+        astro = np.zeros(size, dtype=np.float64)
+        for j, vid in enumerate(candidates):
+            astro[j] = astrocyte_state.get(int(vid), 0.0)
+
+        for _ in range(self.transpose_loops):
+            transposed = grid.T.copy()
+            # Local cluster support from both axes; transpose loops let
+            # column structure influence the next row-oriented pass.
+            row_support = transposed.mean(axis=1, keepdims=True)
+            col_support = transposed.mean(axis=0, keepdims=True)
+            feedback = 0.5 * (row_support + col_support)
+            grid = 0.72 * grid + 0.18 * feedback + 0.10 * astro.reshape(side, side)
+
+            if self.dropout > 0:
+                keep = (np.asarray([rng.random() >= self.dropout for _ in range(size)])
+                        .reshape(side, side))
+                grid *= keep
+
+            # Prevent a dropout pass from erasing the entire candidate field.
+            if not np.any(grid[:].ravel()[:len(w)] > 0):
+                grid.flat[int(np.argmax(w))] = max(float(w.max()), 1e-12)
+
+            # Astrocytes provide slow, spatially pooled support rather than
+            # being subjected to the fast stochastic dropout mask.
+            astro_grid = astro.reshape(side, side)
+            astro_grid[:] = 0.90 * astro_grid + 0.10 * grid
+            grid = np.maximum(grid, 0.0)
+
+        result = grid.ravel()[:len(w)]
+        for j, vid in enumerate(candidates):
+            astrocyte_state[int(vid)] = float(
+                0.85 * astrocyte_state.get(int(vid), 0.0) + 0.15 * result[j]
+            )
+
+        # Preserve the original probability scale and guarantee a usable pool.
+        peak = float(result.max()) if len(result) else 0.0
+        if peak <= 0:
+            return w.tolist()
+        result = result / peak * max(float(w.max()), 1e-12)
+        return result.tolist()
 
     def _positions(self, vocab_index):
         if vocab_index not in self._position_cache:
@@ -1599,6 +1661,7 @@ class InstructGenerator:
         response_vids = []
         out_bytes = bytearray(b" ")
         queue = []
+        astrocyte_state = {}
 
         if target_role_vids:
             queue.append(target_role_vids[0])
@@ -1678,6 +1741,9 @@ class InstructGenerator:
                             w *= 1.0 + (6.0 if hard else 1.5) * obey * (0.5 + prog)
                 weights.append(max(0.0, w))
 
+            weights = self._transpose_cluster_dynamics(
+                candidates, weights, rng, astrocyte_state
+            )
             total_w = sum(weights)
             if total_w <= 0.0:
                 break
@@ -1939,6 +2005,10 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--vocab", type=int, default=8192)
     parser.add_argument("--order", type=int, default=12)
+    parser.add_argument("--transpose-loops", type=int, default=2,
+                        help="row/column transpose-feedback passes per generated token (0 disables)")
+    parser.add_argument("--dropout", type=float, default=0.08,
+                        help="random candidate dropout probability per transpose pass (0..0.95)")
     parser.add_argument("--rep", type=float, default=1.15)
     parser.add_argument("--obey", type=float, default=1.0)
     parser.add_argument("--ctx", type=int, default=512)
@@ -1982,7 +2052,7 @@ def main():
             f"(vs {index.n_tokens * 4:,} as int32) | roundtrip={roundtrip_ok}"
         )
 
-    generator = InstructGenerator(index, args.order)
+    generator = InstructGenerator(index, args.order, args.transpose_loops, args.dropout)
     base_cfg = dict(
         n=args.n,
         temperature=args.temp,
@@ -2144,7 +2214,7 @@ def main():
                 tpl = tpl_for(question, random.randrange(1_000_000))
                 print(f"roles ({len(tpl['role_chain'])}) >", " -> ".join(tpl["role_chain"]))
                 print("populated>\n" + tpl["populated_slots"])
-                print("bot>      ", tpl["populated_paragraph"])
+                
                 if st["ctx"] > 0:
                     p_ids = index.bpe.encode(f"{U}{question}\n{A}")
                     r_ids = index.bpe.encode(tpl["populated_bpe_template"])
