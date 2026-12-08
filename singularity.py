@@ -1642,26 +1642,7 @@ def gated_respond(gen_engine, text, sample_fn, k=5, strict=False, max_gate=False
         trail=trail,
         extractive=bool(final.get("extractive")),
     )
-    print(f"\n[gate] {v}")
-    if max_gate:
-        for t in trail:
-            print(f"[gate]   {t}")
-    print(
-        f"[gate] evidence    {final['es']:<9} margin {final['em']:+.3f} +/- {final['ese']:.3f}  "
-        f"confidence {final['ec']:.2f}  weakest: {rep['weakest_evidence']}"
-    )
-    print(
-        f"[gate] proposition {final['ps']:<9} margin {final['pm']:+.3f} +/- {final['pse']:.3f}  "
-        f"confidence {final['pc']:.2f}  weakest: {rep['weakest_proposition']}"
-    )
-    print(f"[gate] checkable sources (training example ids): {rep['sources']}")
-    if rep["extractive"]:
-        print(f"[gate] note: verbatim quote of training example #{final['extract_id']}")
-    if strict and v != "REAL":
-        out = (
-            "[withheld: reply not certified as REAL under validity gate. "
-            "Add specific keywords or rephrase so training evidence matches.]"
-        )
+   
     return out, near, gen_vids, pids, rep
 
 
@@ -1801,9 +1782,17 @@ def main():
             )
 
     if args.chat:
-        st = dict(base_cfg, ctx=max(0, args.ctx), gate=gate_on)
+        st = dict(
+            base_cfg,
+            ctx=max(0, args.ctx),
+            gate=gate_on,
+            template_mode=not args.raw_chat,
+        )
         turns = []
-        print("\nCommands: /template <topic> /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit")
+        print(
+            f"\nChat started (template_mode={st['template_mode']}). "
+            "Commands: /mode /template <topic> /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit"
+        )
         while True:
             try:
                 question = input("\nyou> ").strip()
@@ -1815,8 +1804,16 @@ def main():
                 cmd, _, arg = question[1:].partition(" ")
                 if cmd in ("quit", "exit", "q"):
                     break
+                if cmd == "mode":
+                    st["template_mode"] = not st["template_mode"]
+                    print(f"template_mode={st['template_mode']}")
+                    continue
                 if cmd == "template":
-                    tpl = generator.generate_paragraph_template(arg or "general topic", populate_slots=True)
+                    tpl = generator.generate_paragraph_template(
+                        arg or "general topic",
+                        seed=args.seed,
+                        populate_slots=True,
+                    )
                     print("roles    >", " -> ".join(tpl["role_chain"]))
                     print("populated>\n" + tpl["populated_slots"])
                     print("paragraph>", tpl["populated_paragraph"])
@@ -1843,8 +1840,58 @@ def main():
                     print("unknown command")
                 continue
 
+            if st["template_mode"]:
+                tpl = generator.generate_paragraph_template(
+                    question,
+                    seed=random.randrange(1_000_000),
+                    populate_slots=True,
+                )
+                print("roles    >", " -> ".join(tpl["role_chain"]))
+                print("populated>\n" + tpl["populated_slots"])
+                print("bot>      ", tpl["populated_paragraph"])
+                if st["ctx"] > 0:
+                    p_ids = index.bpe.encode(f"{U}{question}\n{A}")
+                    r_ids = index.bpe.encode(tpl["populated_bpe_template"])
+                    pids = [index.lookup[t] for t in p_ids if t in index.lookup]
+                    gen_vids = [index.lookup[t] for t in r_ids if t in index.lookup]
+                    turns.append((pids, gen_vids))
+                    del turns[:-200]
+                continue
+
             p_toks = [index.lookup[t] for t in index.bpe.encode(" " + question) if t in index.lookup]
             ctx_vids, _ = build_window(turns, len(p_toks), st["n"], st["ctx"])
+
+            def chat_sampler(**over):
+                return generator.respond_with_meta(
+                    question,
+                    n=over.get("n", st["n"]),
+                    temperature=over.get("temperature", st["temperature"]),
+                    seed=random.randrange(1_000_000),
+                    bias=over.get("bias", st["bias"]),
+                    gamma=over.get("gamma", st["gamma"]),
+                    rep=over.get("rep", st["rep"]),
+                    obey=over.get("obey", st["obey"]),
+                    context_vids=ctx_vids,
+                )
+
+            if st["gate"]:
+                reply, _, gen_vids, pids, _ = gated_respond(
+                    generator,
+                    question,
+                    chat_sampler,
+                    k=max(2, args.gate_k),
+                    strict=args.strict_gate,
+                    max_gate=args.max_gate,
+                    rounds=max(1, args.gate_rounds),
+                    base=st,
+                )
+            else:
+                reply, _, gen_vids, pids = chat_sampler()
+
+            if st["ctx"] > 0:
+                turns.append((pids, gen_vids))
+                del turns[:-200]
+            print("bot>", reply)
 
             def chat_sampler(**over):
                 return generator.respond_with_meta(
