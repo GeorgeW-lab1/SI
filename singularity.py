@@ -1786,7 +1786,7 @@ def main():
             base_cfg,
             ctx=max(0, args.ctx),
             gate=gate_on,
-            template_mode=not args.raw_chat,
+            template_mode=True,
         )
         turns = []
         print(
