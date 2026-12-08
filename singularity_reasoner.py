@@ -51,7 +51,7 @@ SPECIAL_TOKENS = [U.strip(), A.strip(), END_TAG] + [ROLE_OPEN_TAGS[r] for r in R
 ROLE_SLOT_META = {
     "LEAD": {
         "slot_name": "PRIMARY_CLAIM",
-        "guide": "State the core thesis regarding {{{anchor}}} and frame {{{PRIMARY_CLAIM}}}.",
+        "guide": "State the core thesis regarding {{{anchor}}} and {{{PRIMARY_CLAIM}}}.",
         "seed_prefix": "Specifically, {anchor}",
     },
     "ELAB": {
@@ -500,11 +500,31 @@ class StructuredBPE:
 
 
 # ---- Markov Structural Paragraph Template Engine ----------------------------
+# A readable default arc for --all-roles: setup -> mechanism -> support -> limits -> action -> close.
+_PREFERRED_ROLE_ORDER = (
+    "LEAD", "DEFINE", "CONTEXT", "HISTORY", "CAUSE", "PROCESS", "ELAB", "ANALOGY", "COMPARE",
+    "ASSUMPTION", "PREREQ", "QUANTIFY", "EVIDENCE", "EXAMPLE", "EFFECT", "BENEFIT", "CONTRAST",
+    "CAVEAT", "RISK", "REBUT", "RECOMMEND", "IMPLICATION", "QUESTION", "TRANSITION", "CONCLUDE",
+)
+# Built from the roles that actually exist, so it can never disagree with ROLE_NAMES: preferred order first
+# (skipping any role not defined), then any other defined role in the order ROLE_SLOT_META lists it.
+CANONICAL_ROLE_ORDER = tuple(
+    [r for r in _PREFERRED_ROLE_ORDER if r in ROLE_NAMES]
+    + [r for r in ROLE_NAMES if r not in _PREFERRED_ROLE_ORDER]
+)
+if len(ROLE_NAMES) != 25:
+    print(f"[warn] ROLE_NAMES has {len(ROLE_NAMES)} roles, not 25 - splice in role_slot_meta_25_block.py "
+          f"if you expected all 25 (missing: {sorted(set(_PREFERRED_ROLE_ORDER) - set(ROLE_NAMES))[:6]}...)")
+
+
 class MarkovStructureModel:
     """
     Learns a Markov chain over structural discourse roles (<|p:LEAD|> -> <|p:EVIDENCE|> -> ...)
     as well as role-conditioned BPE starter/anchor motifs and exemplars, enabling generation
     and slot-population of paragraph templates.
+
+    Transitions are stored for EVERY history length 1..order, so sampling can back off to a shorter
+    history when the full one was never seen (instead of ending the chain early).
     """
 
     def __init__(self, order: int = 2):
@@ -514,8 +534,10 @@ class MarkovStructureModel:
         self.length_counts = Counter()
         self.role_anchors = defaultdict(Counter)
         self.role_exemplars = defaultdict(list)
+        self._prior_cache = None
 
-    def fit(self, pairs, bpe: StructuredBPE, lookup: dict, content_mask: np.ndarray):
+    def fit(self, pairs, bpe, lookup: dict, content_mask: np.ndarray):
+        self._prior_cache = None
         for _ins, resp in pairs:
             for p_block in resp.split(ROLE_CLOSE_TAG):
                 p_block = p_block.strip()
@@ -543,8 +565,8 @@ class MarkovStructureModel:
                 self.length_counts[len(roles_in_para)] += 1
                 padded = ["<BOS>"] * self.order + roles_in_para + ["<EOS>"]
                 for i in range(self.order, len(padded)):
-                    state = tuple(padded[i - self.order:i])
-                    self.transitions[state][padded[i]] += 1
+                    for k in range(1, self.order + 1):          # every history length, for backoff
+                        self.transitions[tuple(padded[i - k:i])][padded[i]] += 1
 
         if not self.start_counts:
             self.start_counts["LEAD"] = 10
@@ -558,37 +580,60 @@ class MarkovStructureModel:
             self.transitions[("CONTRAST", "CONCLUDE")]["<EOS>"] = 10
         return self
 
-    def sample_role_chain(self, min_len: int = 3, max_len: int = 5, rng=None) -> list[str]:
+    def _prior(self) -> Counter:
+        """How often each role appears anywhere in the data (last-resort distribution)."""
+        if self._prior_cache is None:
+            c = Counter()
+            for dist in self.transitions.values():
+                for role, n in dist.items():
+                    if role != "<EOS>":
+                        c[role] += n
+            self._prior_cache = c
+        return self._prior_cache
+
+    def sample_role_chain(self, min_len: int = 6, max_len: int = 12, rng=None, all_roles: bool = False) -> list[str]:
+        """Sample a role chain of min_len..max_len roles (or all 25 in canonical order if all_roles)."""
+        if all_roles:
+            return list(CANONICAL_ROLE_ORDER)
         rng = rng or random.Random()
+        min_len = max(1, int(min_len))
+        max_len = max(min_len, int(max_len))
         starts = list(self.start_counts.keys())
-        s_weights = [self.start_counts[s] for s in starts]
-        chain = [rng.choices(starts, weights=s_weights, k=1)[0]]
+        chain = [rng.choices(starts, weights=[self.start_counts[s] for s in starts], k=1)[0]]
 
         while len(chain) < max_len:
-            padded = ["<BOS>"] * max(0, self.order - len(chain)) + chain[-self.order:]
-            state = tuple(padded[-self.order:])
-            dist = self.transitions.get(state)
+            hist = ["<BOS>"] * self.order + chain
+            dist = None
+            for k in range(self.order, 0, -1):             # back off to shorter histories
+                d = self.transitions.get(tuple(hist[-k:]))
+                if d:
+                    dist = d
+                    break
             if not dist:
-                dist = self.transitions.get((chain[-1],))
-            if not dist:
-                nxt = "CONCLUDE" if len(chain) >= min_len - 1 else "ELAB"
-            else:
-                cands = list(dist.keys())
-                wts = [dist[c] for c in cands]
-                nxt = rng.choices(cands, weights=wts, k=1)[0]
+                dist = self._prior()
+
+            cands = [c for c in dist if c != "<EOS>" or len(chain) >= min_len]
+            if not cands:                                   # still too short: pull in roles not used yet
+                cands = [r for r in ROLE_NAMES if r not in chain] or list(ROLE_NAMES)
+            wts = []
+            for c in cands:
+                w = float(dist.get(c, 1))
+                if c != "<EOS>" and c in chain:             # discourage repeating a role already used
+                    w *= 0.35
+                wts.append(w)
+            nxt = rng.choices(cands, weights=wts, k=1)[0]
 
             if nxt == "<EOS>":
-                if len(chain) >= min_len:
-                    break
-                nxt = "CONCLUDE" if len(chain) == min_len - 1 else "ELAB"
-
+                break
             chain.append(nxt)
             if nxt == "CONCLUDE" and len(chain) >= min_len:
                 break
 
+        if chain[-1] != "CONCLUDE" and len(chain) < max_len:
+            chain.append("CONCLUDE")                        # close the arc
         return chain
 
-    def _pick_anchor(self, role: str, topic_tids: set[int], topic: str, bpe: StructuredBPE, rng: random.Random) -> tuple[int | None, str]:
+    def _pick_anchor(self, role: str, topic_tids: set[int], topic: str, bpe, rng: random.Random) -> tuple[int | None, str]:
         dist = self.role_anchors.get(role)
         if dist:
             aligned = [tid for tid in dist if tid in topic_tids]
@@ -612,7 +657,7 @@ class MarkovStructureModel:
                 enc = bpe.encode(" " + w)
                 return (enc[0] if enc else None), w
         return None, role.lower()
-    
+
     def _extract_prompt_segments(self, topic: str) -> list[str]:
         """
         Extracts the important parts of the user's prompt in order of salience:
@@ -628,7 +673,6 @@ class MarkovStructureModel:
         segments = []
         seen = set()
 
-        # 1. Quoted spans from the prompt
         for m in _QUOTED.finditer(topic):
             span = next(g for g in m.groups() if g).strip()
             low = span.lower()
@@ -636,7 +680,6 @@ class MarkovStructureModel:
                 seen.add(low)
                 segments.append(span)
 
-        # 2. Significant content tokens/terms from the prompt
         candidates = []
         for chunk in PRETOK.findall(topic):
             tok = chunk.strip(" \t\r\n.,!?;:\"'()[]{}")
@@ -645,23 +688,23 @@ class MarkovStructureModel:
                 seen.add(low)
                 candidates.append(tok)
 
-        # Sort longer / more specific prompt terms first
         candidates.sort(key=lambda s: (-len(s), s.lower()))
         segments.extend(candidates)
         return segments
-    
+
     def build_template(
         self,
         topic: str,
-        bpe: StructuredBPE,
+        bpe,
         slot_filler=None,
-        min_len: int = 3,
-        max_len: int = 5,
+        min_len: int = 6,
+        max_len: int = 12,
         seed=None,
+        all_roles: bool = False,
     ) -> dict:
         rng = random.Random(seed)
         prompt_segs = self._extract_prompt_segments(topic)
-        chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng)
+        chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng, all_roles=all_roles)
 
         bpe_skeleton_ids = []
         raw_slot_lines = []
@@ -671,14 +714,7 @@ class MarkovStructureModel:
         plain_clauses = []
         slots_detail = []
 
-        role_frames = {
-            "LEAD": "State the core thesis for {prompt_part} and frame {DETAIL}.",
-            "ELAB": "Elaborate on {prompt_part} by detailing {DETAIL}.",
-            "EVIDENCE": "Provide supporting evidence for {prompt_part}: {DETAIL}.",
-            "CONTRAST": "Address boundary conditions or contrast {prompt_part} with {DETAIL}.",
-            "EXAMPLE": "Illustrate {prompt_part} using {DETAIL}.",
-            "CONCLUDE": "Synthesize the takeaway on {prompt_part} around {DETAIL}.",
-        }
+        role_frames = ROLE_FRAMES                           # one frame per role, defined in ROLE_SLOT_META
 
         for step_idx, role in enumerate(chain):
             open_tag = ROLE_OPEN_TAGS[role]
@@ -689,11 +725,10 @@ class MarkovStructureModel:
             else:
                 raw_part = topic.strip() or role.lower()
 
-            # Encapsulate the important part of the prompt in `{...}`
             wrapped_prompt_part = f"{{{raw_part}}}"
 
             tids = bpe.encode(" " + raw_part)
-            if tids and tids[0] in bpe.tok_bytes:
+            if tids:                                        # (was `tids[0] in bpe.tok_bytes`, always False)
                 bpe_skeleton_ids.append(tids[0])
 
             frame = role_frames[role]
@@ -1693,24 +1728,24 @@ def main():
     parser.add_argument("dataset", nargs="*", help="optional local .json/.jsonl/.txt/.gz files or folders")
     parser.add_argument("--hf", default="WizardLM/WizardLM_evol_instruct_V2_196k")
     parser.add_argument("--split", default="train")
-    parser.add_argument("--max-examples", type=int, default=20000)
+    parser.add_argument("--max-examples", type=int, default=40000)
     parser.add_argument("--save")
     parser.add_argument("--load")
     parser.add_argument("--ask", default="")
     parser.add_argument("--template", default="", help="generate & populate a Markov-BPE paragraph template for a topic")
     parser.add_argument("--export-dataset", default="", help="export populated paragraph template dataset (.jsonl)")
-    parser.add_argument("--templates-per-topic", type=int, default=3)
-    parser.add_argument("--max-topics", type=int, default=50)
+    parser.add_argument("--templates-per-topic", type=int, default=8)
+    parser.add_argument("--max-topics", type=int, default=150)
     parser.add_argument("--markov-order", type=int, default=4)
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--vocab", type=int, default=4096)
-    parser.add_argument("--order", type=int, default=6)
+    parser.add_argument("--vocab", type=int, default=8192)
+    parser.add_argument("--order", type=int, default=12)
     parser.add_argument("--rep", type=float, default=1.15)
     parser.add_argument("--obey", type=float, default=1.0)
     parser.add_argument("--ctx", type=int, default=512)
     parser.add_argument("--n", type=int, default=1200)
-    parser.add_argument("--temp", type=float, default=0.5)
+    parser.add_argument("--temp", type=float, default=0.8)
     parser.add_argument("--bias", type=float, default=6.0)
     parser.add_argument("--gamma", type=float, default=1.5)
     parser.add_argument("--gate", default=True, action="store_true")
