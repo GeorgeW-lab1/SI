@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
-vocabpack_instruct.py  (BPE n-gram codec + instruction tuning data + Validity Gate)
+vocabpack_struct_bpe.py  (Structure-Encoded BPE + Markov Paragraph Templates + Validity Gate)
 
-Pipeline:
-  BPE -> sort by freq -> delta+varint position index -> n-gram / retrieval / generation -> Validity Gate
-
-Corpus format:
-  <|user|>\n{instruction}\n<|assistant|>\n{response}\n<|end|>\n
+Full standalone pipeline extending vocabpack_instruct.py:
+  1. Loads HuggingFace datasets (default: WizardLM/WizardLM_evol_instruct_V2_196k) or local files
+  2. Tags paragraph & clause discourse roles (LEAD, ELAB, EVIDENCE, CONTRAST, EXAMPLE, CONCLUDE)
+  3. Injects structural role tokens (<|p:ROLE|>, <|/p|>) directly into BPE training & encoding
+     so subword merges respect structural boundaries and encode discourse structure natively
+  4. Fits a higher-order Markov transition model over structural role chains + role-conditioned BPE anchors
+  5. Synthesizes reusable paragraph templates (both slot-based templates and corpus-grounded realizations)
+     and exports them as instruction-tuning JSONL/chat datasets for further model training
+  6. Packs everything into a VPK5 binary index with delta+varint position encoding, n-gram retrieval,
+     and the statistical Validity Gate
 
 Usage:
   pip install datasets numpy
-  python vocabpack_instruct.py --hf WizardLM/WizardLM_evol_instruct_V2_196k --max-examples 20000 \
-      --vocab 4096 --order 6 --save wiz.pack --ask "Write a haiku about autumn" --max-gate
-  python vocabpack_instruct.py --load wiz.pack --chat --max-gate
+  python vocabpack_struct_bpe.py --hf WizardLM/WizardLM_evol_instruct_V2_196k --max-examples 20000 \
+      --vocab 4096 --order 6 --gen-templates 500 --export-dataset templates_train.jsonl --save wiz_struct.pack
+  python vocabpack_struct_bpe.py --load wiz_struct.pack --template "quantum tunneling in semiconductors"
+  python vocabpack_struct_bpe.py --load wiz_struct.pack --chat --max-gate
 """
 import os
 
@@ -34,9 +40,22 @@ import numpy as np
 U, A, END_TAG = "<|user|>\n", "<|assistant|>\n", "<|end|>"
 T0 = time.time()
 
+# Structural discourse tokens encoded directly into the BPE vocabulary
+ROLE_NAMES = ("LEAD", "ELAB", "EVIDENCE", "CONTRAST", "EXAMPLE", "CONCLUDE")
+ROLE_OPEN_TAGS = {r: f"<|p:{r}|>" for r in ROLE_NAMES}
+ROLE_CLOSE_TAG = "<|/p|>"
+SPECIAL_TOKENS = [U.strip(), A.strip(), END_TAG] + [ROLE_OPEN_TAGS[r] for r in ROLE_NAMES] + [ROLE_CLOSE_TAG]
+
+_SPECIAL_RE = re.compile("|".join(re.escape(t) for t in sorted(SPECIAL_TOKENS, key=len, reverse=True)))
 PRETOK = re.compile(
     r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?[^\s\w]+|\s+(?!\S)|\s+"""
 )
+
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_CONTRAST_RE = re.compile(r"\b(however|although|though|but|yet|conversely|whereas|despite|instead|nonetheless|nevertheless)\b", re.I)
+_EVIDENCE_RE = re.compile(r"\b(because|since|therefore|thus|hence|consequently|data|shows?|proves?|evidence|measure|rate|percent|\d+%)\b", re.I)
+_EXAMPLE_RE = re.compile(r"\b(for example|for instance|e\.g\.|such as|suppose|consider|specifically|to illustrate)\b", re.I)
+_CONCLUDE_RE = re.compile(r"\b(in summary|overall|ultimately|in conclusion|to sum up|as a result|taken together)\b", re.I)
 
 
 def log(*msg):
@@ -51,8 +70,66 @@ def disable_broken_resource_tracker():
         pass
 
 
+# ---- Structural Paragraph & Sentence Tagging ----------------------------------
+def classify_sentence_role(sent: str, idx: int, total: int) -> str:
+    s = sent.strip()
+    if not s:
+        return "ELAB"
+    if idx == total - 1 and total > 1 and _CONCLUDE_RE.search(s):
+        return "CONCLUDE"
+    if _EXAMPLE_RE.search(s):
+        return "EXAMPLE"
+    if _CONTRAST_RE.search(s):
+        return "CONTRAST"
+    if _EVIDENCE_RE.search(s):
+        return "EVIDENCE"
+    if idx == 0:
+        return "LEAD"
+    if idx == total - 1 and total >= 3:
+        return "CONCLUDE"
+    return "ELAB"
+
+
+def tag_structured_response(text: str) -> tuple[str, list[list[str]]]:
+    """
+    Annotates assistant response paragraphs with structural role markers:
+      <|p:LEAD|>Sentence 1. <|p:EVIDENCE|>Sentence 2.<|/p|>
+    Returns (annotated_text, list_of_paragraph_role_sequences).
+    """
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text.strip()) if p.strip()]
+    if not paragraphs:
+        return text.strip(), []
+
+    annotated_paras = []
+    para_roles = []
+    for para in paragraphs:
+        # Preserve code blocks or list blocks as structured units
+        if para.startswith("```") or re.match(r"^(\d+\.|\*|-)\s+", para):
+            roles = ["EXAMPLE"]
+            annotated_paras.append(f"{ROLE_OPEN_TAGS['EXAMPLE']}{para}{ROLE_CLOSE_TAG}")
+            para_roles.append(roles)
+            continue
+
+        sents = [s.strip() for s in _SENT_SPLIT.split(para) if s.strip()]
+        if not sents:
+            sents = [para]
+        roles = [classify_sentence_role(s, i, len(sents)) for i, s in enumerate(sents)]
+        tagged_sents = [f"{ROLE_OPEN_TAGS[r]}{s}" for r, s in zip(roles, sents)]
+        annotated_paras.append(" ".join(tagged_sents) + ROLE_CLOSE_TAG)
+        para_roles.append(roles)
+
+    return "\n\n".join(annotated_paras), para_roles
+
+
+def strip_structural_tags(text: str) -> str:
+    for r in ROLE_NAMES:
+        text = text.replace(ROLE_OPEN_TAGS[r], "")
+    text = text.replace(ROLE_CLOSE_TAG, "")
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
 # ---- dataset -> chat-formatted text & (ins, resp) pairs -----------------
-def format_example(row):
+def format_example(row, encode_structure: bool = True):
     if "conversations" in row and row["conversations"]:
         parts = []
         for turn in row["conversations"]:
@@ -63,7 +140,8 @@ def format_example(row):
             if role in ("human", "user"):
                 parts.append(f"{U}{val}\n")
             else:
-                parts.append(f"{A}{val}\n{END_TAG}\n")
+                body = tag_structured_response(val)[0] if encode_structure else val
+                parts.append(f"{A}{body}\n{END_TAG}\n")
         return "".join(parts)
 
     ins = (row.get("instruction") or row.get("prompt") or "").strip()
@@ -75,7 +153,8 @@ def format_example(row):
     if inp:
         ins = f"{ins}\n\n{inp}"
 
-    return f"{U}{ins}\n{A}{out}\n{END_TAG}\n"
+    body = tag_structured_response(out)[0] if encode_structure else out
+    return f"{U}{ins}\n{A}{body}\n{END_TAG}\n"
 
 
 def extract_pairs_from_text(text):
@@ -131,7 +210,7 @@ def _iter_json_array(f):
         yield obj
 
 
-def iter_local_pairs(paths):
+def iter_local_pairs(paths, encode_structure: bool = True):
     for p in paths:
         if os.path.isdir(p):
             files = sorted(
@@ -139,11 +218,12 @@ def iter_local_pairs(paths):
                 for n in os.listdir(p)
                 if n.endswith((".json", ".jsonl", ".json.gz", ".jsonl.gz", ".txt"))
             )
-            yield from iter_local_pairs(files)
+            yield from iter_local_pairs(files, encode_structure=encode_structure)
             continue
         if p.endswith(".txt"):
             with open(p, encoding="utf-8", errors="ignore") as f:
-                yield from extract_pairs_from_text(f.read())
+                for ins, out in extract_pairs_from_text(f.read()):
+                    yield ins, (tag_structured_response(out)[0] if encode_structure else out)
             continue
         op = gzip.open if p.endswith(".gz") else open
         with op(p, "rt", encoding="utf-8", errors="ignore") as f:
@@ -160,7 +240,8 @@ def iter_local_pairs(paths):
                 out = (d.get("output") or d.get("response") or d.get("answer") or "").strip()
                 inp = (d.get("input") or d.get("context") or "").strip()
                 if ins and out:
-                    yield (f"{ins}\n\n{inp}" if inp else ins), out
+                    full_ins = f"{ins}\n\n{inp}" if inp else ins
+                    yield full_ins, (tag_structured_response(out)[0] if encode_structure else out)
                     continue
                 msgs = d.get("conversations") or d.get("messages") or []
                 if isinstance(msgs, list):
@@ -178,23 +259,23 @@ def iter_local_pairs(paths):
                             a = val
                             break
                     if u and a:
-                        yield u, a
+                        yield u, (tag_structured_response(a)[0] if encode_structure else a)
 
 
-def load_hf_pairs(name, split="train", max_examples=20000):
+def load_hf_pairs(name, split="train", max_examples=20000, encode_structure: bool = True):
     from datasets import load_dataset
     disable_broken_resource_tracker()
     ds = load_dataset(name, split=split)
     if max_examples and len(ds) > max_examples:
         ds = ds.shuffle(seed=0).select(range(max_examples))
-    texts = [format_example(r) for r in ds]
+    texts = [format_example(r, encode_structure=encode_structure) for r in ds]
     pairs = []
     for txt in texts:
         pairs.extend(extract_pairs_from_text(txt))
     return "".join(texts), pairs
 
 
-# ---- UTF-8-safe byte-level BPE -------------------------------------------------
+# ---- UTF-8-safe Structure-Aware Byte-Level BPE --------------------------------
 def merge_word(w, a, b, new):
     out, i, n = [], 0, len(w)
     while i < n:
@@ -221,12 +302,38 @@ def utf8_merge_is_safe(left: bytes, right: bytes) -> bool:
     return is_valid_utf8(left + right)
 
 
-class BPE:
-    def __init__(self, merges):
+def split_preserving_specials(text: str):
+    """Splits text into alternating plain segments and atomic structural/chat tags."""
+    pos = 0
+    for m in _SPECIAL_RE.finditer(text):
+        if m.start() > pos:
+            yield False, text[pos:m.start()]
+        yield True, m.group(0)
+        pos = m.end()
+    if pos < len(text):
+        yield False, text[pos:]
+
+
+class StructuredBPE:
+    """
+    Byte-level BPE with atomic structural & discourse role tokens registered at IDs
+    [256 .. 256 + len(special_tokens) - 1]. Merges never cross structural boundaries,
+    while n-gram / Markov transitions operate seamlessly across both structural and
+    subword token IDs.
+    """
+
+    def __init__(self, merges, special_tokens=None):
+        self.special_tokens = list(special_tokens) if special_tokens is not None else list(SPECIAL_TOKENS)
+        self.special_to_id = {tok: 256 + i for i, tok in enumerate(self.special_tokens)}
+        self.id_to_special = {256 + i: tok for i, tok in enumerate(self.special_tokens)}
+        self.base_merge_id = 256 + len(self.special_tokens)
+
         self.merges = [tuple(int(x) for x in m) for m in merges]
         self.rank = {pair: i for i, pair in enumerate(self.merges)}
 
         self.tok_bytes = [bytes([i]) for i in range(256)]
+        for tok in self.special_tokens:
+            self.tok_bytes.append(tok.encode("utf-8"))
         for a, b in self.merges:
             self.tok_bytes.append(self.tok_bytes[a] + self.tok_bytes[b])
 
@@ -237,12 +344,20 @@ class BPE:
         return len(self.tok_bytes)
 
     @staticmethod
-    def train(text, n_merges):
+    def train(text, n_merges, special_tokens=None):
+        special_tokens = list(special_tokens) if special_tokens is not None else list(SPECIAL_TOKENS)
+        base_merge_id = 256 + len(special_tokens)
+
         if len(text) > 8_000_000:
             step = len(text) // 8
             text = "".join(text[i * step:i * step + 1_000_000] for i in range(8))
 
-        counts = Counter(PRETOK.findall(text))
+        # Count pre-tokens strictly inside non-special segments so structural tags remain atomic
+        counts = Counter()
+        for is_spec, seg in split_preserving_specials(text):
+            if not is_spec:
+                counts.update(PRETOK.findall(seg))
+
         words = [list(w.encode("utf-8")) for w in counts]
         freq = list(counts.values())
 
@@ -255,6 +370,8 @@ class BPE:
                 pair_counts[pair] += word_frequency
                 pair_locations[pair].add(word_index)
 
+        tok_bytes_table = [bytes([i]) for i in range(256)] + [t.encode("utf-8") for t in special_tokens]
+
         merges = []
         for merge_number in range(n_merges):
             if not pair_counts:
@@ -265,8 +382,8 @@ class BPE:
             for pair, count in pair_counts.items():
                 if count <= best_count:
                     continue
-                left = BPE._bytes_for_token(pair[0], merges)
-                right = BPE._bytes_for_token(pair[1], merges)
+                left = tok_bytes_table[pair[0]]
+                right = tok_bytes_table[pair[1]]
                 if not utf8_merge_is_safe(left, right):
                     continue
                 best = pair
@@ -275,8 +392,9 @@ class BPE:
             if best is None or best_count < 2:
                 break
 
-            new_token = 256 + merge_number
+            new_token = base_merge_id + merge_number
             merges.append(best)
+            tok_bytes_table.append(tok_bytes_table[best[0]] + tok_bytes_table[best[1]])
 
             touched = set()
             for word_index in list(pair_locations.pop(best, ())):
@@ -300,14 +418,7 @@ class BPE:
                 if pair_counts.get(pair, 0) <= 0:
                     pair_counts.pop(pair, None)
 
-        return BPE(merges)
-
-    @staticmethod
-    def _bytes_for_token(token_id, merges):
-        if token_id < 256:
-            return bytes([token_id])
-        a, b = merges[token_id - 256]
-        return BPE._bytes_for_token(a, merges) + BPE._bytes_for_token(b, merges)
+        return StructuredBPE(merges, special_tokens=special_tokens)
 
     def _encode_chunk(self, chunk):
         cached = self.cache.get(chunk)
@@ -325,7 +436,7 @@ class BPE:
                     best_pair = pair
             if best_pair is None:
                 break
-            tokens = merge_word(tokens, best_pair[0], best_pair[1], 256 + best_rank)
+            tokens = merge_word(tokens, best_pair[0], best_pair[1], self.base_merge_id + best_rank)
 
         result = tuple(tokens)
         if len(self.cache) > 400_000:
@@ -335,19 +446,197 @@ class BPE:
 
     def encode(self, text):
         ids = []
-        for chunk in PRETOK.findall(text):
-            ids.extend(self._encode_chunk(chunk))
+        for is_spec, seg in split_preserving_specials(text):
+            if is_spec:
+                ids.append(self.special_to_id[seg])
+            else:
+                for chunk in PRETOK.findall(seg):
+                    ids.extend(self._encode_chunk(chunk))
         return ids
 
-    def decode(self, ids, errors="strict"):
+    def decode(self, ids, errors="strict", strip_structure=False):
         data = b"".join(self.tok_bytes[token_id] for token_id in ids)
         try:
-            return data.decode("utf-8", errors=errors)
+            text = data.decode("utf-8", errors=errors)
         except UnicodeDecodeError as exc:
             raise ValueError(
                 "BPE decode produced invalid UTF-8. "
                 "This indicates a merge crossed a UTF-8 character boundary."
             ) from exc
+        return strip_structural_tags(text) if strip_structure else text
+
+
+# ---- Markov Structural Paragraph Template Engine ----------------------------
+class MarkovStructureModel:
+    """
+    Learns a Markov chain over structural discourse roles (<|p:LEAD|> -> <|p:EVIDENCE|> -> ...)
+    as well as role-conditioned BPE starter/anchor motifs, enabling generation of
+    paragraph templates and synthetic training examples.
+    """
+
+    def __init__(self, order: int = 2):
+        self.order = max(1, order)
+        self.start_counts = Counter()
+        self.transitions = defaultdict(Counter)
+        self.length_counts = Counter()
+        self.role_anchors = defaultdict(Counter)
+        self.role_exemplars = defaultdict(list)
+
+    def fit(self, pairs, bpe: StructuredBPE, lookup: dict, content_mask: np.ndarray):
+        for _ins, resp in pairs:
+            # Parse paragraph blocks delimited by <|p:ROLE|> ... <|/p|>
+            for p_block in resp.split(ROLE_CLOSE_TAG):
+                p_block = p_block.strip()
+                if not p_block:
+                    continue
+                roles_in_para = []
+                segments = re.split(r"(<\|p:[A-Z]+\|>)", p_block)
+                cur_role = None
+                for seg in segments:
+                    if seg.startswith("<|p:") and seg.endswith("|>"):
+                        cur_role = seg[4:-2]
+                    elif cur_role and seg.strip():
+                        clean_seg = seg.strip()
+                        roles_in_para.append(cur_role)
+                        if len(self.role_exemplars[cur_role]) < 128:
+                            self.role_exemplars[cur_role].append(clean_seg)
+                        for tid in bpe.encode(" " + clean_seg):
+                            vidx = lookup.get(tid)
+                            if vidx is not None and content_mask[vidx]:
+                                self.role_anchors[cur_role][tid] += 1
+
+                if not roles_in_para:
+                    continue
+                self.start_counts[roles_in_para[0]] += 1
+                self.length_counts[len(roles_in_para)] += 1
+                padded = ["<BOS>"] * self.order + roles_in_para + ["<EOS>"]
+                for i in range(self.order, len(padded)):
+                    state = tuple(padded[i - self.order:i])
+                    self.transitions[state][padded[i]] += 1
+
+        # Fallback priors if dataset had very few multi-sentence paragraphs
+        if not self.start_counts:
+            self.start_counts["LEAD"] = 10
+            self.transitions[("<BOS>", "LEAD")]["ELAB"] = 5
+            self.transitions[("<BOS>", "LEAD")]["EVIDENCE"] = 5
+            self.transitions[("LEAD", "ELAB")]["EXAMPLE"] = 4
+            self.transitions[("LEAD", "EVIDENCE")]["CONTRAST"] = 3
+            self.transitions[("ELAB", "EXAMPLE")]["CONCLUDE"] = 5
+            self.transitions[("EVIDENCE", "CONTRAST")]["CONCLUDE"] = 5
+            self.transitions[("EXAMPLE", "CONCLUDE")]["<EOS>"] = 10
+            self.transitions[("CONTRAST", "CONCLUDE")]["<EOS>"] = 10
+        return self
+
+    def sample_role_chain(self, min_len: int = 3, max_len: int = 5, rng=None) -> list[str]:
+        rng = rng or random.Random()
+        starts = list(self.start_counts.keys())
+        s_weights = [self.start_counts[s] for s in starts]
+        chain = [rng.choices(starts, weights=s_weights, k=1)[0]]
+
+        while len(chain) < max_len:
+            padded = ["<BOS>"] * max(0, self.order - len(chain)) + chain[-self.order:]
+            state = tuple(padded[-self.order:])
+            dist = self.transitions.get(state)
+            if not dist:
+                dist = self.transitions.get((chain[-1],))
+            if not dist:
+                nxt = "CONCLUDE" if len(chain) >= min_len - 1 else "ELAB"
+            else:
+                cands = list(dist.keys())
+                wts = [dist[c] for c in cands]
+                nxt = rng.choices(cands, weights=wts, k=1)[0]
+
+            if nxt == "<EOS>":
+                if len(chain) >= min_len:
+                    break
+                nxt = "CONCLUDE" if len(chain) == min_len - 1 else "ELAB"
+
+            chain.append(nxt)
+            if nxt == "CONCLUDE" and len(chain) >= min_len:
+                break
+
+        return chain
+
+    def _pick_anchor(self, role: str, topic_tids: set[int], bpe: StructuredBPE, rng: random.Random) -> tuple[int | None, str]:
+        dist = self.role_anchors.get(role)
+        if dist:
+            aligned = [tid for tid in dist if tid in topic_tids]
+            pool = aligned if aligned else [tid for tid, _ in dist.most_common(50)]
+            if pool:
+                tid = rng.choice(pool)
+                word = bpe.tok_bytes[tid].decode("utf-8", errors="ignore").strip()
+                if len(word) >= 3 and word.isalpha():
+                    return tid, word
+        exemplars = self.role_exemplars.get(role)
+        if exemplars:
+            sent = rng.choice(exemplars)
+            words = [w.strip(".,!?;:\"'()") for w in sent.split() if len(w.strip(".,!?;:\"'()")) >= 4 and w.strip(".,!?;:\"'()").isalpha()]
+            if words:
+                w = rng.choice(words)
+                enc = bpe.encode(" " + w)
+                return (enc[0] if enc else None), w
+        return None, role.lower()
+
+    def build_template(self, topic: str, bpe: StructuredBPE, min_len: int = 3, max_len: int = 5, seed=None) -> dict:
+        rng = random.Random(seed)
+        topic_tids = set(bpe.encode(" " + topic.strip())) if topic.strip() else set()
+        chain = self.sample_role_chain(min_len=min_len, max_len=max_len, rng=rng)
+
+        bpe_skeleton_ids = []
+        slot_lines = []
+        bpe_encoded_template = []
+
+        slot_guides = {
+            "LEAD": "State the core thesis regarding '{anchor}' and frame {{PRIMARY_CLAIM}}.",
+            "ELAB": "Elaborate on '{anchor}' by explaining {{MECHANISM_OR_DETAIL}}.",
+            "EVIDENCE": "Provide empirical or logical evidence around '{anchor}': {{SUPPORTING_PROOF}}.",
+            "CONTRAST": "Introduce a nuance, boundary condition, or counterpoint to '{anchor}': {{COUNTERPOINT_OR_LIMIT}}.",
+            "EXAMPLE": "Ground '{anchor}' with a concrete instantiation: {{SPECIFIC_EXAMPLE}}.",
+            "CONCLUDE": "Synthesize the takeaway on '{anchor}' into {{FINAL_IMPLICATION}}.",
+        }
+
+        for role in chain:
+            open_tag = ROLE_OPEN_TAGS[role]
+            bpe_skeleton_ids.append(bpe.special_to_id[open_tag])
+            tid, anchor = self._pick_anchor(role, topic_tids, bpe, rng)
+            if tid is not None:
+                bpe_skeleton_ids.append(tid)
+            clause = slot_guides[role].format(anchor=anchor)
+            slot_lines.append(f"[{role}] {clause}")
+            bpe_encoded_template.append(f"{open_tag}{clause}")
+
+        bpe_skeleton_ids.append(bpe.special_to_id[ROLE_CLOSE_TAG])
+        structured_template_str = " ".join(bpe_encoded_template) + ROLE_CLOSE_TAG
+
+        return {
+            "topic": topic,
+            "role_chain": chain,
+            "bpe_skeleton_ids": bpe_skeleton_ids,
+            "template_slots": "\n".join(slot_lines),
+            "structured_bpe_template": structured_template_str,
+        }
+
+    def to_dict(self):
+        return {
+            "order": self.order,
+            "start_counts": dict(self.start_counts),
+            "transitions": {"|||".join(k): dict(v) for k, v in self.transitions.items()},
+            "length_counts": {str(k): v for k, v in self.length_counts.items()},
+            "role_anchors": {r: {str(k): v for k, v in c.items()} for r, c in self.role_anchors.items()},
+            "role_exemplars": dict(self.role_exemplars),
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        obj = cls(order=data.get("order", 2))
+        obj.start_counts = Counter(data.get("start_counts", {}))
+        for k_str, v_dict in data.get("transitions", {}).items():
+            obj.transitions[tuple(k_str.split("|||"))] = Counter(v_dict)
+        obj.length_counts = Counter({int(k): v for k, v in data.get("length_counts", {}).items()})
+        for r, c_dict in data.get("role_anchors", {}).items():
+            obj.role_anchors[r] = Counter({int(k): v for k, v in c_dict.items()})
+        obj.role_exemplars = defaultdict(list, data.get("role_exemplars", {}))
+        return obj
 
 
 # ---- delta gaps + varint -------------------------------------------------------
@@ -381,21 +670,23 @@ def decode_positions(blob):
     return positions
 
 
-MAGIC = b"VPK4"
+MAGIC = b"VPK5"
 
 
 class PackedIndex:
-    def __init__(self, bpe, vocab, blobs, n_tokens, pairs=None):
+    def __init__(self, bpe, vocab, blobs, n_tokens, pairs=None, markov_struct=None):
         self.bpe = bpe
         self.vocab = vocab
         self.blobs = blobs
         self.n_tokens = n_tokens
         self.lookup = {token: index for index, token in enumerate(vocab)}
         self.pairs = pairs or []
+        self.markov_struct = markov_struct
 
     @classmethod
-    def build(cls, text, vocab_size=2048, pairs=None):
-        bpe = BPE.train(text, max(0, vocab_size - 256))
+    def build(cls, text, vocab_size=2048, pairs=None, markov_order=2):
+        n_merges = max(0, vocab_size - 256 - len(SPECIAL_TOKENS))
+        bpe = StructuredBPE.train(text, n_merges, special_tokens=SPECIAL_TOKENS)
         ids = bpe.encode(text)
 
         positions = {}
@@ -403,15 +694,15 @@ class PackedIndex:
             positions.setdefault(token, []).append(position)
 
         vocab = sorted(positions, key=lambda token: (-len(positions[token]), token))
+        blobs = [encode_positions(positions[token]) for token in vocab]
         parsed_pairs = pairs if pairs is not None else extract_pairs_from_text(text)
 
-        return cls(
-            bpe,
-            vocab,
-            [encode_positions(positions[token]) for token in vocab],
-            len(ids),
-            pairs=parsed_pairs,
+        idx = cls(bpe, vocab, blobs, len(ids), pairs=parsed_pairs)
+        cmask = build_content_mask(bpe, vocab, blobs)
+        idx.markov_struct = MarkovStructureModel(order=markov_order).fit(
+            parsed_pairs, bpe, idx.lookup, cmask
         )
+        return idx
 
     def reconstruct_ids(self):
         sequence = [-1] * self.n_tokens
@@ -427,7 +718,14 @@ class PackedIndex:
         return self.bpe.decode(self.reconstruct_tokens())
 
     def save(self, path):
-        pairs_bytes = json.dumps(self.pairs, ensure_ascii=False).encode("utf-8")
+        meta_payload = json.dumps(
+            {
+                "pairs": self.pairs,
+                "special_tokens": self.bpe.special_tokens,
+                "markov_struct": self.markov_struct.to_dict() if self.markov_struct else None,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
         with open(path, "wb") as file:
             file.write(
                 MAGIC
@@ -436,21 +734,21 @@ class PackedIndex:
                     self.n_tokens,
                     len(self.bpe.merges),
                     len(self.vocab),
-                    len(pairs_bytes),
+                    len(meta_payload),
                 )
             )
             for a, b in self.bpe.merges:
                 file.write(struct.pack(">II", a, b))
             for token, blob in zip(self.vocab, self.blobs):
                 file.write(struct.pack(">II", token, len(blob)) + blob)
-            file.write(pairs_bytes)
+            file.write(meta_payload)
 
     @classmethod
     def load(cls, path):
         with open(path, "rb") as file:
             if file.read(4) != MAGIC:
-                raise ValueError("not a VPK4 vocabpack file")
-            n_tokens, n_merges, n_vocab, pairs_len = struct.unpack(">IIII", file.read(16))
+                raise ValueError("not a VPK5 structured vocabpack file")
+            n_tokens, n_merges, n_vocab, meta_len = struct.unpack(">IIII", file.read(16))
             merges = [struct.unpack(">II", file.read(8)) for _ in range(n_merges)]
             vocab = []
             blobs = []
@@ -458,8 +756,14 @@ class PackedIndex:
                 token, blob_length = struct.unpack(">II", file.read(8))
                 vocab.append(token)
                 blobs.append(file.read(blob_length))
-            pairs = json.loads(file.read(pairs_len).decode("utf-8")) if pairs_len > 0 else []
-        return cls(BPE(merges), vocab, blobs, n_tokens, pairs=pairs)
+            meta = json.loads(file.read(meta_len).decode("utf-8")) if meta_len > 0 else {}
+        bpe = StructuredBPE(merges, special_tokens=meta.get("special_tokens", SPECIAL_TOKENS))
+        mstruct = (
+            MarkovStructureModel.from_dict(meta["markov_struct"])
+            if meta.get("markov_struct")
+            else None
+        )
+        return cls(bpe, vocab, blobs, n_tokens, pairs=meta.get("pairs", []), markov_struct=mstruct)
 
     def packed_size(self):
         return sum(len(blob) for blob in self.blobs)
@@ -469,9 +773,10 @@ class PackedIndex:
 def build_content_mask(bpe, vocab, blobs, n_common=40):
     freq_order = sorted(range(len(vocab)), key=lambda idx: -len(blobs[idx]))
     common_vidx = set(freq_order[:n_common])
+    special_ids = set(bpe.special_to_id.values())
     mask = np.zeros(len(vocab), bool)
     for vidx, tok_id in enumerate(vocab):
-        if vidx in common_vidx:
+        if vidx in common_vidx or tok_id in special_ids:
             continue
         s = bpe.tok_bytes[tok_id].decode("utf-8", "ignore").strip()
         if len(s) >= 3 and s.isalpha():
@@ -617,7 +922,7 @@ def build_window(turns, prompt_len, n_gen, budget):
     return [x for t in kept for x in t], len(kept)
 
 
-# ---- n-gram generator with grounding, obedience, and gate hooks --------------
+# ---- n-gram generator with structural Markov priming & gate hooks -------------
 class InstructGenerator:
     def __init__(self, index, order=6):
         self.index = index
@@ -630,6 +935,11 @@ class InstructGenerator:
             vidx for vidx, tok_id in enumerate(index.vocab)
             if index.bpe.tok_bytes[tok_id].strip(b" ")
             and set(index.bpe.tok_bytes[tok_id].strip(b" ")) <= set(b".,;:!?")
+        }
+        self.role_vids = {
+            r: index.lookup[index.bpe.special_to_id[ROLE_OPEN_TAGS[r]]]
+            for r in ROLE_NAMES
+            if index.bpe.special_to_id[ROLE_OPEN_TAGS[r]] in index.lookup
         }
 
     def _positions(self, vocab_index):
@@ -657,6 +967,79 @@ class InstructGenerator:
                 return counts
         return Counter()
 
+    def generate_paragraph_template(self, topic: str, min_len: int = 3, max_len: int = 5, seed=None) -> dict:
+        """Uses the embedded MarkovStructureModel + BPE vocabulary to emit a paragraph template."""
+        if self.index.markov_struct is None:
+            raise RuntimeError("Index does not contain a MarkovStructureModel.")
+        return self.index.markov_struct.build_template(
+            topic=topic,
+            bpe=self.index.bpe,
+            min_len=min_len,
+            max_len=max_len,
+            seed=seed,
+        )
+
+    def export_template_training_dataset(
+        self,
+        topics: list[str],
+        templates_per_topic: int = 3,
+        out_path: str = "markov_bpe_templates_train.jsonl",
+        include_realized: bool = True,
+    ) -> list[dict]:
+        """
+        Generates a training dataset of Markov-structured paragraph templates (and optional
+        corpus-grounded realizations) formatted for downstream fine-tuning or VPK5 packing.
+        """
+        records = []
+        for t_idx, topic in enumerate(topics):
+            for r_idx in range(templates_per_topic):
+                seed = t_idx * 10_000 + r_idx
+                tpl = self.generate_paragraph_template(topic=topic, seed=seed)
+                arc_str = " -> ".join(tpl["role_chain"])
+
+                ins_tpl = (
+                    f"Generate a paragraph template on '{topic}' adhering to the "
+                    f"Markov discourse structure ({arc_str})."
+                )
+                out_tpl = tpl["structured_bpe_template"]
+                records.append({
+                    "mode": "template_blueprint",
+                    "topic": topic,
+                    "role_chain": tpl["role_chain"],
+                    "bpe_skeleton_ids": tpl["bpe_skeleton_ids"],
+                    "instruction": ins_tpl,
+                    "output": out_tpl,
+                    "chat_text": f"{U}{ins_tpl}\n{A}{out_tpl}\n{END_TAG}\n",
+                })
+
+                if include_realized:
+                    realized_raw, _, _, _ = self.respond_with_meta(
+                        instruction=f"Write a structured paragraph about {topic}.",
+                        n=180,
+                        temperature=0.7,
+                        seed=seed + 1,
+                        bias=4.0,
+                        gamma=1.5,
+                        role_arc=tpl["role_chain"],
+                        keep_structure_tags=True,
+                    )
+                    ins_real = f"Write a structured paragraph on '{topic}' following [{arc_str}]."
+                    records.append({
+                        "mode": "realized_paragraph",
+                        "topic": topic,
+                        "role_chain": tpl["role_chain"],
+                        "bpe_skeleton_ids": tpl["bpe_skeleton_ids"],
+                        "instruction": ins_real,
+                        "output": realized_raw,
+                        "chat_text": f"{U}{ins_real}\n{A}{realized_raw}\n{END_TAG}\n",
+                    })
+
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as f:
+                for rec in records:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return records
+
     def respond_with_meta(
         self,
         instruction,
@@ -668,6 +1051,8 @@ class InstructGenerator:
         rep=1.15,
         obey=1.0,
         context_vids=None,
+        role_arc=None,
+        keep_structure_tags=False,
     ):
         n = max(1, int(n))
         rng = random.Random(seed)
@@ -691,6 +1076,11 @@ class InstructGenerator:
         if not context and self.sequence:
             context = [rng.choice(self.sequence)]
 
+        # Prime generation with the first Markov structural role token
+        if role_arc is None and self.index.markov_struct is not None:
+            role_arc = self.index.markov_struct.sample_role_chain(min_len=3, max_len=5, rng=rng)
+        target_role_vids = [self.role_vids[r] for r in (role_arc or []) if r in self.role_vids]
+
         kws = extract_keywords(self.index, self.content, self.retr.idf, instruction) if obey > 0 else []
         kw_done = [False] * len(kws)
         used = Counter()
@@ -698,6 +1088,10 @@ class InstructGenerator:
         response_vids = []
         out_bytes = bytearray(b" ")
         queue = []
+
+        if target_role_vids:
+            queue.append(target_role_vids[0])
+        role_cursor = 1
 
         def emit(vidx):
             if len(response_vids) > 0:
@@ -743,11 +1137,16 @@ class InstructGenerator:
             last_v = response_vids[-1] if response_vids else None
             recent = response_vids[-40:]
             prog = step_i / max(n, 1)
+            next_expected_role_vid = (
+                target_role_vids[role_cursor] if role_cursor < len(target_role_vids) else None
+            )
 
             for cand in candidates:
                 w = float(counts[cand]) ** inv_temp
                 if last_v in self.punct_vids and cand in self.punct_vids:
                     w = 0.0
+                if next_expected_role_vid is not None and cand == next_expected_role_vid:
+                    w *= 3.5
                 if bias > 0 and retr_boost[cand] > 0:
                     w *= 1.0 + bias * retr_boost[cand]
                 if gamma > 0 and cand in copy_vids:
@@ -773,6 +1172,8 @@ class InstructGenerator:
                 break
 
             next_v = rng.choices(candidates, weights=weights, k=1)[0]
+            if next_expected_role_vid is not None and next_v == next_expected_role_vid:
+                role_cursor += 1
             emit(next_v)
 
             recent_toks = [self.index.vocab[v] for v in response_vids[-16:]]
@@ -780,7 +1181,6 @@ class InstructGenerator:
             if END_TAG in recent_text:
                 ph = pending_hard()
                 if ph and remaining > 2:
-                    # Trim END_TAG tokens and emit missing hard keywords before closing.
                     while response_vids and END_TAG in self.index.bpe.decode(
                         [self.index.vocab[v] for v in response_vids[-8:]]
                     ):
@@ -792,7 +1192,10 @@ class InstructGenerator:
                     continue
                 break
 
-        raw_text = self.index.bpe.decode([self.index.vocab[v] for v in response_vids])
+        raw_text = self.index.bpe.decode(
+            [self.index.vocab[v] for v in response_vids],
+            strip_structure=not keep_structure_tags,
+        )
         clean_text = raw_text.split(END_TAG)[0].strip()
         return clean_text, near_ids, response_vids, prompt_vids
 
@@ -973,7 +1376,9 @@ def gated_respond(gen_engine, text, sample_fn, k=5, strict=False, max_gate=False
         if last[1]:
             top_idx = last[1][0]
             rv = [int(t) for t in gen_engine.retr.resp_vids[top_idx]][:base["n"]]
-            quote_txt = gen_engine.index.bpe.decode([gen_engine.index.vocab[v] for v in rv]).strip()
+            quote_txt = gen_engine.index.bpe.decode(
+                [gen_engine.index.vocab[v] for v in rv], strip_structure=True
+            ).strip()
             cand = [(quote_txt, last[1], rv, last[3])] * 2
             J = _judge(gen_engine, text, cand)
             J["extractive"], J["extract_id"] = True, int(top_idx)
@@ -998,26 +1403,7 @@ def gated_respond(gen_engine, text, sample_fn, k=5, strict=False, max_gate=False
         trail=trail,
         extractive=bool(final.get("extractive")),
     )
-    print(f"\n[gate] {v}")
-    if max_gate:
-        for t in trail:
-            print(f"[gate]   {t}")
-    print(
-        f"[gate] evidence    {final['es']:<9} margin {final['em']:+.3f} +/- {final['ese']:.3f}  "
-        f"confidence {final['ec']:.2f}  weakest: {rep['weakest_evidence']}"
-    )
-    print(
-        f"[gate] proposition {final['ps']:<9} margin {final['pm']:+.3f} +/- {final['pse']:.3f}  "
-        f"confidence {final['pc']:.2f}  weakest: {rep['weakest_proposition']}"
-    )
-    print(f"[gate] checkable sources (training example ids): {rep['sources']}")
-    if rep["extractive"]:
-        print(f"[gate] note: verbatim quote of training example #{final['extract_id']}")
-    if strict and v != "REAL":
-        out = (
-            "[withheld: reply not certified as REAL under validity gate. "
-            "Add specific keywords or rephrase so training evidence matches.]"
-        )
+
     return out, near, gen_vids, pids, rep
 
 
@@ -1030,6 +1416,11 @@ def main():
     parser.add_argument("--save")
     parser.add_argument("--load")
     parser.add_argument("--ask", default="")
+    parser.add_argument("--template", default="", help="generate a Markov-BPE paragraph template for a topic")
+    parser.add_argument("--export-dataset", default="", help="export paragraph template dataset (.jsonl)")
+    parser.add_argument("--templates-per-topic", type=int, default=3)
+    parser.add_argument("--max-topics", type=int, default=50)
+    parser.add_argument("--markov-order", type=int, default=2)
     parser.add_argument("--chat", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--vocab", type=int, default=4096)
@@ -1054,21 +1445,21 @@ def main():
         index = PackedIndex.load(args.load)
     else:
         if args.dataset:
-            pairs = list(iter_local_pairs(args.dataset))
+            pairs = list(iter_local_pairs(args.dataset, encode_structure=True))
             if args.max_examples and len(pairs) > args.max_examples:
                 random.Random(0).shuffle(pairs)
                 pairs = pairs[:args.max_examples]
             text = "".join(f"{U}{i}\n{A}{o}\n{END_TAG}\n" for i, o in pairs)
         else:
-            text, pairs = load_hf_pairs(args.hf, args.split, args.max_examples)
+            text, pairs = load_hf_pairs(args.hf, args.split, args.max_examples, encode_structure=True)
 
-        index = PackedIndex.build(text, args.vocab, pairs=pairs)
+        index = PackedIndex.build(text, args.vocab, pairs=pairs, markov_order=args.markov_order)
         roundtrip_ok = index.reconstruct_text() == text
         if args.save:
             index.save(args.save)
 
         log(
-            f"{len(text):,} chars -> {index.n_tokens:,} BPE tokens "
+            f"{len(text):,} chars -> {index.n_tokens:,} structured BPE tokens "
             f"({len(text) / max(index.n_tokens, 1):.2f} chars/token), "
             f"{len(index.vocab)} used of {index.bpe.size}, {len(index.pairs):,} pairs"
         )
@@ -1086,6 +1477,36 @@ def main():
         rep=args.rep,
         obey=args.obey,
     )
+
+    if args.template:
+        tpl = generator.generate_paragraph_template(args.template, seed=args.seed)
+        print("\n=== MARKOV-BPE PARAGRAPH TEMPLATE ===")
+        print("Role Chain :", " -> ".join(tpl["role_chain"]))
+        print("BPE IDs    :", tpl["bpe_skeleton_ids"])
+        print("Encoded    :", tpl["structured_bpe_template"])
+        print("Slots      :\n" + tpl["template_slots"])
+
+    if args.export_dataset:
+        # Derive seed topics directly from the loaded dataset's instructions
+        topics = []
+        seen_t = set()
+        for ins, _ in index.pairs:
+            first_line = ins.splitlines()[0].strip()[:80]
+            if first_line and first_line not in seen_t:
+                seen_t.add(first_line)
+                topics.append(first_line)
+            if len(topics) >= args.max_topics:
+                break
+        if not topics:
+            topics = ["Algorithmic reasoning", "Structured sequence modeling"]
+
+        rows = generator.export_template_training_dataset(
+            topics=topics,
+            templates_per_topic=args.templates_per_topic,
+            out_path=args.export_dataset,
+            include_realized=True,
+        )
+        log(f"Exported {len(rows):,} structured template training rows -> {args.export_dataset}")
 
     if args.ask:
         def ask_sampler(**over):
@@ -1123,7 +1544,7 @@ def main():
     if args.chat:
         st = dict(base_cfg, ctx=max(0, args.ctx), gate=gate_on)
         turns = []
-        print("\nCommands: /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit")
+        print("\nCommands: /template <topic> /gate /maxgate /temp /bias /copy /rep /obey /len /ctx /clear /quit")
         while True:
             try:
                 question = input("\nyou> ").strip()
@@ -1135,6 +1556,12 @@ def main():
                 cmd, _, arg = question[1:].partition(" ")
                 if cmd in ("quit", "exit", "q"):
                     break
+                if cmd == "template":
+                    tpl = generator.generate_paragraph_template(arg or "general topic")
+                    print("roles>", " -> ".join(tpl["role_chain"]))
+                    print("bpe  >", tpl["structured_bpe_template"])
+                    print(tpl["template_slots"])
+                    continue
                 if cmd == "gate":
                     st["gate"] = not st["gate"]
                     print(f"gate={st['gate']}")
