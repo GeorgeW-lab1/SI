@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vocabpack_struct_bpe.py - compact structure-aware BPE + Markov role templates + n-gram generator + validity gate.
+"""vocabpack_struct_bpe.py - compact structure-aware BPE + symmetric BPE-pair DB tokenizer + generator.
  pip install datasets numpy
  python vocabpack_struct_bpe.py --max-examples 20000 --vocab 4096 --save w.pack    (or local .jsonl/.json files as arguments)
  python vocabpack_struct_bpe.py --load w.pack --ask "how does tidal energy work?"
@@ -15,6 +15,8 @@ import numpy as np
 os.environ.setdefault("MULTIPROCESSING_START_METHOD","spawn")
 U,A,END,CL="<|user|>\n","<|assistant|>\n","<|end|>","<|/p|>"
 M_END="<|/m|>"
+MIN_CANDS=3
+MIN_ENTROPY=1.15
 ROLE=dict(l.split("|") for l in """LEAD|Specifically, {a}
 ELAB|In particular, {a} works by
 EVIDENCE|Because {a} shows that
@@ -52,6 +54,15 @@ ROLE_TAG_RE=re.compile(r"<\|/?(?:p|m)(?::[A-Z]+)?\|>")
 ROLE_PREFIX_RE=re.compile(r"^(?:Specifically,|In particular,|Because .*? shows that|However, .*? faces|For example,|In summary,|By definition,|In context,|Step by step,|Unlike alternatives,|Put simply,|Contrary to belief,|Historically,|The advantage is that|In practice,|More broadly,|An open question is how|Building on .*?, next)\s*",re.I|re.M)
 Q_LEVELS=16
 Q_TAU_BINS=16
+def shannon_entropy(counts):
+ total=sum(counts.values())
+ if total<=0 or len(counts)<MIN_CANDS: return 0.0
+ h=0.0
+ for v in counts.values():
+  if v>0:
+   p=v/total
+   h-=p*math.log2(p)
+ return h
 def quantise_asym(val,lo=0.0,hi=2.0,levels=Q_LEVELS):
  clamped=max(lo,min(hi,float(val)))
  q_idx=int(round(((clamped-lo)/max(hi-lo,1e-9))*(levels-1)))
@@ -186,7 +197,69 @@ def load_pairs(a):
   rows=load_dataset(a.hf,split=a.split)
   if len(rows)>a.max_examples: rows=rows.shuffle(seed=0).select(range(a.max_examples))
  return [p for p in map(pair,rows) if p]
-# ---- UTF-8-safe byte BPE; role/chat tags are atomic ids 256.. and merges never cross them
+# ---- Symmetric BPE pair database + BPE-connected database-generate tokenizer
+class PairDB:
+ """Bidirectional database connecting BPE token pairs (a, b) <-> merged token id tid."""
+ def __init__(s,merges,base=256+len(SPECIAL)):
+  s.base=base
+  s.pair_to_id={}
+  s.id_to_pair={}
+  s.left_next=DD(C)
+  s.right_prev=DD(C)
+  for idx,m in enumerate(merges):
+   a,b=int(m[0]),int(m[1])
+   tid=base+idx
+   s.pair_to_id[(a,b)]=tid
+   s.id_to_pair[tid]=(a,b)
+   s.left_next[a][b]+=1
+   s.right_prev[b][a]+=1
+ def record_stream(s,ids):
+  for x,y in zip(ids,ids[1:]):
+   s.left_next[int(x)][int(y)]+=1
+   s.right_prev[int(y)][int(x)]+=1
+ def expand_id(s,tid):
+  """Symmetric expand: tid -> (a, b) recursively until leaf tokens."""
+  p=s.id_to_pair.get(int(tid))
+  if p is None: return [int(tid)]
+  return s.expand_id(p[0])+s.expand_id(p[1])
+ def gen_from_token(s,tid,steps=8,rng=None):
+  """Symmetric generate from a BPE token using pair_to_id / id_to_pair / left_next & right_prev."""
+  rng=rng or random.Random(0)
+  seq=s.expand_id(int(tid))
+  for _ in range(steps):
+   cur=seq[-1]
+   nxt_cands=s.left_next.get(cur)
+   if not nxt_cands:
+    p=s.id_to_pair.get(cur)
+    if p: seq.append(p[1]);continue
+    break
+   keys=list(nxt_cands)
+   wts=[float(nxt_cands[k]) for k in keys]
+   nxt_t=rng.choices(keys,wts)[0]
+   merged=s.pair_to_id.get((cur,nxt_t))
+   seq.append(merged if merged is not None else nxt_t)
+  return seq
+class SymDBTokenizer:
+ """Tokenizer symmetrically coupled to BPE merges and PairDB."""
+ def __init__(s,bpe,pair_db):
+  s.bpe=bpe
+  s.db=pair_db
+ def encode(s,text,update_freq=True):
+  ids=s.bpe.encode(text,update_freq=update_freq)
+  s.db.record_stream(ids)
+  return ids
+ def decode(s,ids,strip=False):
+  expanded=[]
+  for tid in ids:
+   expanded.extend(s.db.expand_id(tid))
+  return s.bpe.decode(expanded,strip=strip)
+ def generate_tokens(s,seed_text,n_steps=16,rng=None):
+  rng=rng or random.Random(0)
+  seed_ids=s.encode(seed_text,update_freq=False)
+  anchor=seed_ids[-1] if seed_ids else 256
+  gen_ids=s.db.gen_from_token(anchor,steps=n_steps,rng=rng)
+  return seed_ids+gen_ids
+# ---- UTF-8-safe byte BPE with inverse positional encoding (end->beginning) and per-token frequency vars
 def mw(w,a,b,n):
  o,i=[],0
  while i<len(w):
@@ -194,11 +267,18 @@ def mw(w,a,b,n):
   else: o.append(w[i]);i+=1
  return o
 class BPE:
- def __init__(s,merges):
+ def __init__(s,merges,token_freq=None):
   s.merges=[tuple(m) for m in merges];s.rank={m:i for i,m in enumerate(s.merges)};s.cache={}
   s.sid={t:256+i for i,t in enumerate(SPECIAL)};s.isp={v:k for k,v in s.sid.items()};s.base=256+len(SPECIAL)
   s.tb=[bytes([i]) for i in range(256)]+[t.encode() for t in SPECIAL]
   for a,b in s.merges: s.tb.append(s.tb[a]+s.tb[b])
+  s.vocab_size=len(s.tb)
+  s.freq_var=np.zeros(s.vocab_size,np.int64)
+  if token_freq is not None:
+   for k,v in (token_freq.items() if isinstance(token_freq,dict) else enumerate(token_freq)):
+    if 0<=int(k)<s.vocab_size: s.freq_var[int(k)]=int(v)
+  s.pair_db=PairDB(s.merges,base=s.base)
+  s.tok=SymDBTokenizer(s,s.pair_db)
  @staticmethod
  def train(text,n):
   cnt=C()
@@ -212,7 +292,7 @@ class BPE:
    p,c=max(pc.items(),key=lambda x:x[1])
    if c<2: break
    try: (tb[p[0]]+tb[p[1]]).decode()
-   except UnicodeDecodeError: del pc[p];continue       # would split a UTF-8 character
+   except UnicodeDecodeError: del pc[p];continue
    new=256+len(SPECIAL)+len(ms);ms.append(p);tb.append(tb[p[0]]+tb[p[1]]);tc=set()
    for i in loc.pop(p,()):
     for q in zip(W[i],W[i][1:]): pc[q]-=F[i];tc.add(q)
@@ -220,7 +300,14 @@ class BPE:
     for q in zip(W[i],W[i][1:]): pc[q]+=F[i];loc[q].add(i);tc.add(q)
    for q in tc:
     if pc[q]<=0: del pc[q]
-  return BPE(ms)
+  bpe=BPE(ms)
+  for i,w in enumerate(W):
+   for tid in w:
+    if tid<bpe.vocab_size: bpe.freq_var[tid]+=F[i]
+  for seg in SRE.findall(text):
+   tid=bpe.sid.get(seg)
+   if tid is not None: bpe.freq_var[tid]+=1
+  return bpe
  def chunk(s,c):
   if c not in s.cache:
    t=list(c.encode())
@@ -230,17 +317,30 @@ class BPE:
     t=mw(t,*p,s.base+s.rank[p])
    s.cache[c]=t
   return s.cache[c]
- def encode(s,text):
+ def inverse_positional_encode(s,ids,update_freq=True):
+  L=len(ids)
+  inv_encoded=[]
+  for idx in range(L-1,-1,-1):
+   tid=int(ids[idx])
+   inv_pos=(L-1)-idx
+   if update_freq and 0<=tid<s.vocab_size:
+    s.freq_var[tid]+=1
+   f_val=int(s.freq_var[tid]) if 0<=tid<s.vocab_size else 0
+   inv_encoded.append((tid,inv_pos,f_val))
+  inv_encoded.reverse()
+  return inv_encoded
+ def encode(s,text,update_freq=True):
   o=[]
   for i,seg in enumerate(SRE.split(text)):
    if i%2: o.append(s.sid[seg])
    else:
     for c in PRE.findall(seg): o+=s.chunk(c)
+  s.last_inv_pos=s.inverse_positional_encode(o,update_freq=update_freq)
   return o
  def decode(s,ids,strip=False):
   t=b"".join(s.tb[i] for i in ids).decode("utf-8","ignore");return untag(t) if strip else t
 # ---- Markov chain over discourse roles (every history length 1..order, so sampling can back off)
-def segments(t):  # salient prompt phrases: quoted spans first, then longest words
+def segments(t):
  o=[next(g for g in m.groups() if g) for m in re.finditer(r'"([^"\n]{1,40})"|`([^`\n]{1,40})`',t)]
  return o+sorted({w for w in re.findall(r"[A-Za-z0-9][\w'-]{3,}",t)},key=lambda w:(-len(w),w.lower()))
 class Markov:
@@ -267,7 +367,8 @@ class Markov:
    h=["<BOS>"]*s.order+ch;d=None
    for k in range(s.order,0,-1):
     d=s.tr.get(tuple(h[-k:]))
-    if d: break
+    if d and shannon_entropy(d)>=MIN_ENTROPY: break
+    d=None
    d=d or C(RO);c=[r for r in d if r!="<EOS>" or len(ch)>=lo] or list(RO)
    n=rng.choices(c,[d.get(r,1)*(.35 if r in ch else 1) for r in c])[0]
    if n=="<EOS>": break
@@ -279,17 +380,15 @@ class Markov:
 class Index:
  def __init__(s,bpe,ids,pairs,order,q_asym_table=None):
   s.bpe,s.ids,s.pairs,s.order=bpe,np.asarray(ids,np.uint32),pairs,order;s.n=len(s.ids);s.mk=Markov(pairs,order)
+  s.bpe.pair_db.record_stream(s.ids.tolist())
   o=np.argsort(s.ids,kind="stable");u,st=np.unique(s.ids[o],return_index=True);s.pos={int(t):o[a:b] for t,a,b in zip(u,st,np.append(st[1:],len(o)))}
   top=set(np.argsort(-np.bincount(s.ids,minlength=len(bpe.tb)))[:40].tolist());dt=[b.decode("utf-8","ignore").strip() for b in bpe.tb]
   s.content=np.array([i not in top and len(x)>=3 and x.isalpha() for i,x in enumerate(dt)])
-  # Verb-bound token mask: identifies dynamic predicates/auxiliaries/inflections for non-T-symmetric progression
   s.verb=np.array([i>=256+len(SPECIAL) and bool(VERB_RE.match(x)) for i,x in enumerate(dt)])
-  # Role tag token set: only exact special role/paragraph/metalanguage markers
   s.role_tok={
    tid for tid,tok_str in bpe.isp.items()
    if tok_str.startswith("<|p:") or tok_str==CL or tok_str.startswith("<|m:") or tok_str==M_END
   }
-  # Quantised T-symmetry state attached to bytewise loading:
   byte_cnt=np.zeros(256,np.float64)
   for tid,cnt_t in zip(u,np.diff(np.append(st,len(o)))):
    for b_val in bpe.tb[int(tid)]:
@@ -305,27 +404,34 @@ class Index:
    for raw in bpe.tb
   ],np.uint8)
  def nxt(s,ctx,order):
+  fallback=C()
   for k in range(min(order,len(ctx)),0,-1):
    t=ctx[-k:];a=min(range(k),key=lambda i:len(s.pos.get(t[i],())));c=C()
    for p in s.pos.get(t[a],())[:20000]:
     st=int(p)-a
     if st>=0 and st+k<s.n and s.ids[st:st+k].tolist()==t: c[int(s.ids[st+k])]+=1
-   if c: return c
-  return C()
+   if c and not fallback: fallback=c
+   if len(c)>=MIN_CANDS and shannon_entropy(c)>=MIN_ENTROPY:
+    return c
+  if ctx:
+   db_c=s.bpe.pair_db.left_next.get(int(ctx[-1]))
+   if db_c: return db_c
+  return fallback
  def save(s,path):
   m=json.dumps(dict(pairs=s.pairs,order=s.order),ensure_ascii=False).encode()
-  with open(path,"wb") as f: np.savez_compressed(f,ids=s.ids,merges=np.array(s.bpe.merges,np.uint32).reshape(-1,2),meta=np.frombuffer(m,np.uint8),byte_q_asym=s.byte_q_asym)
+  with open(path,"wb") as f: np.savez_compressed(f,ids=s.ids,merges=np.array(s.bpe.merges,np.uint32).reshape(-1,2),meta=np.frombuffer(m,np.uint8),byte_q_asym=s.byte_q_asym,freq_var=s.bpe.freq_var)
  @staticmethod
  def load(path):
   z=np.load(path);m=json.loads(bytes(z["meta"]).decode())
   raw_ids=np.frombuffer(np.asarray(z["ids"],np.uint32).tobytes(),dtype=np.uint32)
   q_tbl=z["byte_q_asym"] if "byte_q_asym" in z else None
-  return Index(BPE(z["merges"].tolist()),raw_ids,m["pairs"],m["order"],q_asym_table=q_tbl)
-class Retr:  # TF-IDF over training instructions: grounds generation and supplies evidence for the gate
+  f_arr=z["freq_var"] if "freq_var" in z else None
+  return Index(BPE(z["merges"].tolist(),token_freq=f_arr),raw_ids,m["pairs"],m["order"],q_asym_table=q_tbl)
+class Retr:
  def __init__(s,ix):
   s.ix=ix;s.N=len(ix.pairs);s.iv,s.rv,s.inv=[],[],DD(list)
   for k,(i,r) in enumerate(ix.pairs):
-   a=ix.bpe.encode(" "+i);s.iv.append(a);s.rv.append(ix.bpe.encode(" "+r))
+   a=ix.bpe.tok.encode(" "+i,update_freq=False);s.iv.append(a);s.rv.append(ix.bpe.tok.encode(" "+r,update_freq=False))
    for t in set(a): s.inv[t].append(k)
  def idf(s,t): return math.log((s.N+1)/(len(s.inv.get(t,()))+1))
  def top(s,q,k=8):
@@ -350,9 +456,15 @@ class Gen:
    c=ix.nxt(ctx,s.o)
    if not c:
     if len(out)>=min_toks: break
-    rtok=int(ix.ids[rng.randrange(ix.n)])
+    seed_t=ctx[-1] if ctx else int(ix.ids[rng.randrange(ix.n)])
+    db_gen=ix.bpe.tok.generate_tokens(ix.bpe.decode([seed_t]),n_steps=4,rng=rng)
+    rtok=int(db_gen[-1]) if db_gen else int(ix.ids[rng.randrange(ix.n)])
     if raw and rtok in ix.role_tok: continue
     out.append(rtok);ctx.append(rtok);continue
+    if len(c)<MIN_CANDS or shannon_entropy(c)<MIN_ENTROPY:
+     hi_c=C({k:v for k,v in c.items() if int(ix.tok_q_asym[k])>=Q_LEVELS//2})
+     if len(hi_c)>=MIN_CANDS and shannon_entropy(hi_c)>=MIN_ENTROPY:
+       c=hi_c
    raw_tau=min(1.,0.7*(step/denom)+0.3*(ai/max(len(arc),1)))
    q_bin=min(Q_TAU_BINS-1,int(raw_tau*Q_TAU_BINS))
    q_tau=(q_bin+0.5)/Q_TAU_BINS
@@ -392,10 +504,10 @@ class Gen:
    if t==want: ai+=1
    if slot and len(out)>=7 and ix.bpe.tb[t].rstrip()[-1:] in (b".",b"!",b"?"): break
   return out
- def fill(s,topic,role,anchor,seed):  # populate a slot: continue the role's seed phrase from the corpus
-  ix=s.ix;rng=random.Random(seed);q=ix.bpe.encode(f" {topic} {anchor} {role.lower()}")
-  out=s.walk(ix.bpe.encode(OPEN[role]+ROLE[role].format(a=anchor)),36,rng,s.r.boost(s.r.top(q,6)),{t for t in q if ix.content[t]},.65,5.,1.5,slot=True)
-  t=re.sub(r"\s+(?:and|or|but|with|to|of|for|in|on|at|by|from|that|which|the|a|an)\s*$","",ix.bpe.decode(out,True).strip(),flags=re.I)
+ def fill(s,topic,role,anchor,seed):
+  ix=s.ix;rng=random.Random(seed);q=ix.bpe.tok.encode(f" {topic} {anchor} {role.lower()}",update_freq=False)
+  out=s.walk(ix.bpe.tok.encode(OPEN[role]+ROLE[role].format(a=anchor),update_freq=False),36,rng,s.r.boost(s.r.top(q,6)),{t for t in q if ix.content[t]},.65,5.,1.5,slot=True)
+  t=re.sub(r"\s+(?:and|or|but|with|to|of|for|in|on|at|by|from|that|which|the|a|an)\s*$","",ix.bpe.tok.decode(out,True).strip(),flags=re.I)
   if len(t.split())<3: ex=ix.mk.ex.get(role);t=rng.choice(ex) if ex else f"how {anchor} shapes {topic}"
   return t.strip().rstrip(".!?")
  def template(s,topic,lo,hi,seed,allr):
@@ -403,7 +515,6 @@ class Gen:
   for i,r in enumerate(ch): a=sg[i%len(sg)];L.append((r,ROLE[r].format(a="{"+a+"}")+" "+s.fill(topic,r,a,rng.randrange(10**6))+"."))
   return L
  def generate_meta(s,meta_spec,topic,seed=0,temp=.8,bias=3.0,gamma=1.5,rep=1.15,t_asym=.85,natural=False):
-  """Execute a cue metalanguage program to emit either tagged blocks or cohesive natural text."""
   ix=s.ix;rng=random.Random(seed)
   steps=parse_meta(meta_spec) or [(r,CUE_MAP.get(r,""),"") for r in ("LEAD","ELAB","CAUSE","EFFECT","CONCLUDE")]
   compiled=render_meta_program(steps,topic)
@@ -412,10 +523,10 @@ class Gen:
   for role,cue_txt,subj in steps:
    anchor=subj or (segments(topic)[0] if segments(topic) else (topic.strip() or "topic"))
    cue_seed=f" {anchor} {cue_txt} {ROLE[role].format(a=anchor)}".strip()
-   q=ix.bpe.encode(f" {topic} {anchor} {cue_txt} {role.lower()}")
-   ctx=ix.bpe.encode(f"{M_OPEN[role]}{cue_seed}{M_END}{OPEN[role]}{ROLE[role].format(a=anchor)}")
+   q=ix.bpe.tok.encode(f" {topic} {anchor} {cue_txt} {role.lower()}",update_freq=False)
+   ctx=ix.bpe.tok.encode(f"{M_OPEN[role]}{cue_seed}{M_END}{OPEN[role]}{ROLE[role].format(a=anchor)}",update_freq=False)
    out=s.walk(ctx,40,rng,s.r.boost(s.r.top(q,6)),{t for t in q if ix.content[t]},temp,bias,gamma,rep,slot=True,t_asym=t_asym)
-   cont=re.sub(r"\s+(?:and|or|but|with|to|of|for|in|on|at|by|from|that|which|the|a|an)\s*$","",ix.bpe.decode(out,True).strip(),flags=re.I)
+   cont=re.sub(r"\s+(?:and|or|but|with|to|of|for|in|on|at|by|from|that|which|the|a|an)\s*$","",ix.bpe.tok.decode(out,True).strip(),flags=re.I)
    if len(cont.split())<3:
     ex=ix.mk.ex.get(role)
     cont=rng.choice(ex) if ex else f"{cue_txt or role.lower()} {anchor}"
@@ -431,23 +542,21 @@ class Gen:
    else:
     line=f"{ROLE[role].format(a=anchor)} {cont}."
     blocks.append((role,cue_txt,line))
-  if natural:
-   prose=" ".join(line for _,_,line in blocks).strip()
-   return compiled,blocks,prose
-  return compiled,blocks," ".join(line for _,_,line in blocks).strip()
+  prose=" ".join(line for _,_,line in blocks).strip()
+  return compiled,blocks,prose
  def respond(s,ins,n=300,temperature=.8,seed=None,bias=2.,gamma=0.,rep=1.15,t_asym=.85,ctx=(),raw=False,meta_spec=""):
   ix=s.ix;rng=random.Random(seed)
   if raw:
-   p=ix.bpe.encode(f"{U}{ins.strip()}\n{A}")
+   p=ix.bpe.tok.encode(f"{U}{ins.strip()}\n{A}",update_freq=False)
    near=s.r.top(list(ctx[-48:])+p if sum(bool(ix.content[t]) for t in p)<3 else p,8)
    out=s.walk(list(ctx)+p,n,rng,s.r.boost(near),{t for t in p if ix.content[t]},temperature,bias,gamma,rep,(),t_asym=t_asym,raw=True)
-   txt=strip_role_tokens(ix.bpe.decode(out,strip=False).split(END)[0])
+   txt=strip_role_tokens(ix.bpe.tok.decode(out,strip=False).split(END)[0])
    return txt,[e for e,_ in near],out,p
-  spec,steps=parse_meta(meta_spec) and (meta_spec,parse_meta(meta_spec)) or auto_construct_meta(ins,rng)
+  spec,_=parse_meta(meta_spec) and (meta_spec,parse_meta(meta_spec)) or auto_construct_meta(ins,rng)
   _,_,prose=s.generate_meta(spec,ins,seed=rng.randrange(10**6),temp=temperature,bias=max(bias,3.0),gamma=max(gamma,1.5),rep=rep,t_asym=t_asym,natural=True)
-  p=ix.bpe.encode(f"{U}{ins.strip()}\n{A}")
+  p=ix.bpe.tok.encode(f"{U}{ins.strip()}\n{A}",update_freq=False)
   near=s.r.top(list(ctx[-48:])+p if sum(bool(ix.content[t]) for t in p)<3 else p,8)
-  out_ids=ix.bpe.encode(prose)
+  out_ids=ix.bpe.tok.encode(prose,update_freq=False)
   return prose,[e for e,_ in near],out_ids,p
 # ---- validity gate: evidence axis x proposition axis, each z-certified over k samples
 GT=dict(verifiable=.5,relevant=.5,sufficient=.5,consistent=.15,clear=.5,coverage=.25,follows=.5,coherent=.6)
@@ -456,7 +565,7 @@ def cert(m):
  z=(0. if abs(mu)<1e-9 else math.copysign(1e9,mu)) if se<1e-9 else mu/se
  return "valid" if z>1.64 else "invalid" if z<-1.64 else "ambiguous",mu
 def judge(g,text,runs):
- r,ct=g.r,g.ix.content;w=lambda t:r.idf(t)**1.2;q={t for t in g.ix.bpe.encode(" "+text) if ct[t]};near=runs[0][1];qw=sum(map(w,q))+1e-9
+ r,ct=g.r,g.ix.content;w=lambda t:r.idf(t)**1.2;q={t for t in g.ix.bpe.tok.encode(" "+text,update_freq=False) if ct[t]};near=runs[0][1];qw=sum(map(w,q))+1e-9
  covs=[sum(w(t) for t in q&set(r.iv[i]))/qw for i in near];ng=sum(c>=.5 for c in covs)
  src=set().union(*[set(r.rv[i]) for i in near[:5]]) if near else set();sets=[{t for t in x[2] if ct[t]} for x in runs]
  cons=float(np.mean([len(a&b)/(len(a|b)+1e-9) for a,b in combinations(sets,2)]));E,P=[],[]
@@ -470,7 +579,7 @@ def judge(g,text,runs):
  return dict(runs=runs,verdict=v,score=min(em,pm),best=int(np.argmax([min(a,b) for a,b in zip(E,P)])))
 def gated(g,text,sample,k,rounds,maxg,base):
  over,tries={},[]
- for _ in range(rounds+1 if maxg else 1):  # repair: tighter sampling + stronger retrieval pull each round
+ for _ in range(rounds+1 if maxg else 1):
   J=judge(g,text,[sample(**over) for _ in range(k)]);tries.append(J)
   if J["verdict"]=="REAL": break
   over=dict(bias=min(20,over.get("bias",base["bias"])+4),temperature=max(.2,over.get("temperature",base["temperature"])*.8),gamma=min(8,over.get("gamma",base["gamma"])+1))
@@ -485,9 +594,9 @@ def main():
  a=ap.parse_args()
  if a.load: ix=Index.load(a.load)
  else:
-  ps=load_pairs(a);text="".join(f"{U}{i}\n{A}{o}\n{END}\n" for i,o in ps);bpe=BPE.train(text,max(0,a.vocab-256-len(SPECIAL)));ids=bpe.encode(text);ix=Index(bpe,ids,ps,a.markov_order)
+  ps=load_pairs(a);text="".join(f"{U}{i}\n{A}{o}\n{END}\n" for i,o in ps);bpe=BPE.train(text,max(0,a.vocab-256-len(SPECIAL)));ids=bpe.tok.encode(text);ix=Index(bpe,ids,ps,a.markov_order)
   if a.save: ix.save(a.save)
-  print(f"{len(text):,} chars -> {len(ids):,} tokens ({len(text)/max(len(ids),1):.2f} chars/token), {len(ps):,} pairs, roundtrip={bpe.decode(ids)==text}")
+  print(f"{len(text):,} chars -> {len(ids):,} tokens ({len(text)/max(len(ids),1):.2f} chars/token), {len(ps):,} pairs, roundtrip={bpe.tok.decode(ids)==text}")
  g=Gen(ix,a.order);base=dict(n=a.n,temperature=a.temp,bias=a.bias,gamma=a.gamma,rep=a.rep,t_asym=a.t_asym);rc=dict(lo=a.min_roles,hi=a.max_roles,allr=a.all_roles)
  st=dict(base,gate=a.gate,maxg=a.gate and a.max_gate,tm=False,raw=a.raw_chat,meta=a.meta);rs=random.Random(a.seed);hist=[]
  def show(t):
@@ -530,4 +639,7 @@ def main():
    if st["raw"]: print(r[0])
    else: print(f"bot> {r[0]}\n[{v}]")
    hist=(hist+r[3]+r[2])[-a.ctx:] if a.ctx>0 else []
-if __name__=="__main__": main()
+   
+if __name__=="__main__":
+ main()
+ import sys; sys.stdout.flush(); sys.stderr.flush(); os._exit(0)
