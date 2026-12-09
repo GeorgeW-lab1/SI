@@ -1,33 +1,7 @@
 latest Superintelligence code.
 
+python bpe_vm.py train --vocab 3000 WizardLM_evol_instruct_V2_143k.jsonl
 
-arguments:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("dataset", nargs="*", help="optional local .json/.jsonl/.txt/.gz files or folders")
-    parser.add_argument("--hf", default="WizardLM/WizardLM_evol_instruct_V2_196k")
-    parser.add_argument("--split", default="train")
-    parser.add_argument("--max-examples", type=int, default=20000)
-    parser.add_argument("--save")
-    parser.add_argument("--load")
-    parser.add_argument("--ask", default="")
-    parser.add_argument("--template", default="", help="generate & populate a Markov-BPE paragraph template for a topic")
-    parser.add_argument("--export-dataset", default="", help="export populated paragraph template dataset (.jsonl)")
-    parser.add_argument("--templates-per-topic", type=int, default=3)
-    parser.add_argument("--max-topics", type=int, default=50)
-    parser.add_argument("--markov-order", type=int, default=4)
-    parser.add_argument("--chat", action="store_true")
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--vocab", type=int, default=4096)
-    parser.add_argument("--order", type=int, default=6)
-    parser.add_argument("--rep", type=float, default=1.15)
-    parser.add_argument("--obey", type=float, default=1.0)
-    parser.add_argument("--ctx", type=int, default=512)
-    parser.add_argument("--n", type=int, default=1200)
-    parser.add_argument("--temp", type=float, default=0.5)
-    parser.add_argument("--bias", type=float, default=6.0)
-    parser.add_argument("--gamma", type=float, default=1.5)
-    parser.add_argument("--gate", default=True, action="store_true")
-    parser.add_argument("--strict-gate", default=False, action="store_true")
-    parser.add_argument("--max-gate", default=True, action="store_true")
-    parser.add_argument("--gate-k", type=int, default=5)
-    parser.add_argument("--gate-rounds", type=int, default=3)
+python bpe_vm.py lm-train WizardLM_evol_instruct_V2_143k.jsonl --model model.json --out lm.npz
+
+python bpe_vm.py generate model.json lm.npz --prompt "Write a function" --max-new 1200
