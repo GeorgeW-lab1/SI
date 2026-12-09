@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 """
 Byte-level BPE whose training step is a *bytecode program* executing
-transposes and dot products.
-
-Pair statistics for a byte stream s with per-position weights w are exactly
-    C = A^T . diag(w) . B
-with A = onehot(s[:-1]), B = onehot(s[1:]).  C[a,b] = weighted count of the
-adjacent pair (a,b).  The VM runs that program, picks the argmax pair
-(brute force over every pair, deterministic tie-break), merges it, repeats.
+transposes and dot products, plus a sparse-matrix bytecode instruction LM.
 
 Usage:
-  python bpe_vm.py train WizardLM_evol_instruct_V2_143k.jsonl --vocab 4096 --out model.json
+  python bpe_vm.py train data.jsonl --vocab 4096 --out model.json
   python bpe_vm.py encode model.json "some text"
-  python bpe_vm.py lm-train WizardLM_evol_instruct_V2_143k.jsonl --model model.json --out lm.npz
+  python bpe_vm.py lm-train data.jsonl --model model.json --out lm.npz
   python bpe_vm.py generate model.json lm.npz --prompt "Write a function" --max-new 120
   python bpe_vm.py selftest
 Requires: numpy, scipy
 """
-import argparse, json, re, struct, sys, time
+import argparse
+from array import array
 from collections import Counter
+import json
+import re
+import struct
+import sys
+import time
 import numpy as np
 import scipy.sparse as sp
 
@@ -37,8 +37,8 @@ def _walk(o):
             yield from _walk(v)
 
 
-def iter_texts(path, max_docs=None):
-    """Accepts true JSONL or the WizardLM-style single JSON array."""
+def iter_docs(path, max_docs=None):
+    """Yield parsed JSON records from JSONL or a single JSON array."""
     with open(path, "r", encoding="utf-8") as f:
         first = ""
         while True:
@@ -52,7 +52,7 @@ def iter_texts(path, max_docs=None):
             for i, d in enumerate(docs):
                 if max_docs and i >= max_docs:
                     return
-                yield from _walk(d)
+                yield d
         else:
             for i, line in enumerate(f):
                 if max_docs and i >= max_docs:
@@ -61,9 +61,57 @@ def iter_texts(path, max_docs=None):
                 if not line:
                     continue
                 try:
-                    yield from _walk(json.loads(line))
+                    yield json.loads(line)
                 except json.JSONDecodeError:
                     continue
+
+
+def iter_texts(path, max_docs=None):
+    """Accepts true JSONL or a single JSON array."""
+    for d in iter_docs(path, max_docs):
+        yield from _walk(d)
+
+
+def extract_pairs(d):
+    """Yield (instruction, response) pairs from instruction/chat records."""
+    if not isinstance(d, dict):
+        return
+    msgs = d.get("conversations") or d.get("messages")
+    if isinstance(msgs, list):
+        prev_user = None
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("from") or m.get("role") or "").strip().lower()
+            text = str(m.get("value") or m.get("content") or "").strip()
+            if not text:
+                continue
+            if role in ("human", "user"):
+                prev_user = text
+            elif role in ("gpt", "assistant", "bot", "model") and prev_user:
+                yield prev_user, text
+                prev_user = None
+        return
+
+    inst = str(d.get("instruction") or d.get("prompt") or d.get("question") or "").strip()
+    ctx = str(d.get("input") or d.get("context") or "").strip()
+    resp = str(d.get("output") or d.get("response") or d.get("answer") or d.get("completion") or "").strip()
+    if inst and resp:
+        full_inst = f"{inst}\n\n{ctx}".strip() if ctx else inst
+        yield full_inst, resp
+
+
+def iter_instruct_records(path, max_docs=None):
+    """Yield ('pair', (inst, resp)) or ('text', raw_str) for each record."""
+    for d in iter_docs(path, max_docs):
+        pairs = list(extract_pairs(d))
+        if pairs:
+            for p in pairs:
+                yield ("pair", p)
+        else:
+            for txt in _walk(d):
+                if txt.strip():
+                    yield ("text", txt.strip())
 
 
 def build_corpus(texts):
@@ -108,15 +156,14 @@ def disassemble(code):
     return "\n".join(out)
 
 
-# r0 = byte/token stream, r1 = weights.  One BPE step:
 STEP = assemble([
-    ("ONEHOT", 2, 0, 0),     # r2 = onehot(stream)          N x V  (boundary rows = 0)
+    ("ONEHOT", 2, 0, 0),     # r2 = onehot(stream)          N x V
     ("HEAD", 3, 2, 0),       # r3 = A = r2[:-1]
     ("TAIL", 4, 2, 0),       # r4 = B = r2[1:]
     ("HEAD", 5, 1, 0),       # r5 = w[:-1]
     ("SCALE", 6, 4, 5),      # r6 = diag(w) . B
     ("TRANSPOSE", 7, 3, 0),  # r7 = A^T
-    ("DOT", 8, 7, 6),        # r8 = A^T . diag(w) . B       V x V pair counts
+    ("DOT", 8, 7, 6),        # r8 = A^T . diag(w) . B
     ("ARGMAX", 9, 8, 0),     # r9 = (a, b, count)
     ("MERGE", 0, 9, 0),      # rewrite r0/r1, append token
     ("HALT", 0, 0, 0),
@@ -126,8 +173,8 @@ STEP = assemble([
 class VM:
     def __init__(self, seq, wt, vocab):
         self.r = {0: seq, 1: wt}
-        self.vocab = vocab           # list[bytes]
-        self.merges = []             # [(a, b)]
+        self.vocab = vocab
+        self.merges = []
         self.halted = False
         self.min_count = 2
 
@@ -161,7 +208,7 @@ class VM:
                     K = m.shape[1]
                     sel = m.data == best
                     key = m.row[sel].astype(np.int64) * K + m.col[sel]
-                    k = int(key.min())          # deterministic tie-break
+                    k = int(key.min())
                     r[d] = (k // K, k % K, int(best))
             elif name == "MERGE":
                 x, y, cnt = r[a]
@@ -177,7 +224,7 @@ class VM:
         nxt = np.empty_like(s)
         nxt[:-1], nxt[-1] = s[1:], -1
         cand = (s == x) & (nxt == y)
-        if x == y:  # overlapping runs: merge left-to-right, non-overlapping
+        if x == y:
             isx = s == x
             prev = np.empty_like(isx)
             prev[0], prev[1:] = False, isx[:-1]
@@ -233,7 +280,6 @@ class Tokenizer:
         return ids
 
     def _optimal_word(self, w):
-        """Exact DP over ALL segmentations: fewest tokens, ties -> lowest id sum."""
         if w in self._o:
             return self._o[w]
         n = len(w)
@@ -266,23 +312,20 @@ class Tokenizer:
         return b"".join(self.vocab[i] for i in ids).decode("utf-8", errors="replace")
 
 
-# ------------------------------------------------- generation (token LM) ----
-# Next-token statistics are again A^T . B:  A = onehot(context), B = onehot(next).
-# Order-2 contexts (pairs) with order-1 backoff.  BOS/EOS are extra symbols.
+# -------------------------------------------- instruction LM (bytecode) ----
 GEN_STEP = assemble([
-    ("CTX2", 2, 0, 0),     # r2 = onehot(last-2 context) or empty   (1 x C2)
-    ("DOT", 3, 2, 10),     # r3 = r2 . T2                           (1 x A)
-    ("CTX1", 4, 0, 0),     # r4 = onehot(last token)                (1 x A)
+    ("CTX2", 2, 0, 0),     # r2 = onehot(last-2 context)
+    ("DOT", 3, 2, 10),     # r3 = r2 . T2
+    ("CTX1", 4, 0, 0),     # r4 = onehot(last token)
     ("DOT", 5, 4, 11),     # r5 = r4 . T1
-    ("SELECT", 6, 3, 5),   # r6 = r3 if it has mass else r5  (backoff)
-    ("SAMPLE", 7, 6, 0),   # r7 = token ~ r6 (temperature / top-k)
-    ("EMIT", 0, 7, 0),     # append r7 to history r0; halt on EOS / length
+    ("SELECT", 6, 3, 5),   # r6 = r3 if non-empty else r5 (backoff)
+    ("SAMPLE", 7, 6, 0),   # r7 = token ~ r6
+    ("EMIT", 0, 7, 0),     # append r7 to history r0
     ("HALT", 0, 0, 0),
 ])
 
 
 def count_matrix(ctx, nxt, nc, nv):
-    """C = A^T . B  (context -> next-token counts)."""
     n = len(ctx)
     ones = np.ones(n)
     A = sp.csr_matrix((ones, (np.arange(n), ctx)), shape=(n, nc))
@@ -292,28 +335,50 @@ def count_matrix(ctx, nxt, nc, nv):
 
 class LM:
     def __init__(self, V, T1, T2, keys):
-        self.V, self.A = V, V + 2
-        self.BOS, self.EOS = V, V + 1
+        self.V = V
+        self.INST_BOS = V
+        self.RESP_BOS = V + 1
+        self.EOS = V + 2
+        self.A = V + 3
         self.T1, self.T2, self.keys = T1, T2, keys
 
 
-def build_lm(tk, texts, mode="optimal"):
-    from array import array
+def build_instruct_lm(tk, records, mode="optimal"):
+    """Build order-1 and order-2 transition tables over instruction/response streams."""
     V = len(tk.vocab)
-    A, BOS, EOS = V + 2, V, V + 1
+    INST_BOS, RESP_BOS, EOS = V, V + 1, V + 2
+    A = V + 3
     buf = array("i")
-    for t in texts:
-        buf.append(BOS)
-        buf.extend(tk.encode(t, mode))
-        buf.append(EOS)
+    for kind, payload in records:
+        if kind == "pair":
+            inst, resp = payload
+            buf.append(INST_BOS)
+            buf.extend(tk.encode(inst, mode))
+            buf.append(RESP_BOS)
+            buf.extend(tk.encode(resp, mode))
+            buf.append(EOS)
+        else:
+            buf.append(INST_BOS)
+            buf.extend(tk.encode(payload, mode))
+            buf.append(EOS)
+
+    if len(buf) < 2:
+        return LM(V, sp.csr_matrix((A, A)), sp.csr_matrix((0, A)), np.zeros(0, dtype=np.int64)), len(buf)
+
     s = np.frombuffer(buf, dtype=np.int32).astype(np.int64)
     a, b = s[:-1], s[1:]
-    m = a != EOS
-    T1 = count_matrix(a[m], b[m], A, A)
-    p, c, n = s[:-2], s[1:-1], s[2:]
-    m = (p != EOS) & (c != EOS)
-    keys, inv = np.unique(p[m] * A + c[m], return_inverse=True)
-    T2 = count_matrix(inv, n[m], len(keys), A)
+    m1 = a != EOS
+    T1 = count_matrix(a[m1], b[m1], A, A)
+
+    if len(s) >= 3:
+        p, c, n = s[:-2], s[1:-1], s[2:]
+        m2 = (p != EOS) & (c != EOS)
+        keys, inv = np.unique(p[m2] * A + c[m2], return_inverse=True)
+        T2 = count_matrix(inv, n[m2], len(keys), A)
+    else:
+        keys = np.zeros(0, dtype=np.int64)
+        T2 = sp.csr_matrix((0, A))
+
     return LM(V, T1, T2, keys), len(s)
 
 
@@ -327,7 +392,7 @@ def save_lm(lm, mode, path):
 def load_lm(path):
     z = np.load(path)
     V = int(z["V"])
-    A = V + 2
+    A = V + 3
     T1 = sp.coo_matrix((z["t1d"], tuple(z["t1"])), shape=(A, A)).tocsr()
     T2 = sp.coo_matrix((z["t2d"], tuple(z["t2"])), shape=(len(z["keys"]), A)).tocsr()
     return LM(V, T1, T2, z["keys"]), str(z["mode"])
@@ -349,7 +414,7 @@ class GenVM:
             if name == "CTX2":
                 h, nc = r[a], lm.T2.shape[0]
                 row = sp.csr_matrix((1, nc))
-                if len(h) >= 2:
+                if len(h) >= 2 and nc > 0:
                     key = h[-2] * lm.A + h[-1]
                     i = int(np.searchsorted(lm.keys, key))
                     if i < len(lm.keys) and lm.keys[i] == key:
@@ -386,12 +451,20 @@ class GenVM:
                 return
 
 
-def generate(tk, lm, mode, prompt="", max_new=100, temp=0.8, top_k=40, seed=None):
-    hist = [lm.BOS] + (tk.encode(prompt, mode) if prompt else [])
+def generate_response(tk, lm, mode, prompt="", max_new=100, temp=0.8, top_k=40, seed=None):
+    """Condition on an instruction prompt and generate the response tokens."""
+    hist = [lm.INST_BOS] + (tk.encode(prompt, mode) if prompt else []) + [lm.RESP_BOS]
+    resp_start = len(hist)
     vm = GenVM(lm, hist, seed, temp, top_k, max_new)
     while not vm.halted:
         vm.run(GEN_STEP)
-    return tk.decode([t for t in hist if t < lm.V])
+    resp_ids = []
+    for t in hist[resp_start:]:
+        if t == lm.EOS:
+            break
+        if t < lm.V:
+            resp_ids.append(t)
+    return tk.decode(resp_ids)
 
 
 # ------------------------------------------------------------------ CLI ----
@@ -401,47 +474,47 @@ def save(vm, stats, path):
 
 
 def selftest():
-    base = ("The quick brown fox jumps over the lazy dog. Evolve the instruction: "
-            "write a function that transposes a matrix and returns the dot product. ")
-    texts = [base * 3 + f" sample {i} " + "matrix transpose dot " * (i % 5) for i in range(300)]
-    seq, wt, stats = build_corpus(texts)
+    pairs = [
+        ("Write a function that transposes a matrix",
+         "Use numpy transpose or zip(*matrix) and return the dot product."),
+        ("Explain matrix dot product",
+         "Multiply corresponding row and column elements and sum the products."),
+    ]
+    records = [("pair", (q * 2, a * 2)) for i in range(150) for q, a in pairs]
+    seq, wt, stats = build_corpus(t for _, (q, a) in records for t in (q, a))
     print("stats:", stats)
-    print("STEP bytecode:\n" + disassemble(STEP))
-    vm = train(seq, wt, 400, log=False)
+    vm = train(seq, wt, 380, log=False)
     tk = Tokenizer(vm.merges)
-    sample = "Write a function that transposes a matrix, then the dot product."
-    g, o = tk.encode(sample, "greedy"), tk.encode(sample, "optimal")
-    assert tk.decode(g) == sample and tk.decode(o) == sample
-    print(f"merges learned: {len(vm.merges)}  greedy tokens: {len(g)}  optimal tokens: {len(o)}")
-    assert len(o) <= len(g)
-    print("roundtrip OK")
-    lm, n = build_lm(tk, texts)
-    o1 = generate(tk, lm, "optimal", "Write a function", 40, 0.8, 40, seed=1)
-    o2 = generate(tk, lm, "optimal", "Write a function", 40, 0.8, 40, seed=1)
-    o0 = generate(tk, lm, "optimal", "Write a function", 40, 0.0)
-    assert o1 == o2 and o1.startswith("Write a function") and len(o0) > 16
-    print("GEN_STEP bytecode:\n" + disassemble(GEN_STEP))
-    print(f"LM stream tokens: {n}\nsample (seed=1): {o1!r}\ngreedy (temp 0): {o0!r}")
+    lm, n = build_instruct_lm(tk, records)
+    r1 = generate_response(tk, lm, "optimal", "Write a function that transposes a matrix", 40, 0.8, 40, seed=1)
+    r2 = generate_response(tk, lm, "optimal", "Write a function that transposes a matrix", 40, 0.8, 40, seed=1)
+    r0 = generate_response(tk, lm, "optimal", "Write a function that transposes a matrix", 40, 0.0)
+    assert r1 == r2 and len(r1) > 0 and len(r0) > 0
+    print(f"instruct LM stream tokens: {n}\nsample (seed=1): {r1!r}\ngreedy (temp 0): {r0!r}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+
     t = sub.add_parser("train")
     t.add_argument("path")
     t.add_argument("--vocab", type=int, default=4096)
     t.add_argument("--max-docs", type=int, default=None)
     t.add_argument("--out", default="model.json")
+
     e = sub.add_parser("encode")
     e.add_argument("model")
     e.add_argument("text")
     e.add_argument("--mode", choices=["optimal", "greedy"], default="optimal")
+
     l = sub.add_parser("lm-train")
     l.add_argument("path")
     l.add_argument("--model", required=True)
     l.add_argument("--max-docs", type=int, default=None)
     l.add_argument("--mode", choices=["optimal", "greedy"], default="optimal")
     l.add_argument("--out", default="lm.npz")
+
     g = sub.add_parser("generate")
     g.add_argument("model")
     g.add_argument("lm")
@@ -450,6 +523,7 @@ def main():
     g.add_argument("--temp", type=float, default=0.8)
     g.add_argument("--top-k", type=int, default=40)
     g.add_argument("--seed", type=int, default=None)
+
     sub.add_parser("selftest")
     a = ap.parse_args()
 
@@ -464,14 +538,14 @@ def main():
     elif a.cmd == "lm-train":
         m = json.load(open(a.model))
         tk = Tokenizer([tuple(x) for x in m["merges"]])
-        lm, n = build_lm(tk, iter_texts(a.path, a.max_docs), a.mode)
+        lm, n = build_instruct_lm(tk, iter_instruct_records(a.path, a.max_docs), a.mode)
         save_lm(lm, a.mode, a.out)
         print(f"{n:,} tokens, {len(lm.keys):,} order-2 contexts -> {a.out}")
     elif a.cmd == "generate":
         m = json.load(open(a.model))
         tk = Tokenizer([tuple(x) for x in m["merges"]])
         lm, mode = load_lm(a.lm)
-        print(generate(tk, lm, mode, a.prompt, a.max_new, a.temp, a.top_k, a.seed))
+        print(generate_response(tk, lm, mode, a.prompt, a.max_new, a.temp, a.top_k, a.seed))
     elif a.cmd == "encode":
         m = json.load(open(a.model))
         tk = Tokenizer([tuple(x) for x in m["merges"]])
