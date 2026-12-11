@@ -663,7 +663,7 @@ class Retriever:
     def _word(self, t):
         return self.bpe.tok_bytes[t].decode("utf-8", "ignore").strip()
 
-    def reason(self, prompt, k=25, max_steps=5, min_steps=10, seam=None):
+    def reason(self, prompt, k=25, max_steps=100, min_steps=10, seam=None):
         """Expand a grounded retrieval frontier; neural scores rank local byte continuity.
         Novelty is lexical, not a proof of semantic correctness.
         """
@@ -977,7 +977,7 @@ class Reassembler:
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
-                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=5, min_reason_steps=3, ordered=True, context_bytes=0):
+                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=100, min_reason_steps=10, ordered=True, context_bytes=0):
         rng = random.Random(seed)
         if reason:
             near, trace = self.retr.reason(prompt, docs, reason_steps, min_reason_steps, self.seam)
@@ -990,6 +990,8 @@ class Reassembler:
             sections, all_seams, context_meta = [], [], []
             for step, (doc, score) in enumerate(tqdm(near, desc="Generating ordered contexts", unit="context"), 1):
                 instruction, source = self.pairs[doc]
+                # Keep only the first response line (including CRLF support).
+                source = re.split(r"\r\n|\n|\r", source, maxsplit=1)[0]
                 limit = context_bytes or len(source.encode("utf-8"))
                 expected = self.bpe._head(source.encode("utf-8"), limit)
                 # Run the neural shredder independently for each retrieved page.
@@ -997,6 +999,7 @@ class Reassembler:
                     temperature, rng, ov_gain, topic_gain, k_best, min_bytes, [])
                 # A seam classifier cannot guarantee factual or grammatical fidelity.
                 # If it loses or rearranges bytes, rebuild the original ordered strips.
+                text = re.split(r"\r\n|\n|\r", text, maxsplit=1)[0].strip()
                 fallback = text != expected.decode("utf-8").strip()
                 if fallback:
                     strips = self.bpe.shred(expected.decode("utf-8"), self.width, 0, doc,
@@ -1008,11 +1011,11 @@ class Reassembler:
                         healed=self.bpe.merge_seam(pieces[i-1], pieces[i])[2], doc=doc)
                         for i in range(1, len(pieces))], healed_total=healed,
                         tokens_saved=saved, finished=True, roundtrip=True)
-                sections.append(f"[{step}] {instruction.strip()}\n{text}")
+                sections.append(f"[{step}] {text}")
                 all_seams.extend(info["seams"])
                 context_meta.append(dict(step=step, doc=doc, fallback=fallback,
                     truncated=len(expected) < len(source.encode("utf-8")), **info))
-            result = "\n\n".join(sections)
+            result = "\n".join(sections)
             ids = self.bpe.encode(result)
             return result, dict(seams=all_seams, docs=[d for d, _ in near],
                 finished=all(not c["truncated"] for c in context_meta),
@@ -1185,13 +1188,13 @@ def main():
     ap.add_argument("--docs", type=int, default=100, help="pages pulled into the pile per prompt")
     ap.add_argument("--no-reason", action="store_true",
                     help="skip step-by-step context acquisition; use one-shot top-k retrieval")
-    ap.add_argument("--reason-steps", type=int, default=5,
+    ap.add_argument("--reason-steps", type=int, default=7,
                     help="maximum recursive retrieval steps (also bounded by --docs)")
-    ap.add_argument("--min-reason-steps", type=int, default=3, help="minimum steps before convergence stopping, when grounded pages exist")
+    ap.add_argument("--min-reason-steps", type=int, default=5, help="minimum steps before convergence stopping, when grounded pages exist")
     ap.add_argument("--min-overlap", type=int, default=1)
     ap.add_argument("--temp", type=float, default=0.0001)
     ap.add_argument("--mixed-generation", action="store_true", help="restore old mixed-page generation")
-    ap.add_argument("--context-bytes", type=int, default=0, help="byte cap per ordered context; 0 = full response")
+    ap.add_argument("--context-bytes", type=int, default=0, help="byte cap per ordered context; 0 = full first line")
     ap.add_argument("--bytes", type=int, default=800, help="max reply size in mixed-generation mode")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--ask", default="")
