@@ -649,73 +649,11 @@ class Retriever:
             sc[self.ex[self.starts[t]:self.starts[t + 1]]] += self.idf[t] ** 1.2
         sc /= np.sqrt(self.lens + 4.0)
         k = min(k, self.N)
+        if k <= 0:
+            return []
         idx = np.argpartition(-sc, k - 1)[:k]
         idx = idx[np.argsort(-sc[idx])]
         return [(int(i), float(sc[i])) for i in idx if sc[i] > 0]
-
-
-    def _score(self, terms):
-        sc = np.zeros(self.N)
-        for t in terms:
-            sc[self.ex[self.starts[t]:self.starts[t + 1]]] += self.idf[t] ** 1.2
-        return sc / np.sqrt(self.lens + 4.0)
-
-    def _word(self, t):
-        return self.bpe.tok_bytes[t].decode("utf-8", "ignore").strip()
-
-    def reason(self, prompt, k=25, max_steps=100, min_steps=10, seam=None):
-        """Expand a grounded retrieval frontier; neural scores rank local byte continuity.
-        Novelty is lexical, not a proof of semantic correctness.
-        """
-        def terms(text):
-            return {t for t in self.bpe.encode(" " + text)
-                    if self.content[t] and self.idf[t] > 0.5}
-
-        root = terms(prompt)
-        if not root:
-            return [], ["step 0: no indexed informative prompt terms"]
-        budget = min(max_steps, k, self.N)
-        frontier, seen = set(root), set(root)
-        chosen, trace = [], ["step 0: " + ", ".join(self._word(t) for t in sorted(root))]
-        base = self._score(root)
-        previous = None
-        stale = 0
-        with tqdm(total=budget, desc="Recursive reasoning", unit="step") as progress:
-            for step in range(1, budget + 1):
-                expansion = self._score(frontier) if frontier else np.zeros(self.N)
-                scores = base + 0.6 * expansion
-                scores[chosen] = 0.0
-                eligible = np.flatnonzero(scores > 0)
-                if not len(eligible):
-                    trace.append("stop: no further grounded pages")
-                    break
-                candidates = sorted(eligible, key=lambda d: (-scores[d], int(d)))[:16]
-                if seam is not None and previous is not None:
-                    heads = [self.responses[d].encode("utf-8")[:128] for d in candidates]
-                    logits = seam.score_many(previous, heads)
-                    scale = max(float(scores[candidates[0]]), 1e-9)
-                    d = int(max(zip(candidates, logits), key=lambda x:
-                        scores[x[0]] / scale + 0.15 * math.tanh(x[1]))[0])
-                else:
-                    d = int(candidates[0])
-                new = terms(self.responses[d]) - seen
-                # Keep only the strongest new indexed terms to limit topic drift.
-                frontier = set(sorted(new, key=lambda t: (-self.idf[t], t))[:16])
-                seen.update(new)
-                chosen.append(d)
-                previous = self.responses[d].encode("utf-8")[-128:]
-                stale = stale + 1 if not frontier else 0
-                trace.append(f"step {step}: page {d} | relevance={scores[d]:.3f} | "
-                             f"new terms={len(new)} | frontier: " +
-                             (", ".join(self._word(t) for t in sorted(frontier)) or "none"))
-                progress.update(1)
-                progress.set_postfix(pages=len(chosen), novelty=len(new))
-                if step >= min_steps and stale >= 3:
-                    trace.append("stop: lexical novelty converged for three steps")
-                    break
-        if len(chosen) < min_steps:
-            trace.append(f"minimum not reached: {len(chosen)}/{min_steps}; grounded pages or budget exhausted")
-        return [(d, float(base[d] + 1e-6)) for d in chosen], trace
 
 
 # ============================================================ reassembly
@@ -977,58 +915,65 @@ class Reassembler:
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
-                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=100, min_reason_steps=10, ordered=True, context_bytes=0):
+                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, ordered=True, context_bytes=0):
         rng = random.Random(seed)
-        if reason:
-            near, trace = self.retr.reason(prompt, docs, reason_steps, min_reason_steps, self.seam)
-        else:
-            near, trace = self.retr.top(prompt, docs), []
+        near = self.retr.top(prompt, docs)
+        trace = []
         if not near:
             near = [(i, 1.0) for i in rng.sample(range(len(self.pairs)), min(docs, len(self.pairs)))]
-            trace.append("fallback: no grounded pages found, sampling pages at random")
         if ordered:
-            sections, all_seams, context_meta = [], [], []
-            for step, (doc, score) in enumerate(tqdm(near, desc="Generating ordered contexts", unit="context"), 1):
+            # Pool every latent line before generating anything.
+            candidates, probabilities = [], []
+            for doc, score in near:
                 instruction, source = self.pairs[doc]
-                # Keep only the first response line (including CRLF support).
-                source = re.split(r"\r\n|\n|\r", source, maxsplit=1)[0]
-                limit = context_bytes or len(source.encode("utf-8"))
-                expected = self.bpe._head(source.encode("utf-8"), limit)
-                # Run the neural shredder independently for each retrieved page.
-                text, info = self._assemble(instruction, [(doc, score)], limit,
-                    temperature, rng, ov_gain, topic_gain, k_best, min_bytes, [])
-                # A seam classifier cannot guarantee factual or grammatical fidelity.
-                # If it loses or rearranges bytes, rebuild the original ordered strips.
-                text = re.split(r"\r\n|\n|\r", text, maxsplit=1)[0].strip()
-                fallback = text != expected.decode("utf-8").strip()
-                if fallback:
-                    strips = self.bpe.shred(expected.decode("utf-8"), self.width, 0, doc,
-                                            self.min_width, self.max_width, self.seed)
-                    pieces = [strip.data for strip in strips]
-                    ids, healed, saved = self.bpe.heal_all(pieces)
-                    text = self.bpe.decode(ids).strip()
-                    info = dict(seams=[dict(kind="abut", score=0.0, overlap=0,
-                        healed=self.bpe.merge_seam(pieces[i-1], pieces[i])[2], doc=doc)
-                        for i in range(1, len(pieces))], healed_total=healed,
-                        tokens_saved=saved, finished=True, roundtrip=True)
-                sections.append(f"[{step}] {text}")
-                all_seams.extend(info["seams"])
-                context_meta.append(dict(step=step, doc=doc, fallback=fallback,
-                    truncated=len(expected) < len(source.encode("utf-8")), **info))
-            result = "\n".join(sections)
-            ids = self.bpe.encode(result)
-            return result, dict(seams=all_seams, docs=[d for d, _ in near],
-                finished=all(not c["truncated"] for c in context_meta),
-                roundtrip=self.bpe.decode(ids)==result, tokens=len(ids),
-                healed_total=sum(c["healed_total"] for c in context_meta),
-                tokens_saved=sum(c["tokens_saved"] for c in context_meta),
-                reasoning=trace, contexts=context_meta)
+                lines = re.split(r"\r\n|\n|\r", source)
+                previous = lines[0].strip() or instruction
+                for line in lines[1:]:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    data = line.encode("utf-8")
+                    head = self.bpe._head(data, self.seam.k)
+                    local = self.seam.score(previous.encode("utf-8"), head)
+                    query = self.seam.score(prompt.encode("utf-8"), head)
+                    probs = 1.0 / (1.0 + np.exp(-np.clip([local, query], -60, 60)))
+                    probabilities.append(float(np.mean(probs)))
+                    candidates.append((doc, line))
+                    previous = line
+            x = np.asarray(probabilities, dtype=np.float64)
+            selected = np.where(x > np.mean(x))[0] if x.size else np.array([], dtype=int)
+            combined_probs = np.zeros_like(x)
+            combined_probs[selected] = x[selected]
+            total = combined_probs.sum()
+            if total > 0:
+                combined_probs /= total
+            # One shared candidate pool; each latent line has its own strip ID.
+            # Preserve the global probability as a prior throughout assembly.
+            pile, priors = [], {}
+            for i in selected:
+                doc, line = candidates[i]
+                if context_bytes:
+                    line = self.bpe._head(line.encode("utf-8"), context_bytes).decode("utf-8")
+                if not line:
+                    continue
+                priors[int(i)] = float(combined_probs[i])
+                for phase in range(self.copies):
+                    pile.extend(self.bpe.shred(line, self.width, phase, int(i),
+                                               self.min_width, self.max_width, self.seed))
+            result, meta = self._assemble(prompt, list(priors.items()), max_bytes,
+                temperature, rng, ov_gain, topic_gain, k_best, min_bytes, trace,
+                pile=pile, priors=priors)
+            meta["latent_probabilities"] = combined_probs.tolist()
+            meta["selected_lines"] = selected.tolist()
+            meta["docs"] = list(dict.fromkeys(candidates[i][0] for i in meta["docs"]))
+            return result, meta
         return self._assemble(prompt, near, max_bytes, temperature, rng,
                               ov_gain, topic_gain, k_best, min_bytes, trace)
 
     def _assemble(self, prompt, near, max_bytes, temperature, rng,
-                  ov_gain, topic_gain, k_best, min_bytes, trace):
-        pile = self.pile_for([d for d, _ in near])
+                  ov_gain, topic_gain, k_best, min_bytes, trace, pile=None, priors=None):
+        if pile is None:
+            pile = self.pile_for([d for d, _ in near])
         lows = [s.data.lower() for s in pile]
         qwords = {w for w in re.findall(r"[a-z]{4,}", prompt.lower())}
         topic = [topic_gain * sum(w.encode() in lo for w in qwords) for lo in lows]
@@ -1036,22 +981,22 @@ class Reassembler:
         heads = [(j, s) for j, s in enumerate(pile) if s.left_margin]
         if not heads:
             return "", dict(seams=[], docs=[], finished=False, tokens=0,
-                            healed_total=0, tokens_saved=0, roundtrip=True, reasoning=trace)
+                            healed_total=0, tokens_saved=0, roundtrip=True)
         dscore = dict(near)
         top = max(dscore.values())
-        hw = [(dscore[s.doc] / top) ** 3 + 1e-6 for _, s in heads]
+        hw = [priors[s.doc] if priors is not None else (dscore[s.doc] / top) ** 3 + 1e-6 for _, s in heads]
         j0 = rng.choices([j for j, _ in heads], weights=hw, k=1)[0]
 
         asm = bytearray(self.bpe._head(pile[j0].data, max_bytes))
         pieces = [bytes(asm)]          # ordered strips (overlaps removed) for whole-page BPE healing
         used, seams, docs_used = {j0}, [], [pile[j0].doc]
-        finished = pile[j0].right_margin and len(asm) == len(pile[j0].data)
+        finished = priors is None and pile[j0].right_margin and len(asm) == len(pile[j0].data)
         while len(asm) < max_bytes and not finished:
             tail = self.bpe._tail(bytes(asm), max(self.max_width + 3, self.seam.k + 3))
             main, ends = [], []
             pending = []
             for j, s in enumerate(pile):
-                if j in used or s.left_margin:
+                if j in used or (s.left_margin and priors is None):
                     continue
                 if s.data in asm:
                     continue
@@ -1069,6 +1014,8 @@ class Reassembler:
             for (sc, j, o, kind), neural in zip(pending, neural_scores):
                 s = pile[j]
                 sc += neural + topic[j]
+                if priors is not None:
+                    sc += math.log(priors[s.doc])
                 (ends if s.right_margin and len(asm) < min_bytes else main).append((sc, j, o, kind))
             cands = main or ends
             if not cands:
@@ -1089,7 +1036,7 @@ class Reassembler:
                               phase=s.phase, strip_bytes=len(s.data)))
             if s.doc not in docs_used:
                 docs_used.append(s.doc)
-            finished = s.right_margin
+            finished = s.right_margin and priors is None
 
         # full stops are NOT recognised: the reply keeps every strip that was taped on,
         # even if the last one ends mid-sentence (no tear-off at the last sentence boundary)
@@ -1099,7 +1046,7 @@ class Reassembler:
         ids, n_healed, saved = self.bpe.heal_all(pieces)
         meta = dict(seams=seams, docs=docs_used, finished=finished,
                     roundtrip=self.bpe.decode(ids) == text,
-                    tokens=len(ids), healed_total=n_healed, tokens_saved=saved, reasoning=trace)
+                    tokens=len(ids), healed_total=n_healed, tokens_saved=saved)
         return text.strip(), meta
 
 
@@ -1108,12 +1055,11 @@ def describe(meta):
     ov = sum(x["kind"] == "overlap" for x in s)
     hl = sum(x["healed"] for x in s)
     mean = sum(x["score"] for x in s) / len(s) if s else 0.0
-    steps = "".join(f"  {line}\n" for line in meta.get("reasoning", []))
     contexts = meta.get("contexts")
     coverage = (f"[ordered contexts: {len(contexts)} | source-order repairs: "
                 f"{sum(c['fallback'] for c in contexts)} | truncated: "
                 f"{sum(c['truncated'] for c in contexts)}]\n") if contexts is not None else ""
-    return coverage + ((f"[reasoning]\n{steps}" if steps else "") + f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
+    return coverage + (f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
             f"{hl}/{len(s)} healed by BPE ({meta.get('tokens_saved', 0)} tokens merged away) | "
             f"tokens {meta.get('tokens', 0)} | pages spliced: {len(meta['docs'])} | mean seam {mean:+.1f} | "
             f"{'bottom margin reached' if meta['finished'] else 'torn off'}]")
@@ -1172,6 +1118,60 @@ def show_shred(bpe, text, width, n=6, min_width=8, max_width=48, seed=0, degrees
 
 
 # ============================================================ main
+# Directional relation probes: a small explicit, synthetic baseline, not causal discovery.
+RELATION_PROBES = [
+    ("hypernym", "A robin is a", "bird", "mineral"),
+    ("hypernym", "A salmon is a", "fish", "mammal"),
+    ("hypernym", "An oak is a", "tree", "reptile"),
+    ("hypernym", "A violin is a musical", "instrument", "planet"),
+    ("causal", "Heating ice causes", "melting", "freezing"),
+    ("causal", "Removing oxygen from a flame causes", "extinction", "growth"),
+    ("causal", "Cooling liquid water below freezing causes", "solidification", "boiling"),
+    ("causal", "Increasing friction generally causes more", "heat", "cooling"),
+]
+
+
+def relation_baseline(seam):
+    for kind in ("hypernym", "causal"):
+        wins = []
+        for label, a, good, bad in RELATION_PROBES:
+            if label != kind:
+                continue
+            g, b = seam.score_many(a.encode(), [(" " + good).encode(), (" " + bad).encode()])
+            wins.append(float(g > b) + 0.5 * float(g == b))
+        log(f"{kind} probe ranking: {np.mean(wins):.1%} | random baseline 50% | n={len(wins)}")
+
+
+def heldout_seams(seam, pairs, args):
+    rng = random.Random(args.seed or 0)
+    edges = []
+    for d, (_, text) in enumerate(pairs):
+        data = text.encode()
+        for i in seam.bpe.cut_points(data, args.width, 0, args.min_width, args.max_width, d)[1:-1]:
+            edges.append((data[max(0,i-seam.k):i], data[i:i+seam.k], d))
+    rng.shuffle(edges)
+    edges = edges[:args.neural_samples]
+    if len({d for _,_,d in edges}) < 2:
+        log("Held-out seam baseline unavailable: need seams from two test pages")
+        return
+    heads = defaultdict(list)
+    for _, b, d in edges:
+        heads[d].append(b)
+    ids = list(heads)
+    wins = []
+    for a,b,d in tqdm(edges, desc="Held-out seam baseline"):
+        other = rng.choice(ids)
+        while other == d:
+            other = rng.choice(ids)
+        neg = rng.choice(heads[other])
+        if neg == b:
+            continue
+        g,n = seam.score_many(a,[b,neg])
+        wins.append(float(g>n)+0.5*float(g==n))
+    if wins:
+        log(f"Held-out seam ranking: {np.mean(wins):.1%} | random 50% | n={len(wins)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dataset", nargs="*", help="local .json/.jsonl/.gz/.txt files or folders")
@@ -1186,16 +1186,11 @@ def main():
     ap.add_argument("--max-width", type=int, default=48)
     ap.add_argument("--copies", type=int, default=2, help="shredded copies with different cut phases")
     ap.add_argument("--docs", type=int, default=100, help="pages pulled into the pile per prompt")
-    ap.add_argument("--no-reason", action="store_true",
-                    help="skip step-by-step context acquisition; use one-shot top-k retrieval")
-    ap.add_argument("--reason-steps", type=int, default=7,
-                    help="maximum recursive retrieval steps (also bounded by --docs)")
-    ap.add_argument("--min-reason-steps", type=int, default=5, help="minimum steps before convergence stopping, when grounded pages exist")
     ap.add_argument("--min-overlap", type=int, default=1)
     ap.add_argument("--temp", type=float, default=0.0001)
     ap.add_argument("--mixed-generation", action="store_true", help="restore old mixed-page generation")
-    ap.add_argument("--context-bytes", type=int, default=0, help="byte cap per ordered context; 0 = full first line")
-    ap.add_argument("--bytes", type=int, default=800, help="max reply size in mixed-generation mode")
+    ap.add_argument("--context-bytes", type=int, default=0, help="byte cap per latent line; 0 = unlimited")
+    ap.add_argument("--bytes", type=int, default=800, help="max reply size in bytes")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--ask", default="")
     ap.add_argument("--chat", action="store_true")
@@ -1221,6 +1216,8 @@ def main():
                     help="fraction of pages held out as the test split (never seen by backward)")
     ap.add_argument("--train-split", type=float, default=0.9,
                     help="fraction of pages used for training, e.g. 0.9; overrides --val-frac (= 1 - train-split)")
+    ap.add_argument("--test-split", default="test", help="HF test split; use none for random holdout")
+    ap.add_argument("--evaluation-only", action="store_true", help="do not retrain on combined portions")
     args = ap.parse_args()
     if args.train_split is not None:
         args.val_frac = 1.0 - args.train_split
@@ -1250,26 +1247,37 @@ def main():
     if not pairs:
         raise SystemExit("no usable (instruction, response) pairs found")
 
+    pairs = list(dict.fromkeys(pairs))
     train, test = pairs, []
-    if args.shred_test:
-        idx = list(range(len(pairs)))
-        random.Random(args.seed or 0).shuffle(idx)
-        h = max(1, int(len(pairs) * args.holdout))
-        test = [pairs[i] for i in idx[:h]]
-        train = [pairs[i] for i in idx[h:]]
+    if args.hf and args.test_split != "none" and args.test_split != args.split:
+        from datasets import get_dataset_split_names
+        splits = get_dataset_split_names(args.hf)
+        if args.test_split in splits:
+            seen = set(train)
+            test = [p for p in dict.fromkeys(load_hf_pairs(args.hf, args.test_split, args.max_examples)) if p not in seen]
+    if not test:
+        if len(pairs) < 2 or not 0 < args.holdout < 1:
+            ap.error("Need at least two distinct pages and holdout in (0,1)")
+        shuffled = list(pairs)
+        random.Random(args.seed or 0).shuffle(shuffled)
+        h = min(len(pairs)-1, max(1, int(len(pairs)*args.holdout)))
+        test, train = shuffled[:h], shuffled[h:]
+    log(f"Outer split: train={len(train)} test={len(test)}")
 
-    if args.bpe_file and os.path.exists(args.bpe_file):
-        bpe = BPE.load(args.bpe_file)
-    else:
-        bpe = BPE.train("".join(f"{i}\n{o}\n" for i, o in train), max(0, args.vocab - 256))
-        if args.bpe_file:
-            bpe.save(args.bpe_file)
+    bpe = BPE.train("".join(f"{i}\n{o}\n" for i, o in train), max(0, args.vocab - 256))
+    if args.bpe_file and (args.evaluation_only or args.shred_test):
+        bpe.save(args.bpe_file)
     sample = train[0][1]
     log(f"{len(train):,} pages | BPE vocab {bpe.size} | "
         f"roundtrip={bpe.decode(bpe.encode(sample)) == sample}")
 
-    seam = NeuralSeam(bpe, [o for _, o in train], args)
-    log("seam model ready")
+    import copy
+    eval_args = copy.copy(args)
+    eval_args.neural_file = None
+    seam = NeuralSeam(bpe, [o for _, o in train], eval_args)
+    heldout_seams(seam, test, args)
+    relation_baseline(seam)
+    log("Pre-merge evaluation complete")
 
     if args.show_shred:
         show_shred(bpe, sample, args.width, min_width=args.min_width, max_width=args.max_width,
@@ -1280,17 +1288,27 @@ def main():
                        min_width=args.min_width, max_width=args.max_width)
         return
 
+    if not args.evaluation_only:
+        train = train + test
+        log(f"Final training on both portions: {len(train)} pages; no independent test remains")
+        bpe = BPE.train("".join(f"{i}\n{o}\n" for i,o in train), max(0,args.vocab-256))
+        final_args = copy.copy(args)
+        final_args.dof_correct = False  # all pages eligible for backward
+        seam = NeuralSeam(bpe, [o for _,o in train], final_args)
+        if args.bpe_file:
+            bpe.save(args.bpe_file)
+    elif args.neural_file:
+        torch.save({"state_dict": seam.model.state_dict(), "degrees": list(seam.degrees), "deg_mask": list(seam.deg_mask)}, args.neural_file)
     retr = Retriever(bpe, train)
     rea = Reassembler(bpe, train, seam, retr, args.width, args.copies, args.min_overlap,
                       args.min_width, args.max_width, args.seed or 0)
 
     def answer(q):
         text, meta = rea.generate(q, args.bytes, args.temp, args.seed, args.docs,
-                                  reason=not args.no_reason, reason_steps=args.reason_steps,
-                                  min_reason_steps=args.min_reason_steps, ordered=not args.mixed_generation,
+                                  ordered=not args.mixed_generation,
                                   context_bytes=args.context_bytes)
         print(text)
-        print(describe(meta))
+        # Probability metadata remains internal.
 
     if args.ask:
         answer(args.ask)
