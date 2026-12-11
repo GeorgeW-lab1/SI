@@ -151,9 +151,10 @@ def iter_local_pairs(paths):
 
 def load_hf_pairs(name, split, max_examples):
     from datasets import load_dataset
-    ds = load_dataset(name, split=split)
-    if max_examples and len(ds) > max_examples:
-        ds = ds.shuffle(seed=0).select(range(max_examples))
+    from itertools import islice
+    ds = load_dataset(name, split=split, streaming=True)
+    if max_examples:
+        ds = islice(ds, max_examples)
     return [pr for pr in (row_to_pair(r) for r in ds) if pr]
 
 
@@ -299,23 +300,26 @@ class BPE:
 
     # ================= shredder mechanics =================
     @staticmethod
-    def cut_points(data: bytes, width: int, phase: int = 0):
-        """Cut offsets for one shredded copy. Every cut is pushed forward to a character boundary."""
-        n = len(data)
-        pts = {0, n}
-        pos = phase if phase > 0 else width
-        while pos < n:
-            p = pos
-            while p < n and _is_cont(data[p]):
-                p += 1
-            pts.add(p)
-            pos += width
-        return sorted(pts)
+    def cut_points(data: bytes, width: int, phase: int = 0,
+                   min_width=None, max_width=None, seed=0):
+        lo = width if min_width is None else min_width
+        hi = width if max_width is None else max_width
+        if not 1 <= lo <= hi:
+            raise ValueError("Require 1 <= min_width <= max_width")
+        rng = random.Random(f"{seed}:{phase}")
+        pts, pos = [0], 0
+        while pos < len(data):
+            pos = min(len(data), pos + rng.randint(lo, hi))
+            while pos < len(data) and _is_cont(data[pos]):
+                pos += 1
+            pts.append(pos)
+        return pts
 
-    def shred(self, text, width, phase=0, doc=0):
-        """Cut a page into vertical strips. Tokens are NOT respected: a cut may fall inside a word."""
+    def shred(self, text, width, phase=0, doc=0,
+              min_width=None, max_width=None, seed=0):
         data = text.encode("utf-8")
-        pts = self.cut_points(data, max(1, width), phase % max(1, width))
+        pts = self.cut_points(data, width, phase, min_width, max_width,
+                              f"{seed}:{doc}")
         return [Strip(doc, a, b, data[a:b], a == 0, b == len(data), phase)
                 for a, b in zip(pts, pts[1:]) if b > a]
 
@@ -524,20 +528,18 @@ def solve_jigsaw(seam: SeamModel, pile):
 
 
 class Reassembler:
-    def __init__(self, bpe, pairs, seam, retr, width=32, copies=2, min_overlap=8):
+    def __init__(self, bpe, pairs, seam, retr, width=32, copies=2, min_overlap=8, min_width=8, max_width=48, seed=0):
         self.bpe, self.pairs, self.seam, self.retr = bpe, pairs, seam, retr
         self.width, self.copies, self.min_overlap = width, max(1, copies), min_overlap
+        self.min_width, self.max_width, self.seed = min_width, max_width, seed
 
     def pile_for(self, doc_ids):
         """The heap of strips on the floor: every shredded copy of the chosen pages."""
         pile = []
-        phases = sorted({round(c * self.width / self.copies) % self.width for c in range(self.copies)})
         for d in doc_ids:
-            for ph in phases:
-                for s in self.bpe.shred(self.pairs[d][1], self.width, ph, d):
-                    if s.left_margin and ph != 0:
-                        continue  # the short leading offcut of a phase-shifted copy
-                    pile.append(s)
+            for ph in range(self.copies):
+                pile.extend(self.bpe.shred(self.pairs[d][1], self.width, ph, d,
+                                          self.min_width, self.max_width, self.seed))
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
@@ -559,11 +561,11 @@ class Reassembler:
         hw = [(dscore[s.doc] / top) ** 3 + 1e-6 for _, s in heads]
         j0 = rng.choices([j for j, _ in heads], weights=hw, k=1)[0]
 
-        asm = bytearray(pile[j0].data)
+        asm = bytearray(self.bpe._head(pile[j0].data, max_bytes))
         used, seams, docs_used = {j0}, [], [pile[j0].doc]
-        finished = pile[j0].right_margin
+        finished = pile[j0].right_margin and len(asm) == len(pile[j0].data)
         while len(asm) < max_bytes and not finished:
-            tail = bytes(asm[-self.width:])
+            tail = self.bpe._tail(bytes(asm), max(self.max_width + 3, self.seam.k + 3))
             main, ends = [], []
             for j, s in enumerate(pile):
                 if j in used or s.left_margin:
@@ -577,6 +579,8 @@ class Reassembler:
                     sc, kind = ov_gain * o, "overlap"
                 else:
                     o, sc, kind = 0, self.seam.score(tail, s.data), "abut"
+                if len(asm) + len(s.data) - o > max_bytes:
+                    continue
                 sc += topic[j]
                 (ends if s.right_margin and len(asm) < min_bytes else main).append((sc, j, o, kind))
             cands = main or ends
@@ -591,7 +595,7 @@ class Reassembler:
             healed = kind == "abut" and self.bpe.heal_changed(tail, s.data)
             asm.extend(s.data[o:])
             used.add(j)
-            seams.append(dict(kind=kind, score=sc, overlap=o, healed=healed, doc=s.doc, phase=s.phase))
+            seams.append(dict(kind=kind, score=sc, overlap=o, healed=healed, doc=s.doc, phase=s.phase, strip_bytes=len(s.data)))
             if s.doc not in docs_used:
                 docs_used.append(s.doc)
             finished = s.right_margin
@@ -617,8 +621,8 @@ def describe(meta):
 
 
 # ============================================================ jigsaw self-test
-def jigsaw_trial(bpe, seam, text, width, rng):
-    strips = bpe.shred(text, width, 0)
+def jigsaw_trial(bpe, seam, text, width, rng, min_width=None, max_width=None):
+    strips = bpe.shred(text, width, 0, min_width=min_width, max_width=max_width, seed=rng.randrange(2**32))
     n = len(strips)
     if n < 4:
         return None
@@ -632,14 +636,15 @@ def jigsaw_trial(bpe, seam, text, width, rng):
     return adj, rebuilt == list(range(n)), healed, n
 
 
-def run_shred_test(bpe, seam, train, test, widths, seed=0, max_pages=40):
+def run_shred_test(bpe, seam, train, test, widths, seed=0, max_pages=40, min_width=None, max_width=None):
     print(f"\nJigsaw test: shuffle each page's strips, rebuild by greedy edge matching.")
     print(f"'held-out' pages were never seen by the seam model or the BPE; 'seen' pages were.\n")
+    print(f"Target strip range: {min_width}-{max_width} bytes")
     print(f"{'set':<9}{'width':>6}{'pages':>7}{'strips/pg':>11}{'adjacency':>11}{'exact':>8}{'chance':>8}{'healed seams':>14}")
     rng = random.Random(seed)
     for label, pages in (("held-out", test), ("seen", rng.sample(train, min(len(test), len(train))))):
         for w in widths:
-            res = [jigsaw_trial(bpe, seam, o, w, rng) for _, o in pages[:max_pages]]
+            res = [jigsaw_trial(bpe, seam, o, w, rng, min_width, max_width) for _, o in pages[:max_pages]]
             res = [r for r in res if r]
             if not res:
                 continue
@@ -651,12 +656,12 @@ def run_shred_test(bpe, seam, train, test, widths, seed=0, max_pages=40):
     print("healed seams = share of true seams where re-tokenising the glued edge differs from the cut tokens.")
 
 
-def show_shred(bpe, text, width, n=6):
-    print(f"\nShredding the first {n} strips of a page (width {width} bytes); cut tokens stay broken:")
-    for s in bpe.shred(text, width)[:n]:
+def show_shred(bpe, text, width, n=6, min_width=8, max_width=48, seed=0):
+    print(f"\nShredding the first {n} strips of a page (target {min_width}-{max_width} bytes); cut tokens stay broken:")
+    for s in bpe.shred(text, width, min_width=min_width, max_width=max_width, seed=seed)[:n]:
         toks = [bpe.tok_bytes[t].decode("utf-8", "replace") for t in bpe.encode_strip(s.data)]
         tag = "top" if s.left_margin else "   "
-        print(f"  {tag} [{s.start:4d}:{s.end:4d}] {s.data.decode('utf-8', 'replace')!r:<40} {toks}")
+        print(f"  {tag} [{s.start:4d}:{s.end:4d}] {len(s.data):3d} B {s.data.decode('utf-8', 'replace')!r:<40} {toks}")
     print()
 
 
@@ -671,6 +676,8 @@ def main():
     ap.add_argument("--vocab", type=int, default=8192)
     ap.add_argument("--bpe-file", help="load merges from here if it exists, otherwise train and save here")
     ap.add_argument("--width", type=int, default=17, help="strip width in bytes")
+    ap.add_argument("--min-width", type=int, default=8)
+    ap.add_argument("--max-width", type=int, default=48)
     ap.add_argument("--copies", type=int, default=2, help="shredded copies with different cut phases")
     ap.add_argument("--docs", type=int, default=25, help="pages pulled into the pile per prompt")
     ap.add_argument("--min-overlap", type=int, default=8)
@@ -684,6 +691,8 @@ def main():
     ap.add_argument("--holdout", type=float, default=0.25)
     ap.add_argument("--test-widths", type=int, nargs="*", default=[16, 32, 64])
     args = ap.parse_args()
+    if not 1 <= args.min_width <= args.max_width or args.bytes < 1:
+        ap.error("Require 1 <= min-width <= max-width and positive --bytes")
 
     if args.demo:
         pairs = list(DEMO_ROWS)
@@ -721,14 +730,14 @@ def main():
     log("seam model ready")
 
     if args.show_shred:
-        show_shred(bpe, sample, args.width)
+        show_shred(bpe, sample, args.width, min_width=args.min_width, max_width=args.max_width, seed=args.seed or 0)
 
     if args.shred_test:
-        run_shred_test(bpe, seam, train, test, args.test_widths, args.seed or 0)
+        run_shred_test(bpe, seam, train, test, [args.width], args.seed or 0, min_width=args.min_width, max_width=args.max_width)
         return
 
     retr = Retriever(bpe, train)
-    rea = Reassembler(bpe, train, seam, retr, args.width, args.copies, args.min_overlap)
+    rea = Reassembler(bpe, train, seam, retr, args.width, args.copies, args.min_overlap, args.min_width, args.max_width, args.seed or 0)
 
     def answer(q):
         text, meta = rea.generate(q, args.bytes, args.temp, args.seed, args.docs)
@@ -738,7 +747,7 @@ def main():
     if args.ask:
         answer(args.ask)
     if args.chat:
-        print("\nCommands: /width N /copies N /docs N /temp X /bytes N /quit")
+        print("\nCommands: /width N /range MIN MAX /copies N /docs N /temp X /bytes N /quit")
         while True:
             try:
                 q = input("\nyou> ").strip()
@@ -752,7 +761,13 @@ def main():
                     break
                 try:
                     if cmd == "width":
-                        rea.width = max(4, int(arg))
+                        rea.width = max(1, int(arg))
+                        rea.min_width = rea.max_width = rea.width
+                    elif cmd == "range":
+                        lo, hi = map(int, arg.split())
+                        if not 1 <= lo <= hi:
+                            raise ValueError("invalid range")
+                        rea.min_width, rea.max_width = lo, hi
                     elif cmd == "copies":
                         rea.copies = max(1, int(arg))
                     elif cmd == "docs":
