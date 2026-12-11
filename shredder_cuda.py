@@ -787,7 +787,7 @@ def main():
     ap.add_argument("--shred-test", action="store_true")
     ap.add_argument("--holdout", type=float, default=0.25)
     ap.add_argument("--test-widths", type=int, nargs="*", default=[16, 32, 64])
-    ap.add_argument("--epochs", type=int, default=15)
+    ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--neural-samples", type=int, default=100000)
     ap.add_argument("--device", choices=["auto","cpu","cuda"], default="auto")
