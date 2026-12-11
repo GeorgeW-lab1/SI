@@ -1413,26 +1413,7 @@ def gated_respond(gen_engine, text, sample_fn, k=5, strict=False, max_gate=False
         trail=trail,
         extractive=bool(final.get("extractive")),
     )
-    print(f"\n[gate] {v}")
-    if max_gate:
-        for t in trail:
-            print(f"[gate]   {t}")
-    print(
-        f"[gate] evidence    {final['es']:<9} margin {final['em']:+.3f} +/- {final['ese']:.3f}  "
-        f"confidence {final['ec']:.2f}  weakest: {rep['weakest_evidence']}"
-    )
-    print(
-        f"[gate] proposition {final['ps']:<9} margin {final['pm']:+.3f} +/- {final['pse']:.3f}  "
-        f"confidence {final['pc']:.2f}  weakest: {rep['weakest_proposition']}"
-    )
-    print(f"[gate] checkable sources (training example ids): {rep['sources']}")
-    if rep["extractive"]:
-        print(f"[gate] note: verbatim quote of training example #{final['extract_id']}")
-    if strict and v != "REAL":
-        out = (
-            "[withheld: reply not certified as REAL under validity gate. "
-            "Add specific keywords or rephrase so training evidence matches.]"
-        )
+    
     return out, near, gen_vids, pids, rep
 
 
