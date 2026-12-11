@@ -630,6 +630,7 @@ class Retriever:
         self.lens = lens
         self.doc_toks = [set(u.tolist()) for u in toks]
         self.ins = [ins for ins, _ in pairs]
+        self.responses = [out for _, out in pairs]
         if toks:
             T, E = np.concatenate(toks), np.concatenate(exs)
             order = np.argsort(T, kind="stable")
@@ -662,46 +663,59 @@ class Retriever:
     def _word(self, t):
         return self.bpe.tok_bytes[t].decode("utf-8", "ignore").strip()
 
-    def reason(self, prompt, k=5, max_steps=None):
-        """Acquire context step by step (greedy weighted set cover with an explicit trace):
-          0. extract the prompt's informative terms (content tokens, ranked by idf);
-          1. pick the page that explains the most idf-weight of the terms still UNCOVERED;
-          2. mark the terms that page covers, then re-score the remainder only;
-          3. repeat until every term is covered, nothing new can be found, or the step budget is spent;
-          4. top up with the best full-query pages so the pile has margin to work with.
-        Returns ([(page, score)], trace lines).  Scores are full-query scores so they stay comparable."""
-        q = sorted({t for t in self.bpe.encode(" " + prompt) if self.content[t] and self.idf[t] > 0.5},
-                   key=lambda t: -self.idf[t])
-        if not q:
-            return [], ["step 0: the prompt has no informative terms, so there is nothing to reason from"]
-        trace = ["step 0: key terms (rarest first): " + ", ".join(self._word(t) for t in q)]
-        uncovered, chosen = set(q), []
-        for step in range(1, (max_steps or k) + 1):
-            if not uncovered:
-                break
-            sc = self._score(uncovered)
-            for d in chosen:
-                sc[d] = 0.0
-            d = int(sc.argmax())
-            if sc[d] <= 0:
-                trace.append(f"step {step}: no page mentions {', '.join(self._word(t) for t in sorted(uncovered))}; "
-                             "stopping (cannot be grounded)")
-                break
-            newly = uncovered & self.doc_toks[d]
-            uncovered -= newly
-            chosen.append(d)
-            snippet = self.ins[d].strip().replace("\n", " ")[:60]
-            left = ", ".join(self._word(t) for t in sorted(uncovered)) or "nothing"
-            trace.append(f"step {step}: page {d} ('{snippet}') covers "
-                         f"{', '.join(self._word(t) for t in sorted(newly))}; still missing: {left}")
-        full = self._score(q)
-        if len(chosen) < k:
-            extra = [i for i in np.argsort(-full)[:k + len(chosen)] if int(i) not in chosen and full[i] > 0]
-            extra = [int(i) for i in extra[:k - len(chosen)]]
-            if extra:
-                trace.append(f"final: adding {len(extra)} best-matching page(s) for margin: {extra}")
-                chosen += extra
-        return [(d, float(full[d])) for d in chosen if full[d] > 0], trace
+    def reason(self, prompt, k=25, max_steps=100, min_steps=10, seam=None):
+        """Expand a grounded retrieval frontier; neural scores rank local byte continuity.
+        Novelty is lexical, not a proof of semantic correctness.
+        """
+        def terms(text):
+            return {t for t in self.bpe.encode(" " + text)
+                    if self.content[t] and self.idf[t] > 0.5}
+
+        root = terms(prompt)
+        if not root:
+            return [], ["step 0: no indexed informative prompt terms"]
+        budget = min(max_steps, k, self.N)
+        frontier, seen = set(root), set(root)
+        chosen, trace = [], ["step 0: " + ", ".join(self._word(t) for t in sorted(root))]
+        base = self._score(root)
+        previous = None
+        stale = 0
+        with tqdm(total=budget, desc="Recursive reasoning", unit="step") as progress:
+            for step in range(1, budget + 1):
+                expansion = self._score(frontier) if frontier else np.zeros(self.N)
+                scores = base + 0.6 * expansion
+                scores[chosen] = 0.0
+                eligible = np.flatnonzero(scores > 0)
+                if not len(eligible):
+                    trace.append("stop: no further grounded pages")
+                    break
+                candidates = sorted(eligible, key=lambda d: (-scores[d], int(d)))[:16]
+                if seam is not None and previous is not None:
+                    heads = [self.responses[d].encode("utf-8")[:128] for d in candidates]
+                    logits = seam.score_many(previous, heads)
+                    scale = max(float(scores[candidates[0]]), 1e-9)
+                    d = int(max(zip(candidates, logits), key=lambda x:
+                        scores[x[0]] / scale + 0.15 * math.tanh(x[1]))[0])
+                else:
+                    d = int(candidates[0])
+                new = terms(self.responses[d]) - seen
+                # Keep only the strongest new indexed terms to limit topic drift.
+                frontier = set(sorted(new, key=lambda t: (-self.idf[t], t))[:16])
+                seen.update(new)
+                chosen.append(d)
+                previous = self.responses[d].encode("utf-8")[-128:]
+                stale = stale + 1 if not frontier else 0
+                trace.append(f"step {step}: page {d} | relevance={scores[d]:.3f} | "
+                             f"new terms={len(new)} | frontier: " +
+                             (", ".join(self._word(t) for t in sorted(frontier)) or "none"))
+                progress.update(1)
+                progress.set_postfix(pages=len(chosen), novelty=len(new))
+                if step >= min_steps and stale >= 3:
+                    trace.append("stop: lexical novelty converged for three steps")
+                    break
+        if len(chosen) < min_steps:
+            trace.append(f"minimum not reached: {len(chosen)}/{min_steps}; grounded pages or budget exhausted")
+        return [(d, float(base[d] + 1e-6)) for d in chosen], trace
 
 
 # ============================================================ reassembly
@@ -963,15 +977,54 @@ class Reassembler:
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
-                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=None):
+                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=5, min_reason_steps=10, ordered=True, context_bytes=0):
         rng = random.Random(seed)
         if reason:
-            near, trace = self.retr.reason(prompt, docs, reason_steps)
+            near, trace = self.retr.reason(prompt, docs, reason_steps, min_reason_steps, self.seam)
         else:
             near, trace = self.retr.top(prompt, docs), []
         if not near:
             near = [(i, 1.0) for i in rng.sample(range(len(self.pairs)), min(docs, len(self.pairs)))]
             trace.append("fallback: no grounded pages found, sampling pages at random")
+        if ordered:
+            sections, all_seams, context_meta = [], [], []
+            for step, (doc, score) in enumerate(tqdm(near, desc="Generating ordered contexts", unit="context"), 1):
+                instruction, source = self.pairs[doc]
+                limit = context_bytes or len(source.encode("utf-8"))
+                expected = self.bpe._head(source.encode("utf-8"), limit)
+                # Run the neural shredder independently for each retrieved page.
+                text, info = self._assemble(instruction, [(doc, score)], limit,
+                    temperature, rng, ov_gain, topic_gain, k_best, min_bytes, [])
+                # A seam classifier cannot guarantee factual or grammatical fidelity.
+                # If it loses or rearranges bytes, rebuild the original ordered strips.
+                fallback = text != expected.decode("utf-8").strip()
+                if fallback:
+                    strips = self.bpe.shred(expected.decode("utf-8"), self.width, 0, doc,
+                                            self.min_width, self.max_width, self.seed)
+                    pieces = [strip.data for strip in strips]
+                    ids, healed, saved = self.bpe.heal_all(pieces)
+                    text = self.bpe.decode(ids).strip()
+                    info = dict(seams=[dict(kind="abut", score=0.0, overlap=0,
+                        healed=self.bpe.merge_seam(pieces[i-1], pieces[i])[2], doc=doc)
+                        for i in range(1, len(pieces))], healed_total=healed,
+                        tokens_saved=saved, finished=True, roundtrip=True)
+                sections.append(f"[{step}] {instruction.strip()}\n{text}")
+                all_seams.extend(info["seams"])
+                context_meta.append(dict(step=step, doc=doc, fallback=fallback,
+                    truncated=len(expected) < len(source.encode("utf-8")), **info))
+            result = "\n\n".join(sections)
+            ids = self.bpe.encode(result)
+            return result, dict(seams=all_seams, docs=[d for d, _ in near],
+                finished=all(not c["truncated"] for c in context_meta),
+                roundtrip=self.bpe.decode(ids)==result, tokens=len(ids),
+                healed_total=sum(c["healed_total"] for c in context_meta),
+                tokens_saved=sum(c["tokens_saved"] for c in context_meta),
+                reasoning=trace, contexts=context_meta)
+        return self._assemble(prompt, near, max_bytes, temperature, rng,
+                              ov_gain, topic_gain, k_best, min_bytes, trace)
+
+    def _assemble(self, prompt, near, max_bytes, temperature, rng,
+                  ov_gain, topic_gain, k_best, min_bytes, trace):
         pile = self.pile_for([d for d, _ in near])
         lows = [s.data.lower() for s in pile]
         qwords = {w for w in re.findall(r"[a-z]{4,}", prompt.lower())}
@@ -1053,7 +1106,11 @@ def describe(meta):
     hl = sum(x["healed"] for x in s)
     mean = sum(x["score"] for x in s) / len(s) if s else 0.0
     steps = "".join(f"  {line}\n" for line in meta.get("reasoning", []))
-    return ((f"[reasoning]\n{steps}" if steps else "") + f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
+    contexts = meta.get("contexts")
+    coverage = (f"[ordered contexts: {len(contexts)} | source-order repairs: "
+                f"{sum(c['fallback'] for c in contexts)} | truncated: "
+                f"{sum(c['truncated'] for c in contexts)}]\n") if contexts is not None else ""
+    return coverage + ((f"[reasoning]\n{steps}" if steps else "") + f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
             f"{hl}/{len(s)} healed by BPE ({meta.get('tokens_saved', 0)} tokens merged away) | "
             f"tokens {meta.get('tokens', 0)} | pages spliced: {len(meta['docs'])} | mean seam {mean:+.1f} | "
             f"{'bottom margin reached' if meta['finished'] else 'torn off'}]")
@@ -1125,14 +1182,17 @@ def main():
     ap.add_argument("--min-width", type=int, default=8)
     ap.add_argument("--max-width", type=int, default=48)
     ap.add_argument("--copies", type=int, default=2, help="shredded copies with different cut phases")
-    ap.add_argument("--docs", type=int, default=25, help="pages pulled into the pile per prompt")
+    ap.add_argument("--docs", type=int, default=100, help="pages pulled into the pile per prompt")
     ap.add_argument("--no-reason", action="store_true",
                     help="skip step-by-step context acquisition; use one-shot top-k retrieval")
-    ap.add_argument("--reason-steps", type=int, default=17,
-                    help="max reasoning steps (default: --docs)")
+    ap.add_argument("--reason-steps", type=int, default=100,
+                    help="maximum recursive retrieval steps (also bounded by --docs)")
+    ap.add_argument("--min-reason-steps", type=int, default=10, help="minimum steps before convergence stopping, when grounded pages exist")
     ap.add_argument("--min-overlap", type=int, default=1)
     ap.add_argument("--temp", type=float, default=0.0001)
-    ap.add_argument("--bytes", type=int, default=800, help="max reply size in bytes")
+    ap.add_argument("--mixed-generation", action="store_true", help="restore old mixed-page generation")
+    ap.add_argument("--context-bytes", type=int, default=0, help="byte cap per ordered context; 0 = full response")
+    ap.add_argument("--bytes", type=int, default=800, help="max reply size in mixed-generation mode")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--ask", default="")
     ap.add_argument("--chat", action="store_true")
@@ -1140,7 +1200,7 @@ def main():
     ap.add_argument("--shred-test", action="store_true")
     ap.add_argument("--holdout", type=float, default=0.25)
     ap.add_argument("--test-widths", type=int, nargs="*", default=[16, 32, 64])
-    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--neural-samples", type=int, default=100000)
     ap.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -1153,8 +1213,8 @@ def main():
     ap.add_argument("--dof-alpha", type=float, default=0.05, help="family-wise error rate (Holm) for pruning")
     ap.add_argument("--dof-margin", type=float, default=1e-3,
                     help="a degree must lower val loss by at least this many nats to count as useful")
-    ap.add_argument("--dof-warmup", type=int, default=2, help="first epoch at which pruning is allowed")
-    ap.add_argument("--val-frac", type=float, default=0.1,
+    ap.add_argument("--dof-warmup", type=int, default=0, help="first epoch at which pruning is allowed")
+    ap.add_argument("--val-frac", type=float, default=0.9,
                     help="fraction of pages held out as the test split (never seen by backward)")
     ap.add_argument("--train-split", type=float, default=0.9,
                     help="fraction of pages used for training, e.g. 0.9; overrides --val-frac (= 1 - train-split)")
@@ -1170,7 +1230,7 @@ def main():
     if min(args.epochs, args.batch_size, args.neural_samples, args.min_overlap) < 1:
         ap.error("training parameters must be positive")
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    if not 1 <= args.min_width <= args.max_width or args.bytes < 1:
+    if not 1 <= args.min_width <= args.max_width or args.bytes < 1 or args.context_bytes < 0:
         ap.error("Require 1 <= min-width <= max-width and positive --bytes")
 
     if args.demo:
@@ -1223,7 +1283,9 @@ def main():
 
     def answer(q):
         text, meta = rea.generate(q, args.bytes, args.temp, args.seed, args.docs,
-                                  reason=not args.no_reason, reason_steps=args.reason_steps)
+                                  reason=not args.no_reason, reason_steps=args.reason_steps,
+                                  min_reason_steps=args.min_reason_steps, ordered=not args.mixed_generation,
+                                  context_bytes=args.context_bytes)
         print(text)
         print(describe(meta))
 
