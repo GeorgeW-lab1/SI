@@ -663,7 +663,7 @@ class Retriever:
     def _word(self, t):
         return self.bpe.tok_bytes[t].decode("utf-8", "ignore").strip()
 
-    def reason(self, prompt, k=25, max_steps=100, min_steps=10, seam=None):
+    def reason(self, prompt, k=25, max_steps=5, min_steps=10, seam=None):
         """Expand a grounded retrieval frontier; neural scores rank local byte continuity.
         Novelty is lexical, not a proof of semantic correctness.
         """
@@ -977,7 +977,7 @@ class Reassembler:
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
-                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=5, min_reason_steps=10, ordered=True, context_bytes=0):
+                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=5, min_reason_steps=3, ordered=True, context_bytes=0):
         rng = random.Random(seed)
         if reason:
             near, trace = self.retr.reason(prompt, docs, reason_steps, min_reason_steps, self.seam)
@@ -1185,9 +1185,9 @@ def main():
     ap.add_argument("--docs", type=int, default=100, help="pages pulled into the pile per prompt")
     ap.add_argument("--no-reason", action="store_true",
                     help="skip step-by-step context acquisition; use one-shot top-k retrieval")
-    ap.add_argument("--reason-steps", type=int, default=100,
+    ap.add_argument("--reason-steps", type=int, default=5,
                     help="maximum recursive retrieval steps (also bounded by --docs)")
-    ap.add_argument("--min-reason-steps", type=int, default=10, help="minimum steps before convergence stopping, when grounded pages exist")
+    ap.add_argument("--min-reason-steps", type=int, default=3, help="minimum steps before convergence stopping, when grounded pages exist")
     ap.add_argument("--min-overlap", type=int, default=1)
     ap.add_argument("--temp", type=float, default=0.0001)
     ap.add_argument("--mixed-generation", action="store_true", help="restore old mixed-page generation")
