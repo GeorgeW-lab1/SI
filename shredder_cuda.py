@@ -975,17 +975,12 @@ class Reassembler:
                 docs_used.append(s.doc)
             finished = s.right_margin
 
-        full = bytes(asm).decode("utf-8", "replace")
-        text = full
-        if not finished:  # page ran out of room: tear off at the last full sentence
-            cut = max((m.end() for m in re.finditer(r"[.!?](?=\s|$)", text)), default=0)
-            if cut > 0.5 * len(text):
-                text = text[:cut]
+        # full stops are NOT recognised: the reply keeps every strip that was taped on,
+        # even if the last one ends mid-sentence (no tear-off at the last sentence boundary)
+        text = bytes(asm).decode("utf-8", "replace")
 
         # whole page re-tokenised as one stream: every seam healed by the BPE
         ids, n_healed, saved = self.bpe.heal_all(pieces)
-        if text != full:  # torn off: token stream must match the trimmed text
-            ids = self.bpe.encode(text)
         meta = dict(seams=seams, docs=docs_used, finished=finished,
                     roundtrip=self.bpe.decode(ids) == text,
                     tokens=len(ids), healed_total=n_healed, tokens_saved=saved)
@@ -1088,7 +1083,7 @@ def main():
     ap.add_argument("--neural-file", help="save trained neural weights")
     ap.add_argument("--degrees", type=int, nargs="*", default=list(DEFAULT_DEGREES),
                     help="merge depths for the token-division features (full BPE is always added)")
-    ap.add_argument("--dof-correct", action="store_true",
+    ap.add_argument("--dof-correct", default=True, action="store_true",
                     help="during training, test each division degree on held-out pages and prune the useless ones")
     ap.add_argument("--dof-alpha", type=float, default=0.05, help="family-wise error rate (Holm) for pruning")
     ap.add_argument("--dof-margin", type=float, default=1e-3,
