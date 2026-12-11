@@ -761,7 +761,9 @@ class NeuralSeam:
                         break
             self.val = (torch.tensor(vrows, dtype=torch.long, device=self.device),
                         torch.tensor(vy, device=self.device), np.asarray(vcl))
-            log(f"DOF correction on: {len(val_edges):,} validation seams from {n_val} held-out pages "
+            log(f"Split by page: train {len(pages) - n_val} / test {n_val} ({1 - n_val / len(pages):.0%} / "
+                f"{n_val / len(pages):.0%}); test is forward-only (no_grad, eval mode), never backpropagated. "
+                f"DOF correction on: {len(val_edges):,} test seams from {n_val} held-out pages "
                 f"-> inference uses df = pages - 1, not seams - 1")
         optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.001)
         loss_fn = nn.BCEWithLogitsLoss()
@@ -820,6 +822,7 @@ class NeuralSeam:
         out_l, out_c = [], []
         for i in range(0, len(x), 2048):
             logits = self.model(x[i:i + 2048]).float()
+            assert not logits.requires_grad, "test split must never enter the autograd graph"
             out_l.append(nn.functional.binary_cross_entropy_with_logits(logits, y[i:i + 2048], reduction="none"))
             out_c.append(((logits > 0) == (y[i:i + 2048] > 0.5)).float())
         self.model.train()
@@ -1083,14 +1086,19 @@ def main():
     ap.add_argument("--neural-file", help="save trained neural weights")
     ap.add_argument("--degrees", type=int, nargs="*", default=list(DEFAULT_DEGREES),
                     help="merge depths for the token-division features (full BPE is always added)")
-    ap.add_argument("--dof-correct", default=True, action="store_true",
+    ap.add_argument("--dof-correct", action="store_true",
                     help="during training, test each division degree on held-out pages and prune the useless ones")
     ap.add_argument("--dof-alpha", type=float, default=0.05, help="family-wise error rate (Holm) for pruning")
     ap.add_argument("--dof-margin", type=float, default=1e-3,
                     help="a degree must lower val loss by at least this many nats to count as useful")
     ap.add_argument("--dof-warmup", type=int, default=2, help="first epoch at which pruning is allowed")
-    ap.add_argument("--val-frac", type=float, default=0.1, help="fraction of pages held out for DOF inference")
+    ap.add_argument("--val-frac", type=float, default=0.1,
+                    help="fraction of pages held out as the test split (never seen by backward)")
+    ap.add_argument("--train-split", type=float, default=None,
+                    help="fraction of pages used for training, e.g. 0.9; overrides --val-frac (= 1 - train-split)")
     args = ap.parse_args()
+    if args.train_split is not None:
+        args.val_frac = 1.0 - args.train_split
     if not 0 < args.dof_alpha < 1 or not 0 <= args.val_frac < 1:
         ap.error("--dof-alpha must be in (0,1) and --val-frac in [0,1)")
     if args.device == "cuda" and not torch.cuda.is_available():
