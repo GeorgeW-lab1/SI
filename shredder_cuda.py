@@ -1148,7 +1148,7 @@ def main():
     ap.add_argument("--neural-file", help="save trained neural weights")
     ap.add_argument("--degrees", type=int, nargs="*", default=list(DEFAULT_DEGREES),
                     help="merge depths for the token-division features (full BPE is always added)")
-    ap.add_argument("--dof-correct", action="store_true",
+    ap.add_argument("--dof-correct", default=True, action="store_true",
                     help="during training, test each division degree on held-out pages and prune the useless ones")
     ap.add_argument("--dof-alpha", type=float, default=0.05, help="family-wise error rate (Holm) for pruning")
     ap.add_argument("--dof-margin", type=float, default=1e-3,
@@ -1156,7 +1156,7 @@ def main():
     ap.add_argument("--dof-warmup", type=int, default=2, help="first epoch at which pruning is allowed")
     ap.add_argument("--val-frac", type=float, default=0.1,
                     help="fraction of pages held out as the test split (never seen by backward)")
-    ap.add_argument("--train-split", type=float, default=None,
+    ap.add_argument("--train-split", type=float, default=0.9,
                     help="fraction of pages used for training, e.g. 0.9; overrides --val-frac (= 1 - train-split)")
     args = ap.parse_args()
     if args.train_split is not None:
