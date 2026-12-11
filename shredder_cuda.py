@@ -628,6 +628,8 @@ class Retriever:
             toks.append(u)
             exs.append(np.full(len(u), i, dtype=np.int64))
         self.lens = lens
+        self.doc_toks = [set(u.tolist()) for u in toks]
+        self.ins = [ins for ins, _ in pairs]
         if toks:
             T, E = np.concatenate(toks), np.concatenate(exs)
             order = np.argsort(T, kind="stable")
@@ -649,6 +651,57 @@ class Retriever:
         idx = np.argpartition(-sc, k - 1)[:k]
         idx = idx[np.argsort(-sc[idx])]
         return [(int(i), float(sc[i])) for i in idx if sc[i] > 0]
+
+
+    def _score(self, terms):
+        sc = np.zeros(self.N)
+        for t in terms:
+            sc[self.ex[self.starts[t]:self.starts[t + 1]]] += self.idf[t] ** 1.2
+        return sc / np.sqrt(self.lens + 4.0)
+
+    def _word(self, t):
+        return self.bpe.tok_bytes[t].decode("utf-8", "ignore").strip()
+
+    def reason(self, prompt, k=5, max_steps=None):
+        """Acquire context step by step (greedy weighted set cover with an explicit trace):
+          0. extract the prompt's informative terms (content tokens, ranked by idf);
+          1. pick the page that explains the most idf-weight of the terms still UNCOVERED;
+          2. mark the terms that page covers, then re-score the remainder only;
+          3. repeat until every term is covered, nothing new can be found, or the step budget is spent;
+          4. top up with the best full-query pages so the pile has margin to work with.
+        Returns ([(page, score)], trace lines).  Scores are full-query scores so they stay comparable."""
+        q = sorted({t for t in self.bpe.encode(" " + prompt) if self.content[t] and self.idf[t] > 0.5},
+                   key=lambda t: -self.idf[t])
+        if not q:
+            return [], ["step 0: the prompt has no informative terms, so there is nothing to reason from"]
+        trace = ["step 0: key terms (rarest first): " + ", ".join(self._word(t) for t in q)]
+        uncovered, chosen = set(q), []
+        for step in range(1, (max_steps or k) + 1):
+            if not uncovered:
+                break
+            sc = self._score(uncovered)
+            for d in chosen:
+                sc[d] = 0.0
+            d = int(sc.argmax())
+            if sc[d] <= 0:
+                trace.append(f"step {step}: no page mentions {', '.join(self._word(t) for t in sorted(uncovered))}; "
+                             "stopping (cannot be grounded)")
+                break
+            newly = uncovered & self.doc_toks[d]
+            uncovered -= newly
+            chosen.append(d)
+            snippet = self.ins[d].strip().replace("\n", " ")[:60]
+            left = ", ".join(self._word(t) for t in sorted(uncovered)) or "nothing"
+            trace.append(f"step {step}: page {d} ('{snippet}') covers "
+                         f"{', '.join(self._word(t) for t in sorted(newly))}; still missing: {left}")
+        full = self._score(q)
+        if len(chosen) < k:
+            extra = [i for i in np.argsort(-full)[:k + len(chosen)] if int(i) not in chosen and full[i] > 0]
+            extra = [int(i) for i in extra[:k - len(chosen)]]
+            if extra:
+                trace.append(f"final: adding {len(extra)} best-matching page(s) for margin: {extra}")
+                chosen += extra
+        return [(d, float(full[d])) for d in chosen if full[d] > 0], trace
 
 
 # ============================================================ reassembly
@@ -910,11 +963,15 @@ class Reassembler:
         return pile
 
     def generate(self, prompt, max_bytes=800, temperature=1.0, seed=None, docs=5,
-                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160):
+                 ov_gain=0.5, topic_gain=1.5, k_best=8, min_bytes=160, reason=True, reason_steps=None):
         rng = random.Random(seed)
-        near = self.retr.top(prompt, docs)
+        if reason:
+            near, trace = self.retr.reason(prompt, docs, reason_steps)
+        else:
+            near, trace = self.retr.top(prompt, docs), []
         if not near:
             near = [(i, 1.0) for i in rng.sample(range(len(self.pairs)), min(docs, len(self.pairs)))]
+            trace.append("fallback: no grounded pages found, sampling pages at random")
         pile = self.pile_for([d for d, _ in near])
         lows = [s.data.lower() for s in pile]
         qwords = {w for w in re.findall(r"[a-z]{4,}", prompt.lower())}
@@ -923,7 +980,7 @@ class Reassembler:
         heads = [(j, s) for j, s in enumerate(pile) if s.left_margin]
         if not heads:
             return "", dict(seams=[], docs=[], finished=False, tokens=0,
-                            healed_total=0, tokens_saved=0, roundtrip=True)
+                            healed_total=0, tokens_saved=0, roundtrip=True, reasoning=trace)
         dscore = dict(near)
         top = max(dscore.values())
         hw = [(dscore[s.doc] / top) ** 3 + 1e-6 for _, s in heads]
@@ -986,7 +1043,7 @@ class Reassembler:
         ids, n_healed, saved = self.bpe.heal_all(pieces)
         meta = dict(seams=seams, docs=docs_used, finished=finished,
                     roundtrip=self.bpe.decode(ids) == text,
-                    tokens=len(ids), healed_total=n_healed, tokens_saved=saved)
+                    tokens=len(ids), healed_total=n_healed, tokens_saved=saved, reasoning=trace)
         return text.strip(), meta
 
 
@@ -995,7 +1052,8 @@ def describe(meta):
     ov = sum(x["kind"] == "overlap" for x in s)
     hl = sum(x["healed"] for x in s)
     mean = sum(x["score"] for x in s) / len(s) if s else 0.0
-    return (f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
+    steps = "".join(f"  {line}\n" for line in meta.get("reasoning", []))
+    return ((f"[reasoning]\n{steps}" if steps else "") + f"[strips {len(s) + 1} | seams: {ov} overlap + {len(s) - ov} abut, "
             f"{hl}/{len(s)} healed by BPE ({meta.get('tokens_saved', 0)} tokens merged away) | "
             f"tokens {meta.get('tokens', 0)} | pages spliced: {len(meta['docs'])} | mean seam {mean:+.1f} | "
             f"{'bottom margin reached' if meta['finished'] else 'torn off'}]")
@@ -1068,6 +1126,10 @@ def main():
     ap.add_argument("--max-width", type=int, default=48)
     ap.add_argument("--copies", type=int, default=2, help="shredded copies with different cut phases")
     ap.add_argument("--docs", type=int, default=25, help="pages pulled into the pile per prompt")
+    ap.add_argument("--no-reason", action="store_true",
+                    help="skip step-by-step context acquisition; use one-shot top-k retrieval")
+    ap.add_argument("--reason-steps", type=int, default=17,
+                    help="max reasoning steps (default: --docs)")
     ap.add_argument("--min-overlap", type=int, default=1)
     ap.add_argument("--temp", type=float, default=0.0001)
     ap.add_argument("--bytes", type=int, default=800, help="max reply size in bytes")
@@ -1160,7 +1222,8 @@ def main():
                       args.min_width, args.max_width, args.seed or 0)
 
     def answer(q):
-        text, meta = rea.generate(q, args.bytes, args.temp, args.seed, args.docs)
+        text, meta = rea.generate(q, args.bytes, args.temp, args.seed, args.docs,
+                                  reason=not args.no_reason, reason_steps=args.reason_steps)
         print(text)
         print(describe(meta))
 
