@@ -773,7 +773,7 @@ def main():
     ap.add_argument("--vocab", type=int, default=8192)
     ap.add_argument("--bpe-file", help="load merges from here if it exists, otherwise train and save here")
     ap.add_argument("--width", type=int, default=17, help="strip width in bytes")
-    ap.add_argument("--min-width", type=int, default=8)
+    ap.add_argument("--min-width", type=int, default=16)
     ap.add_argument("--max-width", type=int, default=48)
     ap.add_argument("--copies", type=int, default=2, help="shredded copies with different cut phases")
     ap.add_argument("--docs", type=int, default=25, help="pages pulled into the pile per prompt")
