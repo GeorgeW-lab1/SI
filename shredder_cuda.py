@@ -184,7 +184,7 @@ class BPE:
                 pair_counts[pair] += freq[wi]
                 pair_locations[pair].add(wi)
         merges = []
-        for m in range(n_merges):
+        for m in tqdm(range(n_merges), desc="BPE training"):
             if not pair_counts:
                 break
             best, best_count = None, 0
@@ -507,8 +507,13 @@ class ResponseGenerator:
                         keys[k-1].append(key * base + (seq[n-1] ^ seq[n]))
                 qids = set(bpe.encode(" " + instruction))
                 # Compress response frequency on CPU before device reduction.
+                freq = Counter(ids)
                 for q in qids:
-                    for t,c in Counter(ids).items(): associations.append((q*base+t,c))
+                    for t,c in freq.items():
+                        associations.append((q*base+t,c))
+                        if len(associations) >= 100000:
+                            self.reduce_associations(associations, base)
+                            associations.clear()
             for k, values in enumerate(keys, 1):
                 if not values: continue
                 u,c = torch.unique(torch.tensor(values,device=self.device,dtype=torch.long),return_counts=True)
@@ -518,13 +523,16 @@ class ResponseGenerator:
                     for _ in range(k): ctx.append(key % base); key //= base
                     self.rows[tuple(reversed(ctx))][z] += count
             if associations:
-                v = torch.tensor(associations,device=self.device,dtype=torch.long)
-                u,inv = torch.unique(v[:,0],return_inverse=True)
-                c = torch.zeros_like(u).scatter_add_(0,inv,v[:,1])
-                for key,count in zip(u.tolist(),c.tolist()):
-                    self.condition[key//base][key%base] += count
+                self.reduce_associations(associations, base)
 
-    def generate(self, prompt, rng, limit=1200, temperature=.8, min_tokens=600):
+    def reduce_associations(self, associations, base):
+        v = torch.tensor(associations,device=self.device,dtype=torch.long)
+        u,inv = torch.unique(v[:,0],return_inverse=True)
+        c = torch.zeros_like(u).scatter_add_(0,inv,v[:,1])
+        for key,count in zip(u.tolist(),c.tolist()):
+            self.condition[key//base][key%base] += count
+
+    def generate(self, prompt, rng, limit=1200, temperature=.8, min_tokens=600, attempts=2):
         query = set(self.bpe.encode(' '+' '.join(prompt.split())))
         affinity = Counter()
         for q in query:
@@ -538,10 +546,12 @@ class ResponseGenerator:
         best, best_score = '', -1.
         best_length = 0
         target = min(limit, max(min_tokens, int(limit * .85)))
-        for _ in range(32):
+        for attempt in range(attempts):
             seq = [self.bos]
             last_complete = None
-            for step in range(limit):
+            tail = ""
+            pending = b""
+            for step in tqdm(range(limit), desc=f"Generating {attempt+1}/{attempts}", leave=False):
                 row = Counter()
                 for k in range(1,min(self.order,len(seq))+1):
                     ctx = tuple(seq[-k:])
@@ -556,24 +566,28 @@ class ResponseGenerator:
                     row = Counter({t:c for t,c in row.items() if t in self.bpe.terminal_tokens})
                 if not row: break
                 choices = []
+                states = {}
                 for t in row:
+                    raw = pending + self.bpe.tok_bytes[t]
                     try:
-                        candidate = self.bpe.decode(seq[1:] + [t])
-                    except ValueError:
-                        # Permit a partial UTF-8 sequence, validated on completion.
-                        raw = b''.join(self.bpe.tok_bytes[x] for x in seq[1:] + [t])
-                        try: raw.decode('utf-8')
-                        except UnicodeDecodeError as exc:
-                            if exc.reason == 'unexpected end of data': choices.append(t)
+                        piece = raw.decode('utf-8')
+                    except UnicodeDecodeError as exc:
+                        if exc.reason == 'unexpected end of data' and exc.start == 0:
+                            choices.append(t)
+                            states[t] = (tail, raw)
                         continue
+                    candidate = tail + piece
                     if self.lexicon.valid(candidate, final=t in self.bpe.terminal_tokens):
                         choices.append(t)
+                        m = re.search(r"[^\W\d_]+$", candidate)
+                        states[t] = (m.group() if m else "", b"")
                 if not choices: break
                 ids_device = torch.tensor(choices, device=self.device, dtype=torch.long)
                 counts_device = torch.tensor([row[t] for t in choices], device=self.device, dtype=torch.float32)
                 logits = (counts_device.log() + bias[ids_device]) / temperature
                 t = choices[torch.multinomial(torch.softmax(logits,dim=0),1,generator=generator).item()]
                 seq.append(t)
+                tail, pending = states[t]
                 if t in self.bpe.terminal_tokens:
                     last_complete = seq.copy()
                     if step + 1 >= target: break
@@ -589,6 +603,7 @@ class ResponseGenerator:
             score += .8 * length / limit
             if (length >= min_tokens, score if length >= min_tokens else length) > (best_length >= min_tokens, best_score if best_length >= min_tokens else best_length):
                 best, best_score, best_length = text, score, length
+            if best_length >= target: break
         return best
 
 
@@ -612,7 +627,7 @@ def last_terminal(bpe, text):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('dataset',nargs='*'); p.add_argument('--demo',action='store_true')
-    p.add_argument('--hf'); p.add_argument('--split',default='train'); p.add_argument('--max-examples',type=int,default=80000)
+    p.add_argument('--hf'); p.add_argument('--split',default='train'); p.add_argument('--max-examples',type=int,default=10000)
     p.add_argument('--vocab',type=int,default=8192); p.add_argument('--window',type=int,default=4)
     p.add_argument('--width',type=int,default=17); p.add_argument('--min-width',type=int,default=8); p.add_argument('--max-width',type=int,default=48)
     p.add_argument('--copies',type=int,default=2); p.add_argument('--docs',type=int,default=5); p.add_argument('--bytes',type=int,default=800)
@@ -623,8 +638,10 @@ def main():
     p.add_argument("--response-tokens",type=int,default=1200)
     p.add_argument("--response-min-tokens",type=int,default=600)
     p.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
-    p.add_argument('--batch-size', type=int, default=256)
+    p.add_argument('--batch-size', type=int, default=32)
+    p.add_argument('--attempts', type=int, default=2)
     a=p.parse_args()
+    if a.attempts < 1: p.error('attempts must be positive')
     if a.batch_size < 1: p.error('batch size must be positive')
     if a.device == 'cuda' and not torch.cuda.is_available(): p.error('CUDA unavailable in this PyTorch installation')
     device = 'cuda' if a.device == 'cuda' or (a.device == 'auto' and torch.cuda.is_available()) else 'cpu'
@@ -632,14 +649,15 @@ def main():
     if not 1 <= a.response_min_tokens <= a.response_tokens: p.error("invalid response token limits")
     if not 0 <= a.group_strength <= 20: p.error("invalid group strength")
     if min(a.window,a.width,a.min_width,a.copies,a.docs,a.bytes)<1 or a.max_width<a.min_width or a.temp<=0 or a.vocab<256: p.error('invalid dimensions or temperature')
+    log('Loading dataset...')
     pairs=list(DEMO_ROWS) if a.demo else list(iter_local_pairs(a.dataset)) if a.dataset else load_hf_pairs(a.hf,a.split,a.max_examples) if a.hf else []
     pairs.extend(iter_local_pairs(a.additional))
     if a.max_examples: pairs=pairs[:a.max_examples]
     if not pairs: p.error('provide a dataset or --demo')
     pairs = [(" ".join(i.split()), " ".join(o.split())) for i, o in pairs]
     bpe=BPE.train(' '.join(i+' '+o for i,o in pairs),a.vocab-256)
-    seam=Correlation2D(bpe,[o for _,o in pairs],a.window)
-    log(f'Vocabulary {bpe.size}; indexed correlations {sum(map(len,seam.rows.values())):,}')
+    log(f'Vocabulary {bpe.size}')
+    seam=Correlation2D(bpe,[o for _,o in pairs],a.window) if a.save_index or a.show_index else None
     if a.save_index:
         seam.save(a.save_index)
     if a.show_index:
@@ -648,7 +666,7 @@ def main():
     rng=random.Random(a.seed)
     log(f"Compiled {len(response_gen.rows):,} response transition rows")
     def answer(q):
-        text=response_gen.generate(q,rng,a.response_tokens,a.temp,a.response_min_tokens)
+        text=response_gen.generate(q,rng,a.response_tokens,a.temp,a.response_min_tokens,a.attempts)
         print("Response:", text if text else "[No terminal response generated]")
         if text and len(bpe.encode(text)) < a.response_min_tokens:
             log("Warning: no complete candidate reached the requested minimum length.")
