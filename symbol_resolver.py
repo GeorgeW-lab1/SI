@@ -4,7 +4,7 @@ import math, random, csv
 
 SYMBOLS = ['A','B','C','D','E']
 DATA = ['Memory','Thought','Perception','Language','Object']
-A = [[.9,.2,.3,.1,.5],[.3,.9,.5,.2,.1],[.1,.4,.9,.3,.2],[.5,.1,.2,.9,.3],[.2,.3,.1,.5,.9]]
+A = [[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5]]
 
 def induce(symbols, dataset, associations, alpha, beta, gamma, context, draws=None):
     m,n = len(symbols),len(dataset)
