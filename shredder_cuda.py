@@ -12,7 +12,7 @@ PRETOK = re.compile(
     r"""'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+| ?\d| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+"""
 )
 LOG_BO = math.log(0.4)  # stupid-backoff penalty
-DIV_PAD = 2             # padding value in division rows (0 = inside a token, 1 = token ends here)
+DIV_PAD = 22            # padding value in division rows (0 = inside a token, 1 = token ends here)
 DEFAULT_DEGREES = (16, 64, 256, 1024)  # merge depths; the full vocabulary is always added as the last degree
 
 
@@ -341,35 +341,7 @@ class BPE:
                 break
         return ids, first
 
-    def heal_changed(self, a: bytes, b: bytes, k: int = 24) -> bool:
-        """Did gluing the strips change the tokenisation compared with concatenating their token lists?"""
-        ta, hb = self._tail(a, k), self._head(b, k)
-        naive = self.encode(ta.decode("utf-8")) + self.encode(hb.decode("utf-8"))
-        return naive != self.encode((ta + hb).decode("utf-8"))
-
-    def merge_seam(self, a: bytes, b: bytes, k: int = 24):
-        """Run the BPE merges across ONE seam (any kind: overlap or abut).
-        Returns (ids, first, changed): healed tokens of tail(a)+head(b), index of the first token
-        touching the seam, and whether healing differs from the cut tokens."""
-        ids, first = self.heal(a, b, k)
-        ta, hb = self._tail(a, k), self._head(b, k)
-        naive = self.encode(ta.decode("utf-8")) + self.encode(hb.decode("utf-8"))
-        return ids, first, naive != ids
-
-    def heal_all(self, pieces, k: int = 24):
-        """Glue ordered strips (overlaps already removed) and heal EVERY seam with the BPE.
-        Returns (ids, n_seams_healed, tokens_saved_vs_cut_tokens)."""
-        pieces = [p for p in pieces if p]
-        if not pieces:
-            return [], 0, 0
-        cut = sum(len(self.encode_strip(p)) for p in pieces)
-        ids = self.encode(b"".join(pieces).decode("utf-8"))
-        n_healed, glued = 0, pieces[0]
-        for p in pieces[1:]:
-            if self.merge_seam(glued, p, k)[2]:
-                n_healed += 1
-            glued = (glued + p)[-4 * k:]
-        return ids, n_healed, cut - len(ids)
+    
 
     # ---------------- next-token division structure (multiple degrees, padded)
     def degree_ids(self, text, degree=None):
@@ -521,7 +493,7 @@ class ResponseGenerator:
                     z = key % base; key //= base
                     ctx = []
                     for _ in range(k): ctx.append(key % base); key //= base
-                    self.rows[tuple(reversed(ctx))][z] += count
+                    self.rows[tuple(reversed(ctx))][z] += k
             if associations:
                 self.reduce_associations(associations, base)
 
