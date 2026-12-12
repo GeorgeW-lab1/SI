@@ -6,9 +6,12 @@ SYMBOLS = ['A','B','C','D','E']
 DATA = ['Memory','Thought','Perception','Language','Object']
 A = [[.9,.2,.3,.1,.5],[.3,.9,.5,.2,.1],[.1,.4,.9,.3,.2],[.5,.1,.2,.9,.3],[.2,.3,.1,.5,.9]]
 
-def induce(symbols, dataset, associations, alpha, beta, gamma, context):
+def induce(symbols, dataset, associations, alpha, beta, gamma, context, draws=None):
     m,n = len(symbols),len(dataset)
-    masked = [[v if random.random() >= alpha else 0.0 for v in row] for row in associations]
+    if draws is None:
+        draws = ([[random.random() for _ in range(n)] for _ in range(m)], [random.random() for _ in range(m)])
+    edges, samples = draws
+    masked = [[v if edges[i][j] >= alpha else 0.0 for j,v in enumerate(row)] for i,row in enumerate(associations)]
     probabilities, outputs = [], []
     for i in range(m):
         logits = [beta*(masked[i][j]+context*sum(masked[k][j]/abs(k-i) for k in range(m) if k!=i)) if masked[i][j]>0 else -math.inf for j in range(n)] + [gamma]
@@ -16,7 +19,14 @@ def induce(symbols, dataset, associations, alpha, beta, gamma, context):
         weights=[math.exp(v-peak) for v in logits]
         p=[v/sum(weights) for v in weights]
         probabilities.append(p)
-        outputs.append(random.choices(dataset+[None],weights=p)[0])
+        u = samples[i]
+        selected = n
+        for j, probability in enumerate(p):
+            u -= probability
+            if u < 0:
+                selected = j
+                break
+        outputs.append((dataset+[None])[selected])
     return probabilities, outputs, masked
 
 class App(tk.Tk):
@@ -26,7 +36,7 @@ class App(tk.Tk):
         self.geometry('1050x720')
         self.configure(bg='#101820')
         self.dataset=DATA[:]; self.associations=[r[:] for r in A]
-        self.running=False; self.job=None
+        self.draws=None; self.draw_key=None; self.refresh_job=None
         style=ttk.Style(self); style.theme_use('clam')
         style.configure('.',background='#101820',foreground='#d9f5e5',fieldbackground='#20312f')
         style.configure('TButton',background='#25463c'); style.configure('Treeview',background='#172724',fieldbackground='#172724',foreground='#d9f5e5',rowheight=28)
@@ -44,10 +54,8 @@ class App(tk.Tk):
             row=ttk.Frame(controls); row.pack(fill='x')
             ttk.Label(row,text=name,width=18).pack(side='left')
             label=ttk.Label(row,text=f'{initial:.2f}',width=7); label.pack(side='right')
-            ttk.Scale(row,from_=0,to=maximum,variable=v,command=lambda x,l=label:l.configure(text=f'{float(x):.2f}')).pack(side='left',fill='x',expand=True)
+            ttk.Scale(row,from_=0,to=maximum,variable=v,command=lambda x,l=label:self.slider_changed(x,l)).pack(side='left',fill='x',expand=True)
         buttons=ttk.Frame(self); buttons.pack(fill='x',padx=16,pady=8)
-        ttk.Button(buttons,text='Induce sequence',command=self.run_once).pack(side='left')
-        self.toggle_button=ttk.Button(buttons,text='Start continuous',command=self.toggle); self.toggle_button.pack(side='left',padx=8)
         self.status=tk.StringVar(value='Built-in dataset'); ttk.Label(buttons,textvariable=self.status).pack(side='right')
         frame=ttk.Frame(self); frame.pack(fill='both',expand=True,padx=16)
         self.table=ttk.Treeview(frame,show='headings'); self.table.grid(row=0,column=0,sticky='nsew')
@@ -56,7 +64,13 @@ class App(tk.Tk):
         frame.rowconfigure(0,weight=1); frame.columnconfigure(0,weight=1)
         self.table.tag_configure('null',foreground='#ff8d8d')
         self.output=tk.Text(self,height=6,bg='#081410',fg='#70f5a8',font=('Consolas',12),wrap='word'); self.output.pack(fill='x',padx=16,pady=12)
+        self.sequence.trace_add("write", self.sequence_changed)
         self.run_once()
+    def sequence_changed(self, *args):
+        if self.refresh_job is not None:
+            self.after_cancel(self.refresh_job)
+        self.refresh_job = self.after(20, self.refresh)
+
     def load(self):
         path=filedialog.askopenfilename(filetypes=[('CSV','*.csv')]);
         if not path:return
@@ -73,10 +87,24 @@ class App(tk.Tk):
                 matrix[symbols.index(r['symbol'].strip())][data.index(r['element'].strip())]=w
             self.source_symbols=symbols; self.dataset=data; self.associations=matrix; self.sequence.set(' '.join(symbols)); self.run_once()
         except Exception as e: messagebox.showerror('Dataset error',str(e))
-    def run_once(self):
+    def slider_changed(self, value, label):
+        label.configure(text=f"{float(value):.2f}")
+        if self.refresh_job is not None:
+            self.after_cancel(self.refresh_job)
+        self.refresh_job=self.after(20,self.refresh)
+
+    def refresh(self):
+        self.refresh_job=None
+        self.run_once(resample=False)
+
+    def run_once(self, resample=True):
         symbols=self.sequence.get().split(); source=getattr(self,'source_symbols',SYMBOLS)
         matrix=[self.associations[source.index(s)] if s in source else [0.0]*len(self.dataset) for s in symbols]
-        p,out,mask=induce(symbols,self.dataset,matrix,*(v.get() for v in self.params))
+        key=(tuple(symbols),tuple(self.dataset),tuple(tuple(r) for r in matrix))
+        if resample or self.draws is None or key != self.draw_key:
+            self.draws=([[random.random() for _ in self.dataset] for _ in symbols], [random.random() for _ in symbols])
+            self.draw_key=key
+        p,out,mask=induce(symbols,self.dataset,matrix,*(v.get() for v in self.params),draws=self.draws)
         cols=['symbol']+[f'p{i}' for i in range(len(self.dataset))]+['null','output']
         self.table.delete(*self.table.get_children()); self.table.configure(columns=cols)
         for c,title in zip(cols,['Input']+self.dataset+['NULL','Retrieved']):
@@ -84,11 +112,4 @@ class App(tk.Tk):
         for s,row,o in zip(symbols,p,out): self.table.insert('', 'end',values=[s]+[f'{v:.1%}' for v in row]+[o if o is not None else 'NULL'],tags=('null',) if o is None else ())
         self.output.delete('1.0','end'); self.output.insert('end','INPUT:  '+' | '.join(symbols)+'\nOUTPUT: '+' | '.join(o if o is not None else '∅' for o in out))
         self.status.set(f'{len(symbols)} symbols / {sum(o is None for o in out)} unresolved / {len(self.dataset)} elements')
-    def toggle(self):
-        self.running=not self.running; self.toggle_button.configure(text='Stop continuous' if self.running else 'Start continuous')
-        if self.running:self.tick()
-        elif self.job is not None:self.after_cancel(self.job); self.job=None
-    def tick(self):
-        if self.running:self.run_once(); self.job=self.after(700,self.tick)
-
 if __name__=='__main__': App().mainloop()
