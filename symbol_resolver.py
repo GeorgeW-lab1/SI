@@ -4,7 +4,7 @@ import math, random, csv, hashlib
 
 SYMBOLS = ['A','B','C','D','E']
 DATA = ['Memory','Thought','Perception','Language','Object']
-A = [[.9,.2,.3,.1,.5],[.3,.9,.5,.2,.1],[.1,.4,.9,.3,.2],[.5,.1,.2,.9,.3],[.2,.3,.1,.5,.9]]
+A = [[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5],[.5,.5,.5,.5,.5]]
 
 def provisional_associations(symbol, dataset):
     # Stable synthetic priors, not learned semantic relationships.
