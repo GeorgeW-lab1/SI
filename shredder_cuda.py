@@ -579,8 +579,8 @@ def last_terminal(bpe, text):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('dataset',nargs='*'); p.add_argument('--demo',action='store_true')
-    p.add_argument('--hf'); p.add_argument('--split',default='train'); p.add_argument('--max-examples',type=int,default=20000)
-    p.add_argument('--vocab',type=int,default=2048); p.add_argument('--window',type=int,default=4)
+    p.add_argument('--hf'); p.add_argument('--split',default='train'); p.add_argument('--max-examples',type=int,default=80000)
+    p.add_argument('--vocab',type=int,default=8192); p.add_argument('--window',type=int,default=4)
     p.add_argument('--width',type=int,default=17); p.add_argument('--min-width',type=int,default=8); p.add_argument('--max-width',type=int,default=48)
     p.add_argument('--copies',type=int,default=2); p.add_argument('--docs',type=int,default=5); p.add_argument('--bytes',type=int,default=800)
     p.add_argument('--temp',type=float,default=.2); p.add_argument('--seed',type=int,default=0)
