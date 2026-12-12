@@ -5,6 +5,7 @@ import os, re, gzip, json, math, time, random, argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import numpy as np
+import torch
 from tqdm import tqdm
 T0 = time.time()
 PRETOK = re.compile(
@@ -479,7 +480,7 @@ class WholeWords:
 
 class ResponseGenerator:
     """Sparse XOR n-gram transitions; no instruction retrieval or copying."""
-    def __init__(self, bpe, pairs, order=3):
+    def __init__(self, bpe, pairs, order=3, device="cpu", batch_size=256):
         self.bpe, self.order = bpe, order
         self.bos, self.eos = bpe.size, bpe.size + 1
         self.rows = defaultdict(Counter)
@@ -487,17 +488,43 @@ class ResponseGenerator:
         self.newline_tokens = {i for i, data in enumerate(bpe.tok_bytes)
                                if b"\n" in data or b"\r" in data}
         self.condition = defaultdict(Counter)
-        for instruction, answer in pairs:
-            training_text = answer
-            for q in set(bpe.encode(" " + instruction)):
-                self.condition[q].update(bpe.encode(training_text))
-            seq = [self.bos] + bpe.encode(training_text) + [self.eos]
-            for n in range(1, len(seq)):
-                for k in range(1, min(order,n)+1):
-                    ctx = tuple(seq[n-k:n])
-                    self.rows[ctx][ctx[-1] ^ seq[n]] += 1
+        self.device = torch.device(device)
+        self.batch_size = batch_size
+        # Packed integer keys preserve exact context and XOR counts.
+        base = 1 << (bpe.size + 2).bit_length()
+        if base ** (order + 1) >= 2**63:
+            raise ValueError("Vocabulary/order too large for packed int64 keys")
+        for start in tqdm(range(0, len(pairs), batch_size), desc="Device XOR training"):
+            keys = [[] for _ in range(order)]
+            associations = []
+            for instruction, answer in pairs[start:start+batch_size]:
+                ids = bpe.encode(answer)
+                seq = [self.bos] + ids + [self.eos]
+                for k in range(1, order+1):
+                    for n in range(k, len(seq)):
+                        key = 0
+                        for t in seq[n-k:n]: key = key * base + t
+                        keys[k-1].append(key * base + (seq[n-1] ^ seq[n]))
+                qids = set(bpe.encode(" " + instruction))
+                # Compress response frequency on CPU before device reduction.
+                for q in qids:
+                    for t,c in Counter(ids).items(): associations.append((q*base+t,c))
+            for k, values in enumerate(keys, 1):
+                if not values: continue
+                u,c = torch.unique(torch.tensor(values,device=self.device,dtype=torch.long),return_counts=True)
+                for key,count in zip(u.tolist(),c.tolist()):
+                    z = key % base; key //= base
+                    ctx = []
+                    for _ in range(k): ctx.append(key % base); key //= base
+                    self.rows[tuple(reversed(ctx))][z] += count
+            if associations:
+                v = torch.tensor(associations,device=self.device,dtype=torch.long)
+                u,inv = torch.unique(v[:,0],return_inverse=True)
+                c = torch.zeros_like(u).scatter_add_(0,inv,v[:,1])
+                for key,count in zip(u.tolist(),c.tolist()):
+                    self.condition[key//base][key%base] += count
 
-    def generate(self, prompt, rng, limit=80, temperature=.8, min_tokens=1):
+    def generate(self, prompt, rng, limit=1200, temperature=.8, min_tokens=600):
         query = set(self.bpe.encode(' '+' '.join(prompt.split())))
         affinity = Counter()
         for q in query:
@@ -506,7 +533,11 @@ class ResponseGenerator:
             for t, c in counts.items():
                 affinity[t] += c / total
         peak = max(affinity.values(), default=1.)
+        bias = torch.tensor([math.log1p(2*affinity[t]/peak) + (math.log(1.5) if t in query else 0.) for t in range(self.bpe.size)],device=self.device)
+        generator = torch.Generator(device=self.device).manual_seed(rng.randrange(2**63-1))
         best, best_score = '', -1.
+        best_length = 0
+        target = min(limit, max(min_tokens, int(limit * .85)))
         for _ in range(32):
             seq = [self.bos]
             last_complete = None
@@ -538,14 +569,14 @@ class ResponseGenerator:
                     if self.lexicon.valid(candidate, final=t in self.bpe.terminal_tokens):
                         choices.append(t)
                 if not choices: break
-                logits = [(math.log(row[t]) + math.log1p(2*affinity[t]/peak) + (math.log(1.5) if t in query else 0.))/temperature for t in choices]
-                high = max(logits)
-                weights = [math.exp(v-high) for v in logits]
-                t = rng.choices(choices,weights,k=1)[0]
+                ids_device = torch.tensor(choices, device=self.device, dtype=torch.long)
+                counts_device = torch.tensor([row[t] for t in choices], device=self.device, dtype=torch.float32)
+                logits = (counts_device.log() + bias[ids_device]) / temperature
+                t = choices[torch.multinomial(torch.softmax(logits,dim=0),1,generator=generator).item()]
                 seq.append(t)
                 if t in self.bpe.terminal_tokens:
                     last_complete = seq.copy()
-                    if step + 1 >= min_tokens: break
+                    if step + 1 >= target: break
             if last_complete is None: continue
             seq = last_complete
             try: text = self.bpe.decode(seq[1:]).strip()
@@ -554,8 +585,10 @@ class ResponseGenerator:
             ids = set(self.bpe.encode(' '+text))
             score = len(ids & query)/max(1,len(ids | query))
             score += sum(affinity[t]/peak for t in seq[1:])/max(1,len(seq)-1)
-            score += .2 * min(1., (len(seq)-1)/min_tokens)
-            if score > best_score: best,best_score=text,score
+            length = len(seq)-1
+            score += .8 * length / limit
+            if (length >= min_tokens, score if length >= min_tokens else length) > (best_length >= min_tokens, best_score if best_length >= min_tokens else best_length):
+                best, best_score, best_length = text, score, length
         return best
 
 
@@ -587,9 +620,15 @@ def main():
     p.add_argument('--ask',default=''); p.add_argument('--chat',action='store_true'); p.add_argument('--save-index',default='')
     p.add_argument('--additional',nargs='*',default=[]); p.add_argument('--show-index',action='store_true')
     p.add_argument("--group-strength",type=float,default=2.)
-    p.add_argument("--response-tokens",type=int,default=240)
-    p.add_argument("--response-min-tokens",type=int,default=40)
+    p.add_argument("--response-tokens",type=int,default=1200)
+    p.add_argument("--response-min-tokens",type=int,default=600)
+    p.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
+    p.add_argument('--batch-size', type=int, default=256)
     a=p.parse_args()
+    if a.batch_size < 1: p.error('batch size must be positive')
+    if a.device == 'cuda' and not torch.cuda.is_available(): p.error('CUDA unavailable in this PyTorch installation')
+    device = 'cuda' if a.device == 'cuda' or (a.device == 'auto' and torch.cuda.is_available()) else 'cpu'
+    log('Compute device:', torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU')
     if not 1 <= a.response_min_tokens <= a.response_tokens: p.error("invalid response token limits")
     if not 0 <= a.group_strength <= 20: p.error("invalid group strength")
     if min(a.window,a.width,a.min_width,a.copies,a.docs,a.bytes)<1 or a.max_width<a.min_width or a.temp<=0 or a.vocab<256: p.error('invalid dimensions or temperature')
@@ -605,12 +644,14 @@ def main():
         seam.save(a.save_index)
     if a.show_index:
         for i,row in list(seam.rows.items())[:10]: print(i, repr(bpe.tok_bytes[i]), [(z,i ^ z,c) for z,c in row.most_common(8)])
-    response_gen=ResponseGenerator(bpe,pairs)
+    response_gen=ResponseGenerator(bpe,pairs,device=device,batch_size=a.batch_size)
     rng=random.Random(a.seed)
     log(f"Compiled {len(response_gen.rows):,} response transition rows")
     def answer(q):
         text=response_gen.generate(q,rng,a.response_tokens,a.temp,a.response_min_tokens)
         print("Response:", text if text else "[No terminal response generated]")
+        if text and len(bpe.encode(text)) < a.response_min_tokens:
+            log("Warning: no complete candidate reached the requested minimum length.")
     if a.ask: answer(a.ask)
     if a.chat or not a.ask:
         while True:
