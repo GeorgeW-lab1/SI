@@ -1,91 +1,119 @@
-import argparse, json, re, math, random
+import argparse, json, math, random, re
 from collections import Counter, defaultdict
+from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
 
-TOKEN = re.compile(r"\d+(?:[.,]\d+)*|[^\W\d_]+(?:['’-][^\W\d_]+)*|[^\w\s]", re.UNICODE)
-END = '<END>'
-START = '<START>'
-def tokenize(s): return TOKEN.findall(s)
-def features(s): return Counter(t.lower() for t in tokenize(s) if t.isalnum())
 def load(path):
     with open(path, encoding='utf-8-sig') as f:
-        if path.endswith('.jsonl'): data = [json.loads(l) for l in f if l.strip()]
-        elif path.endswith('.json'): data = json.load(f)
-        else: data = [l.strip() for l in f if l.strip()]
-    if isinstance(data, dict): data = data.get('data', data.get('train', [data]))
-    for row in data:
-        if isinstance(row, str): yield '', row; continue
-        if not isinstance(row, dict): continue
-        q = next((str(row[k]) for k in ('instruction','prompt','question','query') if row.get(k)), '')
-        if row.get('input'): q += ' ' + str(row['input'])
-        a = next((row[k] for k in ('output','response','answer','completion','text') if isinstance(row.get(k), str) and row[k].strip()), '')
-        if a: yield q, a
+        if path.endswith('.jsonl'): data=[json.loads(l) for l in f if l.strip()]
+        elif path.endswith('.json'): data=json.load(f)
+        else: data=[l.rstrip('\n') for l in f if l.strip()]
+    if isinstance(data,dict): data=data.get('data',data.get('train',[data]))
+    for r in data:
+        if isinstance(r,str): yield '',r; continue
+        if not isinstance(r,dict): continue
+        q=next((str(r[k]) for k in ('instruction','prompt','question','query') if r.get(k)), '')
+        if r.get('input'): q+=' '+str(r['input'])
+        a=next((r[k] for k in ('output','response','answer','completion','text') if isinstance(r.get(k),str) and r[k].strip()),'')
+        if a: yield q,a
+
+def features(s): return Counter(re.findall(r'\w+',s.casefold()))
+def cosine(a,b):
+    d=math.sqrt(sum(v*v for v in a.values())*sum(v*v for v in b.values()))
+    return sum(v*b.get(k,0) for k,v in a.items())/d if d else 0.
 
 class MAR:
-    def __init__(self, rows, gain=1.5, cap=.5, seed=42):
-        self.rows = [(features(q or a), tokenize(a)) for q,a in rows if tokenize(a)]
-        if not self.rows: raise ValueError('Dataset contains no usable responses')
-        self.index = defaultdict(list)
-        self.df = Counter()
-        for i,(f,_) in enumerate(self.rows):
+    def __init__(self,rows,vocab=4096,seed=42,gain=1.5,cap=.8):
+        self.rng=random.Random(seed); self.gain=gain; self.cap=cap
+        rows=[(q,a) for q,a in rows if a.strip()]
+        if len(rows)<2: raise ValueError('Need at least two dataset responses')
+        self.rng.shuffle(rows)
+        n=min(len(rows)-1,max(1,len(rows)//10))
+        self.test=rows[:n]; self.train=rows[n:]; self.pool=[]
+        self.bpe=Tokenizer(models.BPE())
+        self.bpe.pre_tokenizer=pre_tokenizers.ByteLevel(add_prefix_space=False)
+        self.bpe.decoder=decoders.ByteLevel()
+        self.bpe.train_from_iterator((s for q,a in self.train for s in (q,a) if s),trainer=trainers.BpeTrainer(vocab_size=max(256,vocab),initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),show_progress=True))
+        self.rows=[]; self.index=defaultdict(list); self.df=Counter()
+        for i,(q,a) in enumerate(self.train):
+            f=features(q or a); self.rows.append((f,self.encode(a),a))
             for w in f: self.index[w].append(i); self.df[w]+=1
-        self.gain, self.cap, self.rng = gain, cap, random.Random(seed)
+        self.steer=1.; self.bpe_ok=True
+    def encode(self,s): return self.bpe.encode(s).ids
+    def decode(self,ids): return self.bpe.decode(ids,skip_special_tokens=False)
     def retrieve(self,prompt,k=32):
-        q=features(prompt); scores=Counter()
-        for w,n in q.items():
+        scores=Counter()
+        for w,n in features(prompt).items():
             idf=math.log(1+len(self.rows)/(1+self.df[w]))
             for i in self.index.get(w,[]):
                 f=self.rows[i][0]; scores[i]+=idf*min(n,f[w])/math.sqrt(max(1,sum(f.values())))
-        if not scores: return []
-        return [(self.rows[i][1], s) for i,s in scores.most_common(k)]
-    def generate(self,prompt,limit=160):
+        return [(self.rows[i],s) for i,s in scores.most_common(k)]
+    def generate(self,prompt,limit=160,randomise=True):
         docs=self.retrieve(prompt)
-        if not docs: return 'No matching dataset context found.', 0, 0
+        if not docs: return 'No matching dataset context found.'
+        if not self.bpe_ok: return docs[0][0][2]
         tables=[defaultdict(Counter) for _ in range(3)]
-        for words,weight in docs:
-            seq=[START,START]+words+[END]
+        for (_,ids,_),weight in docs:
+            seq=[-1,-1]+ids+[-2]
             for i in range(2,len(seq)):
                 for n in range(3): tables[n][tuple(seq[i-n:i])][seq[i]]+=weight
-        history=[START,START]; seen=Counter(); flips=0; alpha_sum=0.; steps=0
+        h=[-1,-1]; seen=Counter()
         for _ in range(limit):
-            candidates={}
+            candidates=Counter()
+            # Use the longest available context, backing off only when necessary.
             for n in (2,1,0):
-                counts=tables[n].get(tuple(history[-n:]) if n else (),{})
-                total=sum(counts.values())
+                counts=tables[n].get(tuple(h[-n:]) if n else (),{})
                 for w,c in counts.items():
-                    if w==END and len(history)<5: continue
-                    if w==history[-1] and w!=END: continue
-                    if seen[tuple(history[-2:]+[w])] >= 1: continue
-                    candidates[w]=candidates.get(w,0)+(0.85 if n==2 else .12 if n==1 else .03)*c/total
+                    if seen[tuple(h[-2:]+[w])]<2: candidates[w]=c
+                if candidates: break
             if not candidates: break
-            ranked=sorted(candidates,key=candidates.get,reverse=True)
-            chosen=ranked[0]
-            if len(ranked)>1:
-                a,b=ranked[:2]; gap=math.log(candidates[a])-math.log(candidates[b]); alpha=min(self.cap,max(1e-9,gap/2*self.gain))
-                if not any(re.search(r'\d',w) for w in (a,b)) and END not in (a,b):
-                    alpha_sum+=alpha; steps+=1
-                    if math.log(candidates[b])+self.rng.uniform(-alpha,alpha)>math.log(candidates[a])+self.rng.uniform(-alpha,alpha): chosen=b; flips+=1
-            if chosen==END: break
-            seen[tuple(history[-2:]+[chosen])]+=1; history.append(chosen)
-        words=history[2:]
-        if not words: words=docs[0][0][:limit]
-        text=' '.join(words); text=re.sub(r'\s+([,.!?;:%)\]])',r'\1',text); text=re.sub(r'([(\[])\s+',r'\1',text)
-        if text and text[-1] not in '.!?': text+='.'
-        return text,flips,alpha_sum/max(1,steps)
+            ranked=candidates.most_common(2); chosen=ranked[0][0]
+            if randomise and len(ranked)==2:
+                (a,x),(b,y)=ranked; gap=math.log(x/y)
+                alpha=min(self.cap,max(.001,gap/2*self.gain))*self.steer
+                if -2 not in (a,b) and not any(ch.isdigit() for ch in self.decode([a])+self.decode([b])):
+                    if math.log(y)+self.rng.uniform(-alpha,alpha)>math.log(x)+self.rng.uniform(-alpha,alpha): chosen=b
+            if chosen==-2: break
+            seen[tuple(h[-2:]+[chosen])]+=1; h.append(chosen)
+        out=self.decode(h[2:])
+        if not out.strip() or '\ufffd' in out: return docs[0][0][2]
+        return out
+    def spot(self,limit=160):
+        if not self.pool:
+            self.pool=list(range(len(self.test))); self.rng.shuffle(self.pool)
+        i=self.pool.pop(); q,a=self.test[i]
+        ids=self.encode(a); reconstructed=self.decode(ids)
+        exact=reconstructed==a
+        projection=cosine(Counter(ids),Counter(self.encode(reconstructed)))
+        ratio=len(a.encode('utf-8'))/max(1,len(ids))
+        self.bpe_ok=exact and projection>=1-1e-9
+        print(f'[BPE] sample={i} exact={exact} projection={projection:.4f} bytes/token={ratio:.3f}')
+        if not self.bpe_ok:
+            self.steer=0.; print('[STEER] BPE failure: verbatim fallback'); return
+        if not q or not self.retrieve(q):
+            print('[STEER] No held-out prompt match; generation check skipped'); return
+        # Compare deterministic and randomised outputs on the same held-out prompt.
+        baseline=self.generate(q,limit,False); trial=self.generate(q,limit,True)
+        ref=features(a); b=cosine(ref,features(baseline)); t=cosine(ref,features(trial))
+        if t+0.02<b: self.steer=max(.05,self.steer*.8)
+        elif t>b+.02: self.steer=min(1.,self.steer+.05)
+        print(f'[STEER] baseline={b:.4f} trial={t:.4f} randomisation={self.steer:.3f}')
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('dataset'); p.add_argument('--tokens',type=int,default=160); p.add_argument('--gain',type=float,default=1.5); p.add_argument('--max-alpha',type=float,default=.8); p.add_argument('--seed',type=int,default=42); args=p.parse_args()
-    if args.tokens<1 or args.gain<0 or args.max_alpha<0: p.error('Invalid generation parameters')
-    model=MAR(load(args.dataset),args.gain,args.max_alpha,args.seed)
-    print(f'Indexed {len(model.rows):,} responses. /quit to exit.')
+    p=argparse.ArgumentParser(); p.add_argument('dataset'); p.add_argument('--tokens',type=int,default=160); p.add_argument('--vocab',type=int,default=4096); p.add_argument('--gain',type=float,default=1.5); p.add_argument('--max-alpha',type=float,default=.8); p.add_argument('--seed',type=int,default=42); p.add_argument('--checks',type=int,default=3); a=p.parse_args()
+    if a.tokens<1 or a.gain<0 or a.max_alpha<0 or a.checks<0: p.error('Invalid parameters')
+    m=MAR(list(load(a.dataset)),a.vocab,a.seed,a.gain,a.max_alpha)
+    print(f'Train={len(m.train)} held-out={len(m.test)} BPE vocabulary={m.bpe.get_vocab_size()}')
+    for _ in range(a.checks): m.spot(a.tokens)
     while True:
-        try: prompt=input('Prompt> ').strip()
+        try: q=input('Prompt> ').strip()
         except (EOFError,KeyboardInterrupt): break
-        if prompt=='/quit': break
-        if prompt.startswith('/encode '): print(prompt[8:].encode('utf-8').hex()); continue
-        if prompt.startswith('/decode '):
-            try: print(bytes.fromhex(prompt[8:]).decode('utf-8'))
-            except ValueError as e: print(e)
+        if q=='/quit': break
+        if q=='/check': m.spot(a.tokens); continue
+        if q.startswith('/encode '): print(json.dumps(m.encode(q[8:]))); continue
+        if q.startswith('/decode '):
+            try: print(m.decode(json.loads(q[8:])))
+            except Exception as e: print(e)
             continue
-        if not prompt: continue
-        answer,flips,alpha=model.generate(prompt,args.tokens); print('Response:',answer);
+        if q:
+            m.spot(a.tokens); print('Response:',m.generate(q,a.tokens))
 if __name__=='__main__': main()
