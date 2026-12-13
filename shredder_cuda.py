@@ -35,32 +35,64 @@ class MAR:
         self.bpe.train_from_iterator((s for q,a in self.train for s in (q,a) if s),trainer=trainers.BpeTrainer(vocab_size=max(256,vocab),initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),show_progress=True))
         self.rows=[]; self.index=defaultdict(list); self.df=Counter()
         for i,(q,a) in enumerate(self.train):
-            f=features(q or a); self.rows.append((f,self.encode(a),a))
+            f=features(q)+features(a); self.rows.append((f,self.encode(a),a))
             for w in f: self.index[w].append(i); self.df[w]+=1
         self.steer=1.; self.bpe_ok=True
     def encode(self,s): return self.bpe.encode(s).ids
     def decode(self,ids): return self.bpe.decode(ids,skip_special_tokens=False)
-    def retrieve(self,prompt,k=32):
-        scores=Counter()
-        for w,n in features(prompt).items():
-            idf=math.log(1+len(self.rows)/(1+self.df[w]))
+    def retrieve(self,prompt,k=32,expansion=None):
+        anchors=features(prompt)
+        scores=Counter(); selected=[]; covered=set()
+        weights={w:math.log(1+len(self.rows)/(1+self.df[w])) for w in anchors}
+        for w in anchors:
             for i in self.index.get(w,[]):
-                f=self.rows[i][0]; scores[i]+=idf*min(n,f[w])/math.sqrt(max(1,sum(f.values())))
-        return [(self.rows[i],s) for i,s in scores.most_common(k)]
+                scores[i]+=weights[w]/math.sqrt(sum(self.rows[i][0].values()))
+        if not scores: return []
+        # Reserve evidence for each original anchor before adding branches.
+        for w in sorted(anchors,key=lambda w:-weights[w]):
+            if w in covered: continue
+            ids=self.index.get(w,[])
+            if ids:
+                i=max(ids,key=lambda i:scores[i])
+                if i not in selected: selected.append(i)
+                covered.update(self.rows[i][0])
+        if expansion:
+            for w,v in expansion.items():
+                for i in self.index.get(w,[]):
+                    scores[i]+=v/math.sqrt(sum(self.rows[i][0].values()))
+        for i,_ in scores.most_common(k):
+            if i not in selected and len(selected)<max(k,len(anchors)): selected.append(i)
+        return [(self.rows[i],scores[i]) for i in selected]
     def generate(self,prompt,limit=160,randomise=True):
-        docs=self.retrieve(prompt)
+        anchors=features(prompt); docs=self.retrieve(prompt)
         if not docs: return 'No matching dataset context found.'
         if not self.bpe_ok: return docs[0][0][2]
-        tables=[defaultdict(Counter) for _ in range(3)]
-        for (_,ids,_),weight in docs:
-            seq=[-1,-1]+ids+[-2]
-            for i in range(2,len(seq)):
-                for n in range(3): tables[n][tuple(seq[i-n:i])][seq[i]]+=weight
-        h=[-1,-1]; seen=Counter()
-        for _ in range(limit):
+        h=[-1,-1,-1]; seen=Counter(); expansion=Counter(); coverage=set()
+        tables=None; radius=0.; projection=0.
+        for step in range(limit):
+            if step%12==0:
+                out=self.decode(h[3:]); generated=features(out)
+                coverage=set(anchors)&set(generated)
+                projection=cosine(anchors,generated)
+                # Keep the prompt permanently active; grow only through evidence.
+                radius=min(.65,step/max(1,limit)*.8)*self.steer
+                if step and projection<.08 and not coverage: radius*=.25
+                evidence=Counter()
+                for (_,_,text),weight in docs:
+                    for w,n in features(text).items():
+                        if w not in anchors and len(w)>2:
+                            evidence[w]+=weight*min(n,3)*math.log(1+len(self.rows)/(1+self.df[w]))
+                expansion=Counter({w:radius*v/max(1e-9,max(evidence.values(),default=1)) for w,v in evidence.most_common(24)})
+                docs=self.retrieve(prompt,expansion=expansion)
+                tables=[defaultdict(Counter) for _ in range(4)]
+                for (f,ids,text),weight in docs:
+                    missing=set(anchors)-coverage
+                    weight*=1+2*len(missing&set(f))/max(1,len(missing))
+                    seq=[-1,-1,-1]+ids+[-2]
+                    for i in range(3,len(seq)):
+                        for n in range(4): tables[n][tuple(seq[i-n:i])][seq[i]]+=weight
             candidates=Counter()
-            # Use the longest available context, backing off only when necessary.
-            for n in (2,1,0):
+            for n in (3,2,1,0):
                 counts=tables[n].get(tuple(h[-n:]) if n else (),{})
                 for w,c in counts.items():
                     if seen[tuple(h[-2:]+[w])]<2: candidates[w]=c
@@ -69,13 +101,14 @@ class MAR:
             ranked=candidates.most_common(2); chosen=ranked[0][0]
             if randomise and len(ranked)==2:
                 (a,x),(b,y)=ranked; gap=math.log(x/y)
-                alpha=min(self.cap,max(.001,gap/2*self.gain))*self.steer
+                alpha=min(self.cap,max(.001,gap/2*self.gain))*self.steer*(.2+radius)
                 if -2 not in (a,b) and not any(ch.isdigit() for ch in self.decode([a])+self.decode([b])):
                     if math.log(y)+self.rng.uniform(-alpha,alpha)>math.log(x)+self.rng.uniform(-alpha,alpha): chosen=b
             if chosen==-2: break
             seen[tuple(h[-2:]+[chosen])]+=1; h.append(chosen)
-        out=self.decode(h[2:])
-        if not out.strip() or '\ufffd' in out: return docs[0][0][2]
+        out=self.decode(h[3:])
+        if not out.strip() or '\ufffd' in out: out=docs[0][0][2]
+        self.last_trace=(len(set(anchors)&set(features(out))),len(anchors),radius,cosine(anchors,features(out)),list(expansion)[:8])
         return out
     def spot(self,limit=160):
         if not self.pool:
@@ -116,4 +149,7 @@ def main():
             continue
         if q:
             m.spot(a.tokens); print('Response:',m.generate(q,a.tokens))
+            if hasattr(m,'last_trace'):
+                hit,total,radius,proj,branches=m.last_trace
+                print(f'[CONTEXT] coverage={hit}/{total} radius={radius:.3f} projection={proj:.3f} branches={branches}')
 if __name__=='__main__': main()
