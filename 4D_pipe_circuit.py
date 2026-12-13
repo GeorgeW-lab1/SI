@@ -58,7 +58,7 @@ class Pipe4D(nn.Module):
             outputs.append(logits)
         return torch.stack(outputs,1)
     @torch.no_grad()
-    def generate(self,prompt,max_new_tokens=100,temperature=.7,top_k=40):
+    def generate(self,prompt,max_new_tokens=100,temperature=.7,top_k=40,min_new_tokens=30):
         self.eval(); device=self.threshold.device
         state=self.threshold.new_zeros((1,*self.shape)); ctx=state; out=[]
         for token in [2]+self.encode(prompt)+[4]:
@@ -67,8 +67,26 @@ class Pipe4D(nn.Module):
                 ctx=self.hard(self.context(state.flatten(1))).reshape_as(state)
                 logits=self.readout(self.hard(state+ctx-.5).flatten(1))
         tail=(BOS,BOS)
+        minimum=min(max(0,min_new_tokens),max_new_tokens)
+        # Determine which overlapping paths can survive the minimum length.
+        viable=[set(self.successors)]
+        for _ in range(minimum):
+            viable.append({key for key, ids in self.successors.items()
+                if any(self.vocab[i].split()[-1]!=EOS and
+                       tuple(self.vocab[i].split()[1:]) in viable[-1]
+                       for i in ids)})
         for _ in range(max_new_tokens):
+            remaining=max(0,minimum-len(out))
             allowed=self.successors.get(tail,[])
+            if remaining:
+                non_eos=[i for i in allowed if self.vocab[i].split()[-1]!=EOS]
+                long_paths=[i for i in non_eos if tuple(self.vocab[i].split()[1:]) in viable[remaining-1]]
+                allowed=long_paths or non_eos
+                if not allowed:
+                    # A pruned vocabulary can disconnect the graph. Restart
+                    # the trigram segment without resetting the circuit state.
+                    tail=(BOS,BOS)
+                    allowed=[i for i in self.successors.get(tail,[]) if self.vocab[i].split()[-1]!=EOS]
             if not allowed: break
             idx=torch.tensor(allowed,device=device); scores=logits[0,idx]
             if temperature<=0: token=int(idx[scores.argmax()])
@@ -118,16 +136,16 @@ def train(model,rows,epochs,batch,device,max_len):
         print('Training loss:',total/max(count,1),flush=True)
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--load'); p.add_argument('--save',default='pipe4d_trigrams.pt'); p.add_argument('--ask'); p.add_argument('--max-examples',type=int,default=1000); p.add_argument('--epochs',type=int,default=1); p.add_argument('--batch',type=int,default=4); p.add_argument('--max-len',type=int,default=960); p.add_argument('--vocab',type=int,default=8000); p.add_argument('--words',type=int,default=1000); p.add_argument('--temp',type=float,default=.7); p.add_argument('--device',default='auto'); p.add_argument('--plot'); p.add_argument('--demo',action='store_true'); a=p.parse_args(); device=('cuda' if torch.cuda.is_available() else 'cpu') if a.device=='auto' else a.device
+    p=argparse.ArgumentParser(); p.add_argument('--load'); p.add_argument('--save',default='pipe4d_trigrams.pt'); p.add_argument('--ask'); p.add_argument('--max-examples',type=int,default=1000); p.add_argument('--epochs',type=int,default=5); p.add_argument('--batch',type=int,default=4); p.add_argument('--max-len',type=int,default=96); p.add_argument('--vocab',type=int,default=8000); p.add_argument('--words',type=int,default=100); p.add_argument('--temp',type=float,default=.7); p.add_argument('--device',default='auto'); p.add_argument('--plot'); p.add_argument('--min-words',type=int,default=30); p.add_argument('--demo',action='store_true'); a=p.parse_args(); device=('cuda' if torch.cuda.is_available() else 'cpu') if a.device=='auto' else a.device
     if a.load: model=Pipe4D.load(a.load,device)
     else:
         print('Loading dataset...',flush=True); rows=[('What is electricity?','Electricity is the movement of electric charge.'),('What is intelligence?','Intelligence is the ability to learn.')] * 8 if a.demo else dataset(a.max_examples)
         c=Counter(w for q,r in rows for w in trigrams(q)+trigrams(r)); vocab=[PAD,UNK,BOS,EOS,SEP]+[w for w,_ in c.most_common(a.vocab) if w not in (PAD,UNK,BOS,EOS,SEP)]; model=Pipe4D(vocab).to(device); train(model,rows,a.epochs,a.batch,device,a.max_len); model.save(a.save)
     if a.plot: model.plot(a.plot)
-    if a.ask is not None: print(model.generate(a.ask,a.words,a.temp)); return
+    if a.ask is not None: print(model.generate(a.ask,a.words,a.temp,min_new_tokens=a.min_words)); return
     while True:
         try: q=input('Prompt> ')
         except (EOFError,KeyboardInterrupt): break
         if q=='/quit': break
-        print('Response:',model.generate(q,a.words,a.temp))
+        print('Response:',model.generate(q,a.words,a.temp,min_new_tokens=a.min_words))
 if __name__=='__main__': main()
