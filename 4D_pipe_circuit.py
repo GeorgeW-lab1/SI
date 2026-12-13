@@ -1,151 +1,713 @@
-import argparse, math, re
-from collections import Counter
-import torch
-from torch import nn
-import torch.nn.functional as F
 
-PAD, UNK, BOS, EOS, SEP = '<pad>', '<unk>', '<bos>', '<eos>', '<sep>'
-def words(s): return re.findall(r'\S+', s)
-def trigrams(s):
-    w=[BOS,BOS]+words(s)+[EOS]
-    return [' '.join(w[i:i+3]) for i in range(len(w)-2)]
+import argparse
+import json
+import math
+import pickle
+import re
 
-def bits(w): return [float(1-((b>>k)&1)) for b in w.encode('utf-8') for k in range(7,-1,-1)]
+from collections import Counter, defaultdict
 
-def binary_table(vocab):
-    seq=[bits(w) for w in vocab]; n=max(map(len,seq))+1
-    a=torch.zeros(len(seq),n,2)
-    for i,b in enumerate(seq):
-        a[i,:len(b),0]=torch.tensor(b); a[i,:len(b),1]=1
-    return a
+import numpy as np
+from tqdm import tqdm
+from sklearn.feature_extraction.text import TfidfVectorizer
 
-class Pipe4D(nn.Module):
-    def __init__(self,vocab,shape=(4,4,4,32)):
-        super().__init__(); self.vocab=vocab; self.ids={w:i for i,w in enumerate(vocab)}; self.shape=tuple(shape); n=math.prod(shape)
-        self.register_buffer('wire_bits',binary_table(vocab),persistent=False)
-        self.inject=nn.Linear(self.wire_bits.shape[1]*2,n)
-        self.routes=nn.Parameter(torch.randn(8,*shape)*.1)
-        self.threshold=nn.Parameter(torch.zeros(shape)); self.readout=nn.Linear(n,len(vocab)); self.context=nn.Linear(n,n)
-        self.successors={}
-        for i,t in enumerate(vocab[5:],5):
-            self.successors.setdefault(tuple(t.split()[:2]),[]).append(i)
-    def encode(self,s): return [self.ids.get(w,1) for w in trigrams(s)]
+
+BOS = "<START>"
+EOS = "<END>"
+
+
+def tokenize(text):
+    return re.findall(
+        r"\b[\w]+(?:['’-][\w]+)*\b|[.,!?;:]",
+        text.lower()
+    )
+
+
+def decode(tokens):
+    text = " ".join(tokens)
+    text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+    text = re.sub(
+        r"(^|[.!?]\s+)([a-z])",
+        lambda m: m[1] + m[2].upper(),
+        text
+    )
+    return text
+
+
+def load_alpaca(path):
+    with open(path, encoding="utf-8-sig") as f:
+        if path.endswith(".jsonl"):
+            data = [
+                json.loads(line)
+                for line in f if line.strip()
+            ]
+        else:
+            data = json.load(f)
+
+    if isinstance(data, dict):
+        data = data.get("data", data.get("train", [data]))
+
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+
+        q = str(row.get("instruction", ""))
+        extra = str(row.get("input", ""))
+
+        if extra:
+            q += " " + extra
+
+        a = str(row.get("output", row.get("response", "")))
+
+        if q.strip() and a.strip():
+            yield q, a
+
+
+class InstructionOffsetLM:
+
+    def __init__(self, window=8):
+        self.window = window
+
+        self.instructions = []
+        self.responses = []
+
+        self.freq_a = Counter()
+        self.freq_u = Counter()
+
+        self.tri_a = defaultdict(Counter)
+        self.bi_a = defaultdict(Counter)
+
+        self.tri_u = defaultdict(Counter)
+        self.bi_u = defaultdict(Counter)
+
+        self.corr = defaultdict(Counter)
+
+        self.vocab = []
+        self.index = {}
+
+        self.vectorizer = None
+        self.instruction_matrix = None
+
+        self.raw_chunks = []
+        self.raw_matrix = None
+
+        self.pa = None
+        self.pu = None
+        self.offset = None
+
+    def ingest(self, words, raw=False):
+
+        if not words:
+            return
+
+        freq = self.freq_u if raw else self.freq_a
+        tri = self.tri_u if raw else self.tri_a
+        bi = self.bi_u if raw else self.bi_a
+
+        freq.update(words)
+
+        seq = [BOS, BOS] + words + [EOS]
+
+        for i in range(2, len(seq)):
+            a, b, c = seq[i-2:i+1]
+
+            tri[(a, b)][c] += 1
+            bi[b][c] += 1
+
+        if not raw:
+            for i, word in enumerate(words):
+
+                lo = max(0, i - self.window)
+                hi = min(len(words), i + self.window + 1)
+
+                for j in range(lo, hi):
+                    if i != j:
+                        self.corr[word][words[j]] += (
+                            1.0 / abs(i - j)
+                        )
+
+    def train(self, alpaca_path, raw_path):
+
+        print("Learning Alpaca instructions...")
+
+        for instruction, response in tqdm(
+            load_alpaca(alpaca_path)
+        ):
+            self.instructions.append(instruction)
+            self.responses.append(tokenize(response))
+
+            self.ingest(tokenize(response))
+
+        if not self.instructions:
+            raise ValueError("No valid Alpaca records.")
+
+        print("Learning unstructured frequency offsets...")
+
+        with open(raw_path, encoding="utf-8-sig") as f:
+            raw_words = tokenize(f.read())
+
+        if not raw_words:
+            raise ValueError("Unstructured corpus is empty.")
+
+        # Divide unstructured text into contextual regions.
+        chunk_size = 256
+
+        for i in tqdm(range(0, len(raw_words), chunk_size)):
+            chunk = raw_words[i:i + chunk_size]
+
+            self.raw_chunks.append(chunk)
+            self.ingest(chunk, raw=True)
+
+        self.vocab = sorted(
+            set(self.freq_a) |
+            set(self.freq_u) |
+            {EOS}
+        )
+
+        self.index = {
+            w: i for i, w in enumerate(self.vocab)
+        }
+
+        self.pa = self.frequency(self.freq_a)
+        self.pu = self.frequency(self.freq_u)
+
+        self.offset = np.tanh(
+            np.log(self.pu / self.pa) / 3.0
+        )
+
+        print("Encoding instruction-response relationships...")
+
+        self.vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2),
+            max_features=100000,
+            sublinear_tf=True,
+            dtype=np.float32
+        )
+
+        self.vectorizer.fit(
+            self.instructions +
+            [" ".join(x) for x in self.responses] +
+            [" ".join(x) for x in self.raw_chunks]
+        )
+
+        self.instruction_matrix = (
+            self.vectorizer.transform(self.instructions)
+        )
+
+        self.raw_matrix = self.vectorizer.transform(
+            [" ".join(x) for x in self.raw_chunks]
+        )
+
+        print("Training complete.")
+        print("Instructions:", len(self.instructions))
+        print("Raw regions:", len(self.raw_chunks))
+        print("Vocabulary:", len(self.vocab))
+
+    def frequency(self, counts):
+
+        x = np.array(
+            [counts.get(w, 0) for w in self.vocab],
+            dtype=np.float64
+        )
+
+        x += 0.1
+
+        return x / x.sum()
+
+    def distribution(self, counts):
+
+        p = np.zeros(len(self.vocab))
+
+        if counts:
+            for w, n in counts.items():
+                idx = self.index.get(w)
+
+                if idx is not None:
+                    p[idx] += n
+
+        total = p.sum()
+
+        if total:
+            p /= total
+
+        return p
+
+    def match(self, vector, matrix, k=8, tau=0.15):
+
+        scores = (matrix @ vector.T).toarray().ravel()
+
+        # Do not select arbitrary zero-similarity records.
+        valid = np.flatnonzero(scores > 0)
+
+        if not len(valid):
+            return np.array([], dtype=int), np.array([])
+
+        order = valid[
+            np.argsort(scores[valid])[::-1]
+        ][:k]
+
+        weights = scores[order] / tau
+        weights -= weights.max()
+
+        weights = np.exp(weights)
+        weights /= weights.sum()
+
+        return order, weights
+
+    def interpret(self, prompt, debug=False):
+
+        query = self.vectorizer.transform([prompt])
+
+        ids, weights = self.match(
+            query,
+            self.instruction_matrix,
+            k=8
+        )
+
+        instruction_counts = Counter()
+        interpreted_words = tokenize(prompt)
+
+        local_tri = defaultdict(Counter)
+        local_bi = defaultdict(Counter)
+
+        # Construct instruction-conditioned response field.
+        for idx, weight in zip(ids, weights):
+
+            words = self.responses[idx]
+
+            interpreted_words.extend(
+                tokenize(self.instructions[idx])
+            )
+
+            for word, count in Counter(words).items():
+                instruction_counts[word] += count * weight
+
+            self.add_transitions(
+                words,
+                weight,
+                local_tri,
+                local_bi
+            )
+
+            if debug:
+                print(
+                    f"Instruction match {weight:.4f}:",
+                    self.instructions[idx]
+                )
+
+        if instruction_counts:
+            pi = self.frequency(instruction_counts)
+
+            instruction_offset = np.tanh(
+                np.log(pi / self.pa) / 3.0
+            )
+        else:
+            pi = self.pa.copy()
+            instruction_offset = np.zeros_like(self.pa)
+
+        # Expand prompt through matched instruction context.
+        expanded = self.vectorizer.transform([
+            " ".join(interpreted_words)
+        ])
+
+        raw_ids, raw_weights = self.match(
+            expanded,
+            self.raw_matrix,
+            k=12
+        )
+
+        raw_counts = Counter()
+
+        # Match raw regions against interpreted instructions.
+        for idx, weight in zip(raw_ids, raw_weights):
+
+            words = self.raw_chunks[idx]
+
+            for word, count in Counter(words).items():
+                raw_counts[word] += count * weight
+
+            self.add_transitions(
+                words,
+                weight * 1.5,
+                local_tri,
+                local_bi
+            )
+
+        if raw_counts:
+            pr = self.frequency(raw_counts)
+        else:
+            pr = self.pu.copy()
+
+        raw_offset = np.tanh(
+            np.log(pr / self.pa) / 3.0
+        )
+
+        # Positive instruction compatibility.
+        compatibility = np.maximum(
+            instruction_offset, 0.0
+        )
+
+        # Match raw offsets with instruction offsets.
+        matched_offset = (
+            raw_offset *
+            (0.2 + 0.8 * compatibility)
+        )
+
+        # Retain the global corpus frequency signature.
+        matched_offset = (
+            0.8 * matched_offset +
+            0.2 * self.offset
+        )
+
+        if debug:
+            print("\nMatched frequency offsets:")
+
+            order = np.argsort(matched_offset)[-12:][::-1]
+
+            for i in order:
+                print(
+                    f"{self.vocab[i]:20s}",
+                    f"{matched_offset[i]:+.5f}"
+                )
+
+        return {
+            "instruction_probability": pi,
+            "raw_probability": pr,
+            "offset": matched_offset,
+            "tri": local_tri,
+            "bi": local_bi
+        }
+
     @staticmethod
-    def hard(x):
-        p=torch.sigmoid(x); return (p>=.5).to(p.dtype)+ (p-p.detach())
-    def step(self,trigram,state,context):
-        b=trigram.shape[0]; x=self.inject(self.wire_bits[trigram].flatten(1)).reshape(b,*self.shape)
-        # U dynamically gates routing using retained prompt context.
-        u=self.hard(context+x)
-        acc=x+context+state*.5
-        for d in range(4):
-            for j,shift in enumerate((-1,1)):
-                mask=self.hard(self.routes[2*d+j]); signal=torch.roll(state,shift,d+1)
-                # Nonperiodic pipes: no wraparound connection.
-                boundary=torch.ones_like(signal); sl=[slice(None)]*5; sl[d+1]=0 if shift==1 else -1; boundary[tuple(sl)]=0
-                gate=u if d==3 else 1
-                acc=acc+signal*boundary*mask*gate
-        state=self.hard(acc-self.threshold-2)
-        return self.readout(state.flatten(1)),state
-    def forward(self,ids):
-        b,t=ids.shape; state=self.threshold.new_zeros((b,*self.shape)); ctx=state; outputs=[]; 
-        for i in range(t):
-            logits,state=self.step(ids[:,i],state,ctx)
-            # Capture the prompt field at the separator and retain it.
-            capture=(ids[:,i]==4).reshape(b,1,1,1,1)
-            ctx=torch.where(capture,self.hard(self.context(state.flatten(1))).reshape_as(state),ctx)
-            logits=torch.where(capture.reshape(b,1), self.readout(self.hard(state+ctx-.5).flatten(1)), logits)
-            outputs.append(logits)
-        return torch.stack(outputs,1)
-    @torch.no_grad()
-    def generate(self,prompt,max_new_tokens=100,temperature=.7,top_k=40,min_new_tokens=30):
-        self.eval(); device=self.threshold.device
-        state=self.threshold.new_zeros((1,*self.shape)); ctx=state; out=[]
-        for token in [2]+self.encode(prompt)+[4]:
-            logits,state=self.step(torch.tensor([token],device=device),state,ctx)
-            if token==4:
-                ctx=self.hard(self.context(state.flatten(1))).reshape_as(state)
-                logits=self.readout(self.hard(state+ctx-.5).flatten(1))
-        tail=(BOS,BOS)
-        minimum=min(max(0,min_new_tokens),max_new_tokens)
-        # Determine which overlapping paths can survive the minimum length.
-        viable=[set(self.successors)]
-        for _ in range(minimum):
-            viable.append({key for key, ids in self.successors.items()
-                if any(self.vocab[i].split()[-1]!=EOS and
-                       tuple(self.vocab[i].split()[1:]) in viable[-1]
-                       for i in ids)})
-        for _ in range(max_new_tokens):
-            remaining=max(0,minimum-len(out))
-            allowed=self.successors.get(tail,[])
-            if remaining:
-                non_eos=[i for i in allowed if self.vocab[i].split()[-1]!=EOS]
-                long_paths=[i for i in non_eos if tuple(self.vocab[i].split()[1:]) in viable[remaining-1]]
-                allowed=long_paths or non_eos
-                if not allowed:
-                    # A pruned vocabulary can disconnect the graph. Restart
-                    # the trigram segment without resetting the circuit state.
-                    tail=(BOS,BOS)
-                    allowed=[i for i in self.successors.get(tail,[]) if self.vocab[i].split()[-1]!=EOS]
-            if not allowed: break
-            idx=torch.tensor(allowed,device=device); scores=logits[0,idx]
-            if temperature<=0: token=int(idx[scores.argmax()])
-            else:
-                val,pos=scores.topk(min(max(1,top_k),len(allowed)))
-                token=int(idx[pos[torch.multinomial((val/temperature).softmax(0),1)]])
-            tri=self.vocab[token].split(); word=tri[-1]
-            if word==EOS: break
-            out.append(word); tail=tuple(tri[1:])
-            logits,state=self.step(torch.tensor([token],device=device),state,ctx)
-        return ' '.join(out)
-    def save(self,path): torch.save({'format':'pipe4d-trigram-v1','vocab':self.vocab,'shape':self.shape,'weights':self.state_dict()},path)
-    @classmethod
-    def load(cls,path,device='cpu'):
-        c=torch.load(path,map_location=device,weights_only=True); 
-        if c.get('format')!='pipe4d-trigram-v1': raise ValueError('Retrain: incompatible word-token checkpoint')
-        m=cls(c['vocab'],c['shape']).to(device); m.load_state_dict(c['weights']); return m
-    def plot(self,path):
-        import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
-        mask=(self.routes.detach().cpu()>=0).float().mean(dim=-1); fig=plt.figure(); ax=fig.add_subplot(projection='3d'); X,Y,Z=self.shape[:3]
-        for x in range(X):
-            for y in range(Y):
-                for z in range(Z):
-                    for d,p in enumerate((x,y,z)):
-                        if p+1<self.shape[d] and mask[2*d+1,x,y,z]>=.5:
-                            q=[x,y,z]; q[d]+=1; ax.plot([x,q[0]],[y,q[1]],[z,q[2]],linewidth=2)
-                    ax.scatter(x,y,z,s=8+30*float(mask[6:,x,y,z].mean()))
-        ax.set(xlabel='X',ylabel='Y',zlabel='Z',title='Learned pipes; U projected'); fig.savefig(path,dpi=160); plt.close(fig)
+    def add_transitions(words, weight, tri, bi):
 
-def dataset(limit):
-    from datasets import load_dataset
-    from itertools import islice
-    ds=load_dataset('yahma/alpaca-cleaned',split='train',streaming=True)
-    return [(r['instruction']+' '+r.get('input',''),r['output']) for r in (islice(ds,limit) if limit else ds)]
+        seq = [BOS, BOS] + words + [EOS]
 
-def train(model,rows,epochs,batch,device,max_len):
-    from tqdm import tqdm
-    examples=[]
-    for q,a in rows:
-        p=[2]+model.encode(q)[:max_len//2]+[4]; s=p+model.encode(a)[:max_len-len(p)]+[3]; y=s[1:]; y[:len(p)-1]=[-100]*(len(p)-1); examples.append((s[:-1],y))
-    opt=torch.optim.AdamW(model.parameters(),lr=.002)
-    for ep in range(epochs):
-        model.train(); total=0; count=0
-        for ids in tqdm(torch.randperm(len(examples)).split(batch),desc=f'Epoch {ep+1}'):
-            items=[examples[int(i)] for i in ids]; n=max(len(x) for x,y in items); x=torch.tensor([x+[0]*(n-len(x)) for x,y in items],device=device); y=torch.tensor([y+[-100]*(n-len(y)) for x,y in items],device=device)
-            opt.zero_grad(); logits=model(x); loss=F.cross_entropy(logits.flatten(0,1),y.flatten()); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(),1); opt.step(); total+=float(loss); count+=1
-        print('Training loss:',total/max(count,1),flush=True)
+        for i in range(2, len(seq)):
+            a, b, c = seq[i-2:i+1]
+
+            tri[(a, b)][c] += weight
+            bi[b][c] += weight
+
+    def correlation(self, context):
+
+        field = np.zeros(len(self.vocab))
+        total = 0.0
+
+        for distance, word in enumerate(
+            reversed(context[-self.window:])
+        ):
+            counts = self.corr.get(word)
+
+            if not counts:
+                continue
+
+            weight = 1.0 / (distance + 1)
+            maximum = max(counts.values())
+
+            for target, count in counts.items():
+                idx = self.index.get(target)
+
+                if idx is not None:
+                    field[idx] += (
+                        weight * count / maximum
+                    )
+
+            total += weight
+
+        if total:
+            field /= total
+
+        return np.clip(field, 0.0, 1.0)
+
+    def baseline(self, context, interpretation):
+
+        a, b = ([BOS, BOS] + context)[-2:]
+
+        components = [
+            (
+                0.40,
+                self.distribution(
+                    interpretation["tri"].get((a, b))
+                )
+            ),
+            (
+                0.20,
+                self.distribution(
+                    interpretation["bi"].get(b)
+                )
+            ),
+            (
+                0.15,
+                self.distribution(
+                    self.tri_u.get((a, b))
+                )
+            ),
+            (
+                0.10,
+                self.distribution(self.bi_u.get(b))
+            ),
+            (
+                0.08,
+                self.distribution(
+                    self.tri_a.get((a, b))
+                )
+            ),
+            (
+                0.04,
+                self.distribution(self.bi_a.get(b))
+            ),
+            (
+                0.02,
+                interpretation["raw_probability"]
+            ),
+            (
+                0.01,
+                interpretation["instruction_probability"]
+            )
+        ]
+
+        p = np.zeros(len(self.vocab))
+
+        for weight, distribution in components:
+            p += weight * distribution
+
+        return p / p.sum()
+
+    def generate(
+        self,
+        prompt,
+        max_words=180,
+        min_words=60,
+        alpha=2.0,
+        temperature=0.65,
+        top_k=30,
+        debug=False
+    ):
+
+        # Interpret once and preserve throughout generation.
+        interpretation = self.interpret(prompt, debug)
+
+        prompt_words = tokenize(prompt)
+        generated = []
+
+        # Start a response rather than continue the prompt.
+        context = []
+
+        offset = interpretation["offset"]
+        pi = interpretation["instruction_probability"]
+
+        instruction_bias = np.clip(
+            np.log(pi / self.pa),
+            -3.0,
+            3.0
+        )
+
+        eos = self.index[EOS]
+        phase = 0.0
+        word_count = 0
+
+        for step in range(max_words * 3):
+
+            base = self.baseline(context, interpretation)
+
+            active = (
+                prompt_words[-self.window:] +
+                generated[-self.window:]
+            )
+
+            corr = self.correlation(active)
+
+            # Isolate weakly correlated vocabulary.
+            noncorr = 1.0 - corr
+
+            # Instruction-conditioned frequency modulation.
+            signal = noncorr * offset
+
+            phase += 0.15 + np.mean(np.abs(signal))
+
+            carrier = 1.0 + 0.25 * math.sin(phase)
+
+            logits = (
+                np.log(base + 1e-12) +
+                alpha * carrier * signal +
+                0.65 * instruction_bias +
+                0.4 * corr
+            )
+
+            # Avoid repeating recent content.
+            for word, count in Counter(
+                generated[-30:]
+            ).items():
+
+                if word in ".,!?;:":
+                    continue
+
+                idx = self.index.get(word)
+
+                if idx is not None:
+                    logits[idx] -= 0.35 * count
+
+            # Prevent repeating an existing trigram.
+            if len(generated) >= 2:
+
+                pair = tuple(generated[-2:])
+
+                for i in range(len(generated) - 2):
+                    if tuple(generated[i:i+2]) == pair:
+
+                        idx = self.index[
+                            generated[i+2]
+                        ]
+
+                        logits[idx] -= 3.0
+
+            # Prevent premature termination.
+            if (
+                word_count < min_words or
+                not generated or
+                generated[-1] not in ".!?"
+            ):
+                logits[eos] = -np.inf
+
+            # Prevent consecutive punctuation.
+            if not generated or generated[-1] in ".,!?;:":
+                for mark in ".,!?;:":
+                    idx = self.index.get(mark)
+
+                    if idx is not None:
+                        logits[idx] = -np.inf
+
+            logits /= max(temperature, 0.001)
+
+            valid = np.flatnonzero(np.isfinite(logits))
+
+            if not len(valid):
+                break
+
+            k = min(max(1, top_k), len(valid))
+
+            candidates = valid[
+                np.argsort(logits[valid])[-k:]
+            ]
+
+            values = logits[candidates]
+            values -= values.max()
+
+            probs = np.exp(values)
+            probs /= probs.sum()
+
+            selected = np.random.choice(
+                candidates,
+                p=probs
+            )
+
+            word = self.vocab[selected]
+
+            if word == EOS:
+                break
+
+            generated.append(word)
+            context.append(word)
+
+            if word not in ".,!?;:":
+                word_count += 1
+
+            if debug:
+                print(
+                    f"{word:18s} "
+                    f"CORR={corr[selected]:.3f} "
+                    f"OFFSET={offset[selected]:+.3f} "
+                    f"INTENT={instruction_bias[selected]:+.3f}"
+                )
+
+            if word_count >= max_words:
+                break
+
+        text = decode(generated)
+
+        if text and text[-1] not in ".!?":
+            text = text.rstrip(",;:") + "."
+
+        return text
+
+    def save(self, path):
+
+        with open(path, "wb") as f:
+            pickle.dump(self, f)
+
+        print("Saved:", path)
+
+    @staticmethod
+    def load(path):
+
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--load'); p.add_argument('--save',default='pipe4d_trigrams.pt'); p.add_argument('--ask'); p.add_argument('--max-examples',type=int,default=1000); p.add_argument('--epochs',type=int,default=1); p.add_argument('--batch',type=int,default=4); p.add_argument('--max-len',type=int,default=960); p.add_argument('--vocab',type=int,default=8000); p.add_argument('--words',type=int,default=1000); p.add_argument('--temp',type=float,default=.7); p.add_argument('--device',default='auto'); p.add_argument('--plot'); p.add_argument('--min-words',type=int,default=30); p.add_argument('--demo',action='store_true'); a=p.parse_args(); device=('cuda' if torch.cuda.is_available() else 'cpu') if a.device=='auto' else a.device
-    if a.load: model=Pipe4D.load(a.load,device)
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--alpaca")
+    parser.add_argument("--raw")
+    parser.add_argument("--save")
+    parser.add_argument("--load")
+
+    parser.add_argument("--window", type=int, default=8)
+    parser.add_argument("--alpha", type=float, default=2.0)
+    parser.add_argument("--temperature", type=float, default=0.65)
+    parser.add_argument("--min-words", type=int, default=60)
+    parser.add_argument("--max-words", type=int, default=180)
+    parser.add_argument("--top-k", type=int, default=30)
+    parser.add_argument("--debug", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.load:
+        model = InstructionOffsetLM.load(args.load)
+
+    elif args.alpaca and args.raw:
+        model = InstructionOffsetLM(args.window)
+        model.train(args.alpaca, args.raw)
+
     else:
-        print('Loading dataset...',flush=True); rows=[('What is electricity?','Electricity is the movement of electric charge.'),('What is intelligence?','Intelligence is the ability to learn.')] * 8 if a.demo else dataset(a.max_examples)
-        c=Counter(w for q,r in rows for w in trigrams(q)+trigrams(r)); vocab=[PAD,UNK,BOS,EOS,SEP]+[w for w,_ in c.most_common(a.vocab) if w not in (PAD,UNK,BOS,EOS,SEP)]; model=Pipe4D(vocab).to(device); train(model,rows,a.epochs,a.batch,device,a.max_len); model.save(a.save)
-    if a.plot: model.plot(a.plot)
-    if a.ask is not None: print(model.generate(a.ask,a.words,a.temp,min_new_tokens=a.min_words)); return
+        parser.error(
+            "Supply --alpaca and --raw, or --load."
+        )
+
+    if args.save:
+        model.save(args.save)
+
+    print("\nINSTRUCTION FREQUENCY OFFSET MODEL")
+    print("Type exit to quit.\n")
+
     while True:
-        try: q=input('Prompt> ')
-        except (EOFError,KeyboardInterrupt): break
-        if q=='/quit': break
-        print('Response:',model.generate(q,a.words,a.temp,min_new_tokens=a.min_words))
-if __name__=='__main__': main()
+
+        try:
+            prompt = input("Prompt> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+
+        if prompt.lower() == "exit":
+            break
+
+        if not prompt:
+            continue
+
+        response = model.generate(
+            prompt,
+            max_words=args.max_words,
+            min_words=args.min_words,
+            alpha=args.alpha,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            debug=args.debug
+        )
+
+        print("Response:", response)
+        print()
+
+
+if __name__ == "__main__":
+    main()
