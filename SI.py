@@ -380,7 +380,7 @@ def main():
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--lr", type=float, default=0.001)
 
-    p.add_argument("--tokens", type=int, default=100)
+    p.add_argument("--tokens", type=int, default=1000)
     p.add_argument("--minimum", type=int, default=15)
     p.add_argument("--temperature", type=float, default=0.7)
 
