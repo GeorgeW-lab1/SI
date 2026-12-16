@@ -25,27 +25,56 @@ def features(text):
     return {" ".join(w[i:i + 5]) for i in range(len(w) - 4)} if len(w) >= 5 else set(w)
 
 
-def load_dataset(path, limit):
-    with open(path, encoding='utf-8-sig') as f:
-        data = (json.loads(line) for line in f if line.strip()) if path.endswith('.jsonl') else json.load(f)
-        if isinstance(data, dict):
-            data = data.get('data', data.get('train', [data]))
-        pairs = []
-        seen = set()
-        for r in data:
-            if not isinstance(r, dict):
+def conversation_pairs(row):
+    turns = row.get("conversations") or row.get("messages")
+    if isinstance(turns, list):
+        history = []
+        pending = False
+        for turn in turns:
+            if not isinstance(turn, dict):
                 continue
-            q = next((str(r[k]) for k in ('instruction','prompt','question','query','user') if r.get(k)), '')
-            q = (q + ' ' + str(r.get('input') or '')).strip()
-            a = next((str(r[k]) for k in ('output','response','answer','completion','text','assistant') if r.get(k)), '')
-            pair = (q, a)
-            if words(q) and words(a) and pair not in seen:
-                pairs.append(pair)
-                seen.add(pair)
+            role = str(turn.get("from", turn.get("role", ""))).lower()
+            value = turn.get("value", turn.get("content", ""))
+            if not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            if role in ("human", "user"):
+                history.append("User: " + value)
+                pending = True
+            elif role in ("gpt", "assistant", "bot"):
+                if pending:
+                    yield "\n".join(history) + "\nAssistant:", value
+                history.append("Assistant: " + value)
+                pending = False
+            elif role == "system":
+                history.append("System: " + value)
+        return
+    q = next((str(row[k]) for k in ("instruction","prompt","question","query","user") if row.get(k)), "")
+    q = (q + " " + str(row.get("input") or "")).strip()
+    a = next((str(row[k]) for k in ("output","response","answer","completion","text","assistant") if row.get(k)), "")
+    yield ("User: " + q + "\nAssistant:" if q else ""), a
+
+
+def load_dataset(path, limit):
+    with open(path, encoding="utf-8-sig") as f:
+        data = (json.loads(line) for line in f if line.strip()) if path.lower().endswith(".jsonl") else json.load(f)
+        if isinstance(data, dict):
+            data = data.get("data", data.get("train", [data]))
+        pairs, seen = [], set()
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            for q, a in conversation_pairs(row):
+                if words(q) and words(a) and (q, a) not in seen:
+                    pairs.append((q, a))
+                    seen.add((q, a))
+                if limit and len(pairs) >= limit:
+                    break
             if limit and len(pairs) >= limit:
                 break
     if len(pairs) < 2:
-        raise ValueError('Need at least two valid examples')
+        raise ValueError("Need at least two valid instruction/response examples")
+    print(f"Loaded {len(pairs):,} instruction/response pairs", flush=True)
     return pairs
 
 
@@ -113,7 +142,7 @@ class InstructionDataset(Dataset):
 
     def __getitem__(self, i):
         r = self.rows[i]
-        q = self.vocab.encode(r['instruction'])[:self.context//2]
+        q = self.vocab.encode(r['instruction'])[-(self.context//2):]
         a = self.vocab.encode(r['response'])
         available = self.context - len(q) - 2
         # Do not teach premature EOS on truncated responses.
@@ -239,7 +268,7 @@ def load_model(path):
 
 @torch.no_grad()
 def generate(model,vocab,context,prompt,max_tokens,temperature):
-    ids = [BOS]+vocab.encode(prompt)[:context//2]+[SEP]
+    ids = [BOS]+vocab.encode(prompt if prompt.rstrip().endswith("Assistant:") else "User: " + prompt + "\nAssistant:")[-(context//2):]+[SEP]
     z,h = model(torch.tensor([ids],device=DEVICE))
     result = []
     for _ in range(max_tokens):
@@ -256,7 +285,7 @@ def generate(model,vocab,context,prompt,max_tokens,temperature):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--train',action='store_true')
-    p.add_argument('--dataset')
+    p.add_argument('--dataset', default='WizardLM_evol_instruct_V2_143k.json')
     p.add_argument('--model',default='euler_puzzle.pt')
     p.add_argument('--export')
     p.add_argument('--prompt')
