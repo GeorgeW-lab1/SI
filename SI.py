@@ -119,18 +119,32 @@ class AssociationGenerator:
 
 
 class Vocabulary:
-    def __init__(self, pairs=None, size=15000, tokens=None):
-        if tokens is None:
-            counts = Counter(w for q,a in pairs for w in words(q)+words(a))
-            tokens = SPECIAL + [w for w,_ in counts.most_common(size-len(SPECIAL))]
-        self.tokens = tokens
-        self.stoi = {w:i for i,w in enumerate(tokens)}
+    def __init__(self, pairs=None, size=15000, tokenizer_json=None):
+        from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
+        if tokenizer_json is None:
+            self.tokenizer = Tokenizer(models.BPE(unk_token=SPECIAL[UNK]))
+            self.tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            self.tokenizer.decoder = decoders.ByteLevel()
+            trainer = trainers.BpeTrainer(
+                vocab_size=size, min_frequency=2, special_tokens=SPECIAL,
+                initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+            self.tokenizer.train_from_iterator(
+                (text for q, a in pairs for text in (q, a)), trainer=trainer,
+                length=2*len(pairs))
+        else:
+            self.tokenizer = Tokenizer.from_str(tokenizer_json)
+        self.tokens = [self.tokenizer.id_to_token(i) for i in range(self.tokenizer.get_vocab_size())]
+        if self.tokens[:len(SPECIAL)] != SPECIAL:
+            raise ValueError('Invalid BPE special token IDs')
 
     def encode(self, text):
-        return [self.stoi.get(w, UNK) for w in words(text)]
+        return self.tokenizer.encode(str(text), add_special_tokens=False).ids
 
     def decode(self, ids):
-        return ' '.join(self.tokens[i] for i in ids if i >= len(SPECIAL))
+        return self.tokenizer.decode(ids, skip_special_tokens=True)
+
+    def serialize(self):
+        return self.tokenizer.to_str()
 
 
 class InstructionDataset(Dataset):
@@ -243,9 +257,9 @@ def train(args):
         improved = val < best_val
         if improved:
             best_val, best_acc = val, acc
-        checkpoint = dict(model=model.state_dict(), tokens=vocab.tokens,
+        checkpoint = dict(model=model.state_dict(), tokens=vocab.tokens, tokenizer_json=vocab.serialize(),
                           width=args.width, layers=args.layers, context=args.context,
-                          architecture='association_puzzle', axiom=args.axiom,
+                          architecture='association_puzzle_bpe', axiom=args.axiom,
                           validated_epochs=trained_epochs, validation_accuracy=acc,
                           validation_loss=val)
         torch.save(checkpoint, args.model + '.latest')
@@ -258,9 +272,9 @@ def train(args):
 
 def load_model(path):
     c = torch.load(path,map_location=DEVICE,weights_only=True)
-    if c.get('architecture') != 'association_puzzle':
-        raise ValueError('Incompatible checkpoint; train the refactored architecture first.')
-    vocab = Vocabulary(tokens=c['tokens'])
+    if c.get('architecture') != 'association_puzzle_bpe':
+        raise ValueError('Incompatible checkpoint; retrain with the BPE tokenizer first.')
+    vocab = Vocabulary(tokenizer_json=c['tokenizer_json'])
     model = Model(len(vocab.tokens),c['width'],c['layers']).to(DEVICE)
     model.load_state_dict(c['model'])
     return model.eval(),vocab,c['context']
@@ -299,10 +313,10 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--train',action='store_true')
     p.add_argument('--dataset', default='WizardLM_evol_instruct_V2_143k.json')
-    p.add_argument('--model',default='euler_puzzle.pt')
+    p.add_argument('--model',default='euler_puzzle_bpe.pt')
     p.add_argument('--export')
     p.add_argument('--prompt')
-    for name,default in [('limit',100000),('width',390),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
+    for name,default in [('limit',100000),('width',390),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',1),('tokens',1000),('seed',42)]:
         p.add_argument('--'+name,type=int,default=default)
     for name,default in [('axiom',.01),('threshold',.1),('lr',.001),('temperature',.8)]:
         p.add_argument('--'+name,type=float,default=default)
@@ -313,7 +327,7 @@ def main():
         p.error('Invalid instruction shift parameters')
     if not all(math.isfinite(v) for v in (a.axiom,a.threshold,a.lr,a.temperature)) or a.axiom<0 or not 0<a.threshold<=1 or a.lr<=0 or a.temperature<0:
         p.error('Invalid numeric parameter')
-    if min(a.width,a.layers,a.batch,a.epochs,a.tokens)<1 or a.context<8 or a.vocab<6 or a.limit<0:
+    if min(a.width,a.layers,a.batch,a.epochs,a.tokens)<1 or a.context<8 or a.vocab<261 or a.limit<0:
         p.error('Invalid dimensions')
     random.seed(a.seed)
     torch.manual_seed(a.seed)
