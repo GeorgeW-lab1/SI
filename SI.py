@@ -6,6 +6,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import numpy as np
 import torch
+from torch import nn
+import torch.nn.functional as F
 from tqdm import tqdm
 T0 = time.time()
 PRETOK = re.compile(
@@ -170,6 +172,14 @@ class BPE:
     # ---------------- training (UTF-8-safe merges, token->bytes table instead of recursion)
     @staticmethod
     def train(text, n_merges):
+        def letters_only(text):
+            return ' '.join(
+                ''.join(
+                    c if c.isalpha() else ' '
+                    for c in text
+                ).split()
+            )
+        text = letters_only(text)
         if len(text) > 8_000_000:
             step = len(text) // 8
             text = "".join(text[i * step:i * step + 1_000_000] for i in range(8))
@@ -450,6 +460,174 @@ class WholeWords:
         return self.valid(tail + piece, final)
 
 
+class CVLM(nn.Module):
+    def __init__(self, vocab, width=32, context=3, pad=0):
+        super().__init__()
+        self.pad = pad
+        self.emb = nn.Embedding(vocab, width)
+        self.pos = nn.Embedding(context, width)
+        self.iota = nn.Linear(width, width)
+        self.concept = nn.Linear(width, width)
+        self.instruction_map = nn.Sequential(nn.Linear(width*3+64,128), nn.GELU(), nn.Linear(128,64))
+        self.mix = nn.Sequential(nn.Linear(width*2+64, width), nn.GELU(), nn.Linear(width,width))
+        self.norm = nn.LayerNorm(width)
+        self.out = nn.Linear(width,vocab)
+
+    def activate(self, ids, embedded=False):
+        x = ids if embedded else self.emb(ids)
+        iotas = self.iota(x).tanh()
+        count = torch.arange(1,x.size(1)+1,device=x.device,dtype=x.dtype)[None,:,None]
+        return iotas.cumsum(1)/count
+
+    def instruction_context(self, prefix, basis):
+        x = self.emb(prefix[:,1:-1] if prefix.size(1)>2 else prefix)
+        n = x.size(1)
+        first = x[:,:min(3,n)].mean(1)
+        last = x[:,-min(3,n):].mean(1)
+        semantic = basis[prefix[:,1:-1] if prefix.size(1)>2 else prefix].mean(1)
+        return F.normalize(self.instruction_map(torch.cat([first,last,x.mean(1),semantic],-1)),dim=-1)
+
+    def forward(self, ids, concept, goal, embedded=False):
+        x = (ids if embedded else self.emb(ids)) + self.pos(torch.arange(ids.size(1),device=ids.device))
+        w = torch.arange(1,x.size(1)+1,device=x.device,dtype=x.dtype)
+        local = (x*w[None,:,None]).sum(1)/w.sum()
+        h = self.norm(local+self.mix(torch.cat([local,self.concept(concept),goal],-1)))
+        return self.out(h)
+
+
+def split_records(rows, fraction, seed):
+    rows = list(dict.fromkeys(rows))
+    random.Random(seed).shuffle(rows)
+    if len(rows) < 2:
+        raise ValueError('Need at least two distinct records')
+    n = max(1, min(len(rows)-1, round(len(rows)*fraction)))
+    return rows[n:], rows[:n]
+
+
+def contextual_score(ref, gen):
+    semantic = (1+F.cosine_similarity(ref,gen,dim=-1))/2
+    return semantic, semantic
+
+
+def build_context_basis(tokenizer, rows, device, width=64):
+    # Fixed distributional features: neighbouring words contribute random projections.
+    g=torch.Generator().manual_seed(1234)
+    base=torch.randn(tokenizer.size+3,width,generator=g)
+    acc=base.clone()
+    for q,r in rows:
+        ids=torch.tensor(tokenizer.encode(q)+tokenizer.encode(r),dtype=torch.long)
+        for d in range(1,5):
+            if len(ids)>d:
+                acc.index_add_(0,ids[:-d],base[ids[d:]]/d)
+                acc.index_add_(0,ids[d:],base[ids[:-d]]/d)
+    return F.normalize(acc,dim=-1).to(device)
+
+
+def fixed_rep(x):
+    return x.mean(1)
+
+
+def anchored_context(model, anchor, continuation, history, goal):
+    # Fixed instruction context plus a causal rolling response context.
+    c = model.activate(anchor, embedded=True)
+    if continuation.size(1):
+        d = model.activate(continuation[:,-history:], embedded=True)
+        concept = (c[:,-1]+d[:,-1])/2
+    else:
+        concept = c[:,-1]
+    local = torch.cat([anchor[:,-3:], continuation[:,-3:]],1)[:,-3:]
+    if local.size(1)<3:
+        local=torch.cat([model.emb.weight[model.pad].view(1,1,-1).expand(anchor.size(0),3-local.size(1),-1),local],1)
+    return model(local,concept,goal,embedded=True)
+
+
+def derive_logits(logits, basis, anchor_context, generated_context=None, strength=3.0):
+    # Continuous contextual affinity, not a vocabulary exclusion mask.
+    context = anchor_context if generated_context is None else (4*anchor_context+generated_context)/5
+    affinity = F.normalize(context, dim=-1) @ F.normalize(basis, dim=-1).T
+    return logits + strength*affinity
+
+
+def contextual_rollout(model, prefix, target, basis, negative, temperature, history):
+    anchor=model.emb(prefix)
+    continuation=anchor[:,:0]
+    predicted=[]
+    anchor_context=model.instruction_context(prefix,basis)
+    for _ in range(target.size(1)):
+        logits=anchored_context(model,anchor,continuation,history,anchor_context)
+        evolving=torch.stack(predicted[-history:],1).mean(1) if predicted else None
+        logits=derive_logits(logits,basis,anchor_context,evolving)
+        logits = logits.clone()
+        logits[:, -3:] = float("-inf")
+        probs=(logits/temperature).softmax(-1)
+        predicted.append(probs@basis)
+        continuation=torch.cat([continuation,(probs@model.emb.weight).unsqueeze(1)],1)
+    gen=fixed_rep(torch.stack(predicted,1))
+    ref=fixed_rep(basis[target]); neg=fixed_rep(basis[negative])
+    positive=contextual_score(ref,gen)[0]
+    unrelated=contextual_score(neg,gen)[0]
+    alignment=contextual_score(ref,anchor_context)[0]
+    wrong=contextual_score(neg,anchor_context)[0]
+    adherence=contextual_score(anchor_context,gen)[0]
+    loss=(1-positive+F.relu(.15+unrelated-positive)+1-alignment+F.relu(.15+wrong-alignment)+.5*(1-adherence)).mean()
+    return loss,positive.mean(),unrelated.mean()
+
+
+
+class ContextStubs:
+    def __init__(self, bpe, pairs, device, epochs=3, horizon=12, history=64, seed=0):
+        self.bpe, self.device, self.history = bpe, device, history
+        self.model = CVLM(bpe.size+3, pad=bpe.size).to(device)
+        self.basis = build_context_basis(bpe, pairs, device)
+        opt = torch.optim.AdamW(self.model.parameters(), lr=.002)
+        rng = random.Random(seed)
+        examples = [(self.prefix(q), bpe.encode(r)[:horizon]) for q,r in pairs]
+        examples = [(q,r) for q,r in examples if r]
+        if not examples: raise ValueError('No response tokens')
+        for epoch in range(epochs):
+            rng.shuffle(examples)
+            self.model.train()
+            total = 0.
+            for q,r in tqdm(examples, desc=f'Context epoch {epoch+1}'):
+                other = rng.choice(examples)[1]
+                neg = (other*((len(r)+len(other)-1)//len(other)))[:len(r)]
+                y = torch.tensor([r], device=device)
+                n = torch.tensor([neg], device=device)
+                loss, _, _ = contextual_rollout(self.model,q,y,self.basis,n,.8,history)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.model.parameters(),1.)
+                opt.step()
+                total += loss.item()
+            log('Context loss:', round(total/len(examples),4))
+        self.model.eval()
+
+    def prefix(self, prompt):
+        return torch.tensor([[self.bpe.size]+self.bpe.encode(prompt)+[self.bpe.size+1]],device=self.device)
+
+    @torch.no_grad()
+    def instruction_stub(self, prompt):
+        prefix = self.prefix(prompt)
+        return self.model.emb(prefix), self.model.instruction_context(prefix,self.basis)
+
+    @torch.no_grad()
+    def concept_stub(self, anchor, goal, ids):
+        if ids:
+            recent = torch.tensor([ids[-self.history:]],device=self.device)
+            continuation = self.model.emb(recent)
+            evolving = self.basis[recent].mean(1)
+        else:
+            continuation = anchor[:,:0]
+            evolving = None
+        logits = anchored_context(self.model,anchor,continuation,self.history,goal)
+        return derive_logits(logits,self.basis,goal,evolving)[0,:self.bpe.size]
+
+    @torch.no_grad()
+    def score(self, goal, ids):
+        rep = self.basis[torch.tensor(ids,device=self.device)].mean(0)
+        return F.cosine_similarity(goal[0],rep,dim=0).item()
+
+
 class ResponseGenerator:
     """Sparse XOR n-gram transitions; no instruction retrieval or copying."""
     def __init__(self, bpe, pairs, order=3, device="cpu", batch_size=256):
@@ -504,7 +682,8 @@ class ResponseGenerator:
         for key,count in zip(u.tolist(),c.tolist()):
             self.condition[key//base][key%base] += count
 
-    def generate(self, prompt, rng, limit=1200, temperature=.8, min_tokens=600, attempts=2):
+    def generate(self, prompt, rng, limit=1200, temperature=.8, min_tokens=600, attempts=2, context=None, strength=2.):
+        anchor, goal = context.instruction_stub(prompt) if context else (None,None)
         query = set(self.bpe.encode(' '+' '.join(prompt.split())))
         affinity = Counter()
         for q in query:
@@ -556,7 +735,11 @@ class ResponseGenerator:
                 if not choices: break
                 ids_device = torch.tensor(choices, device=self.device, dtype=torch.long)
                 counts_device = torch.tensor([row[t] for t in choices], device=self.device, dtype=torch.float32)
-                logits = (counts_device.log() + bias[ids_device]) / temperature
+                logits = counts_device.log() + bias[ids_device]
+                if context is not None:
+                    contextual = context.concept_stub(anchor, goal, seq[1:])
+                    logits = logits + strength * contextual[ids_device]
+                logits = logits / temperature
                 t = choices[torch.multinomial(torch.softmax(logits,dim=0),1,generator=generator).item()]
                 seq.append(t)
                 tail, pending = states[t]
@@ -573,6 +756,8 @@ class ResponseGenerator:
             score += sum(affinity[t]/peak for t in seq[1:])/max(1,len(seq)-1)
             length = len(seq)-1
             score += .8 * length / limit
+            if context is not None:
+                score += strength * context.score(goal, seq[1:])
             if (length >= min_tokens, score if length >= min_tokens else length) > (best_length >= min_tokens, best_score if best_length >= min_tokens else best_length):
                 best, best_score, best_length = text, score, length
             if best_length >= target: break
@@ -612,7 +797,12 @@ def main():
     p.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
     p.add_argument('--batch-size', type=int, default=512)
     p.add_argument('--attempts', type=int, default=3)
+    p.add_argument('--context-epochs', type=int, default=3)
+    p.add_argument('--context-horizon', type=int, default=12)
+    p.add_argument('--history', type=int, default=64)
+    p.add_argument('--context-strength', type=float, default=2.)
     a=p.parse_args()
+    if min(a.context_epochs,a.context_horizon,a.history)<1 or a.context_strength<0: p.error("invalid context settings")
     if a.attempts < 1: p.error('attempts must be positive')
     if a.batch_size < 1: p.error('batch size must be positive')
     if a.device == 'cuda' and not torch.cuda.is_available(): p.error('CUDA unavailable in this PyTorch installation')
@@ -635,10 +825,12 @@ def main():
     if a.show_index:
         for i,row in list(seam.rows.items())[:10]: print(i, repr(bpe.tok_bytes[i]), [(z,i ^ z,c) for z,c in row.most_common(8)])
     response_gen=ResponseGenerator(bpe,pairs,device=device,batch_size=a.batch_size)
+    torch.manual_seed(a.seed)
+    context=ContextStubs(bpe,pairs,device,a.context_epochs,a.context_horizon,a.history,a.seed)
     rng=random.Random(a.seed)
     log(f"Compiled {len(response_gen.rows):,} response transition rows")
     def answer(q):
-        text=response_gen.generate(q,rng,a.response_tokens,a.temp,a.response_min_tokens,a.attempts)
+        text=response_gen.generate(q,rng,a.response_tokens,a.temp,a.response_min_tokens,a.attempts,context,a.context_strength)
         print("Response:", text if text else "[No terminal response generated]")
         if text and len(bpe.encode(text)) < a.response_min_tokens:
             log("Warning: no complete candidate reached the requested minimum length.")
