@@ -302,12 +302,12 @@ def main():
     p.add_argument('--model',default='euler_puzzle.pt')
     p.add_argument('--export')
     p.add_argument('--prompt')
-    for name,default in [('limit',10000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
+    for name,default in [('limit',100000),('width',390),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
         p.add_argument('--'+name,type=int,default=default)
     for name,default in [('axiom',.01),('threshold',.1),('lr',.001),('temperature',.8)]:
         p.add_argument('--'+name,type=float,default=default)
-    p.add_argument('--shift-start',type=float,default=.75)
-    p.add_argument('--shift-strength',type=float,default=.85)
+    p.add_argument('--shift-start',type=float,default=.1)
+    p.add_argument('--shift-strength',type=float,default=.55)
     a=p.parse_args()
     if not 0 <= a.shift_start < 1 or not 0 <= a.shift_strength <= 1:
         p.error('Invalid instruction shift parameters')
