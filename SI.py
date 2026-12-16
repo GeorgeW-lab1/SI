@@ -22,7 +22,7 @@ def words(text):
 
 def features(text):
     w = words(text)
-    return {" ".join(w[i:i + 3]) for i in range(len(w) - 2)} if len(w) >= 3 else set(w)
+    return {" ".join(w[i:i + 4]) for i in range(len(w) - 3)} if len(w) >= 4 else set(w)
 
 
 def load_dataset(path, limit):
