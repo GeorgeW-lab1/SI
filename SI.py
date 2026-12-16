@@ -21,7 +21,7 @@ EOS = 3
 
 def words(text):
     # Exclude numbers and symbols.
-    return re.findall(r"[a-z]+", str(text).lower())
+    return str(text).lower().split()
 
 
 def load_dataset(path, limit):
@@ -381,7 +381,7 @@ def main():
     p.add_argument("--lr", type=float, default=0.001)
 
     p.add_argument("--tokens", type=int, default=1000)
-    p.add_argument("--minimum", type=int, default=15)
+    p.add_argument("--minimum", type=int, default=600)
     p.add_argument("--temperature", type=float, default=0.7)
 
     args = p.parse_args()
