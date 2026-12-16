@@ -22,7 +22,7 @@ def words(text):
 
 def features(text):
     w = words(text)
-    return {" ".join(w[i:i + 4]) for i in range(len(w) - 3)} if len(w) >= 4 else set(w)
+    return {" ".join(w[i:i + 5]) for i in range(len(w) - 4)} if len(w) >= 5 else set(w)
 
 
 def load_dataset(path, limit):
@@ -260,7 +260,7 @@ def main():
     p.add_argument('--model',default='euler_puzzle.pt')
     p.add_argument('--export')
     p.add_argument('--prompt')
-    for name,default in [('limit',10000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
+    for name,default in [('limit',1000000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
         p.add_argument('--'+name,type=int,default=default)
     for name,default in [('axiom',.01),('threshold',.1),('lr',.001),('temperature',.8)]:
         p.add_argument('--'+name,type=float,default=default)
