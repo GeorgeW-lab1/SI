@@ -1,459 +1,292 @@
 import argparse
+import time
 import json
 import math
 import random
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
 
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-PAD = 0
-UNK = 1
-BOS = 2
-EOS = 3
+PAD, UNK, BOS, EOS, SEP = range(5)
+SPECIAL = ['<PAD>', '<UNK>', '<BOS>', '<EOS>', '<SEP>']
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
 def words(text):
-    # Exclude numbers and symbols.
-    return str(text).lower().split()
+    return re.findall(r'[a-zA-Z]+', str(text).lower())
+
+
+def features(text):
+    w = words(text)
+    return {" ".join(w[i:i + 3]) for i in range(len(w) - 2)} if len(w) >= 3 else set(w)
 
 
 def load_dataset(path, limit):
-    with open(path, encoding="utf-8-sig") as f:
-        if path.endswith(".jsonl"):
-            data = [json.loads(x) for x in f if x.strip()]
-        else:
-            data = json.load(f)
-
-    if isinstance(data, dict):
-        data = data.get("data", data.get("train", [data]))
-
-    records = []
-
-    for row in data:
-        q = row.get("instruction", row.get("prompt", ""))
-        q += " " + str(row.get("input", ""))
-        a = row.get("output", row.get("response", ""))
-
-        q, a = words(q), words(a)
-
-        if q and a:
-            records.append((q, a))
-
-        if len(records) >= limit:
-            break
-
-    return records
+    with open(path, encoding='utf-8-sig') as f:
+        data = (json.loads(line) for line in f if line.strip()) if path.endswith('.jsonl') else json.load(f)
+        if isinstance(data, dict):
+            data = data.get('data', data.get('train', [data]))
+        pairs = []
+        seen = set()
+        for r in data:
+            if not isinstance(r, dict):
+                continue
+            q = next((str(r[k]) for k in ('instruction','prompt','question','query','user') if r.get(k)), '')
+            q = (q + ' ' + str(r.get('input') or '')).strip()
+            a = next((str(r[k]) for k in ('output','response','answer','completion','text','assistant') if r.get(k)), '')
+            pair = (q, a)
+            if words(q) and words(a) and pair not in seen:
+                pairs.append(pair)
+                seen.add(pair)
+            if limit and len(pairs) >= limit:
+                break
+    if len(pairs) < 2:
+        raise ValueError('Need at least two valid examples')
+    return pairs
 
 
-def build_vocab(records, maximum):
-    counts = Counter()
+class AssociationGenerator:
+    def __init__(self, pairs, alpha, threshold):
+        self.pairs = pairs
+        self.alpha = alpha
+        self.threshold = threshold
+        self.contexts = [features(q) for q, a in pairs]
+        self.index = defaultdict(list)
+        for i, context in enumerate(self.contexts):
+            for feature in context:
+                self.index[feature].append(i)
 
-    for q, a in records:
-        counts.update(q)
-        counts.update(a)
+    def count(self, i):
+        context = self.contexts[i]
+        candidates = Counter()
+        for feature in context:
+            candidates.update(self.index[feature])
+        candidates.pop(i, None)
+        return sum(inter / (len(context) + len(self.contexts[j]) - inter) >= self.threshold
+                   for j, inter in candidates.items())
 
-    vocab = ["<pad>", "<unk>", "<bos>", "<eos>"]
-    vocab += [w for w, _ in counts.most_common(maximum - 4)]
+    def generate(self):
+        rows = []
+        for i, (q, a) in enumerate(self.pairs):
+            N = self.count(i)
+            rows.append(dict(instruction=q, response=a, e=math.e, N=N))
+            if (i + 1) % 1000 == 0:
+                print(f'Associations: {i+1}/{len(self.pairs)}', flush=True)
+        max_N = max(r['N'] for r in rows)
+        for r in rows:
+            # Shift growth scores to prevent overflow; floor prevents underflow.
+            x = math.exp(max(-60.0, self.alpha * (r['N'] - max_N)))
+            r['x'] = x
+            r['weight'] = math.exp(math.log(x))
+        rows = sorted(rows, key=lambda r: (r['weight'], r['N']))
+        mean = sum(r['weight'] for r in rows) / len(rows)
+        for r in rows:
+            r['train_weight'] = r['weight'] / mean
+        return rows
 
-    return vocab, {w: i for i, w in enumerate(vocab)}
+
+class Vocabulary:
+    def __init__(self, pairs=None, size=15000, tokens=None):
+        if tokens is None:
+            counts = Counter(w for q,a in pairs for w in words(q)+words(a))
+            tokens = SPECIAL + [w for w,_ in counts.most_common(size-len(SPECIAL))]
+        self.tokens = tokens
+        self.stoi = {w:i for i,w in enumerate(tokens)}
+
+    def encode(self, text):
+        return [self.stoi.get(w, UNK) for w in words(text)]
+
+    def decode(self, ids):
+        return ' '.join(self.tokens[i] for i in ids if i >= len(SPECIAL))
 
 
-def encode(tokens, stoi):
-    return [stoi.get(w, UNK) for w in tokens]
+class InstructionDataset(Dataset):
+    def __init__(self, rows, vocab, context):
+        self.rows, self.vocab, self.context = rows, vocab, context
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        r = self.rows[i]
+        q = self.vocab.encode(r['instruction'])[:self.context//2]
+        a = self.vocab.encode(r['response'])
+        available = self.context - len(q) - 2
+        # Do not teach premature EOS on truncated responses.
+        seq = [BOS] + q + [SEP] + a[:available]
+        if len(a) <= available:
+            seq.append(EOS)
+        x, y = seq[:-1], seq[1:]
+        y[:len(q)+1] = [-100]*(len(q)+1)
+        pad = self.context-len(x)
+        return (torch.tensor(x+[PAD]*pad), torch.tensor(y+[-100]*pad),
+                torch.tensor(r.get('train_weight', 1.0), dtype=torch.float32))
 
 
-class NALM(nn.Module):
-
-    def __init__(self, vocab, width=96):
+class Model(nn.Module):
+    def __init__(self, vocab, width, layers, candidates=4):
         super().__init__()
+        self.K = candidates
+        self.embedding = nn.Embedding(vocab, width, padding_idx=PAD)
+        self.context = nn.GRU(width, width, layers, batch_first=True)
+        self.constructor = nn.Linear(width, candidates * width)
+        self.selector = nn.Linear(width, 1)
+        self.norm = nn.LayerNorm(width)
+        self.output = nn.Linear(width, vocab)
 
-        self.embedding = nn.Embedding(
-            vocab, width, padding_idx=PAD
-        )
-
-        self.trigram = nn.Sequential(
-            nn.Linear(width * 3, width),
-            nn.GELU(),
-            nn.LayerNorm(width)
-        )
-
-        self.instruction_encoder = nn.GRU(width, width, batch_first=True)
-        self.context = nn.Sequential(
-            nn.Linear(width, width),
-            nn.GELU()
-        )
-
-        self.semantic = nn.Linear(width * 2, width)
-        self.instruction_gate = nn.Linear(width, width)
-        self.readout = nn.Linear(width, vocab)
-
-        self.axiom = nn.Linear(width, width)
-
-    def forward(self, instruction, trigram,
-                N=100.0, alpha=0.8):
-
-        # Instruction semantics.
-        emb = self.embedding(instruction)
-        mask = (instruction != PAD).unsqueeze(-1)
-
-        encoded, _ = self.instruction_encoder(emb)
-        lengths = mask.squeeze(-1).sum(1).clamp_min(1)
-        q = self.context(encoded[torch.arange(emb.size(0), device=emb.device), lengths - 1])
-
-        # Three-word local context.
-        t = self.embedding(trigram).flatten(1)
-        t = self.trigram(t)
-
-        # Combined semantic state.
-        h = torch.tanh(
-            self.semantic(torch.cat([q, t], dim=-1))
-        )
-
-        h = h + torch.tanh(self.instruction_gate(q))
-        base_logits = self.readout(h)
-
-        # Candidate semantic compatibility.
-        candidate = F.normalize(
-            self.embedding.weight, dim=-1
-        )
-
-        state = F.normalize(h, dim=-1)
-
-        similarity = state @ candidate.T
-
-        # e = semantic incompatibility.
-        instruction_similarity = F.normalize(q, dim=-1) @ candidate.T
-        e = (1.0 - (0.5 * similarity + 0.5 * instruction_similarity)) / 2.0
-
-        # Trainable axiomatic constraint strength.
-        axiom_state = F.normalize(
-            self.axiom(h), dim=-1
-        )
-
-        axiom = torch.sigmoid(
-            4.0 * (axiom_state @ candidate.T)
-        )
-
-        # A = N^(-e * alpha * axiom)
-        penalty = (
-            math.log(max(1.0, N))
-            * e
-            * alpha
-            * axiom
-        )
-
-        # Equivalent to multiplying probability
-        # by inverse exponential association.
-        logits = base_logits - penalty
-
-        return logits, e, axiom
-
-
-def make_examples(records, stoi, qsize=64):
-    examples = []
-
-    for q, a in records:
-
-        q = encode(q, stoi)[:qsize]
-        q += [PAD] * (qsize - len(q))
-
-        response = [BOS] * 3
-        response += encode(a[:256], stoi)
-        response += [EOS]
-
-        for i in range(3, len(response)):
-            examples.append((
-                q,
-                response[i-3:i],
-                response[i]
-            ))
-
-    return examples
-
-
-def batches(examples, batch_size):
-    random.shuffle(examples)
-
-    for i in range(0, len(examples), batch_size):
-        batch = examples[i:i + batch_size]
-
-        q, t, y = zip(*batch)
-
-        yield (
-            torch.tensor(q, device=DEVICE),
-            torch.tensor(t, device=DEVICE),
-            torch.tensor(y, device=DEVICE)
-        )
-
-
-def train(args):
-
-    records = load_dataset(args.dataset, args.limit)
-
-    if len(records) < 2:
-        raise ValueError("At least two usable instruction records are required.")
-
-    random.Random(42).shuffle(records)
-    cut = max(1, int(len(records) * 0.9))
-    train_records, test_records = records[:cut], records[cut:]
-    vocab, stoi = build_vocab(train_records, args.vocab)
-    examples = make_examples(train_records, stoi)
-    test_examples = make_examples(test_records, stoi)
-
-    model = NALM(len(vocab), args.width).to(DEVICE)
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr
-    )
-
-    print("Device:", DEVICE)
-    print("Vocabulary:", len(vocab))
-    print("Training examples:", len(examples))
-
-    for epoch in range(args.epochs):
-
-        model.train()
-        loss_sum = 0.0
-        correct = 0
-        count = 0
-        steps = 0
-
-        # Increase axiomatic restriction over training.
-        fraction = (epoch + 1) / args.epochs
-        N = math.exp(math.log(args.N) * fraction)
-
-        for q, t, y in batches(examples, args.batch):
-
-            logits, e, axiom = model(
-                q, t, N, args.alpha
-            )
-
-            prediction_loss = F.cross_entropy(logits, y)
-
-            # Contrast correct instructions with mismatched instructions.
-            wrong_q = q.roll(1, dims=0)
-            wrong_logits, _, _ = model(wrong_q, t, N, args.alpha)
-            good = F.log_softmax(logits, dim=-1).gather(1, y[:, None]).squeeze(1)
-            bad = F.log_softmax(wrong_logits, dim=-1).gather(1, y[:, None]).squeeze(1)
-            distinct = (q != wrong_q).any(dim=1)
-            instruct_loss = (F.relu(0.5 - good + bad) * distinct).sum() / distinct.sum().clamp_min(1)
-
-            # Correct response words should remain
-            # semantically compatible.
-            semantic_loss = e.gather(
-                1, y.unsqueeze(1)
-            ).mean()
-
-            # Train a constraint to be weaker for
-            # correct words than sampled alternatives.
-            negative = torch.randint(
-                0, len(vocab), y.shape,
-                device=DEVICE
-            )
-
-            valid = negative != y
-
-            positive_a = axiom.gather(
-                1, y.unsqueeze(1)
-            ).squeeze(1)
-
-            negative_a = axiom.gather(
-                1, negative.unsqueeze(1)
-            ).squeeze(1)
-
-            constraint_loss = (
-                positive_a.mean()
-                + ((1 - negative_a) * valid).sum()
-                / valid.sum().clamp_min(1)
-            )
-
-            loss = (
-                prediction_loss
-                + 0.5 * instruct_loss
-                + 0.15 * semantic_loss
-                + 0.05 * constraint_loss
-            )
-
-            optimizer.zero_grad()
-            loss.backward()
-
-            nn.utils.clip_grad_norm_(
-                model.parameters(), 1.0
-            )
-
-            optimizer.step()
-
-            loss_sum += loss.item()
-            correct += (
-                logits.argmax(-1) == y
-            ).sum().item()
-
-            count += y.numel()
-            steps += 1
-
-        print(
-            f"Epoch {epoch+1}/{args.epochs} "
-            f"N={N:.2f} "
-            f"Loss={loss_sum/max(steps,1):.4f} "
-            f"Accuracy={correct/max(count,1):.2%}"
-        )
-
-        model.eval()
-        with torch.no_grad():
-            hits = total = 0
-            gap = 0.0
-            pairs = 0
-            for q, t, y in batches(test_examples, args.batch):
-                z, _, _ = model(q, t, N, args.alpha)
-                wrong = q.roll(1, dims=0)
-                wz, _, _ = model(wrong, t, N, args.alpha)
-                valid = (q != wrong).any(1)
-                diff = (z.log_softmax(-1) - wz.log_softmax(-1)).gather(1, y[:, None]).squeeze(1)
-                gap += (diff * valid).sum().item()
-                pairs += valid.sum().item()
-                hits += (z.argmax(-1) == y).sum().item()
-                total += y.numel()
-            print(f"Validation accuracy={hits/max(1,total):.2%} | Instruction gap={gap/max(1,pairs):.4f} | Pairs={pairs}")
-
-    torch.save({
-        "model": model.state_dict(),
-        "vocab": vocab,
-        "width": args.width
-    }, args.model)
-
-    print("Saved:", args.model)
+    def forward(self, x, hidden=None):
+        h, hidden = self.context(self.embedding(x), hidden)
+        B,T,D = h.shape
+        candidates = self.constructor(h).reshape(B,T,self.K,D).tanh()
+        probabilities = self.selector(candidates).softmax(dim=2)
+        solution = (candidates * probabilities).sum(dim=2)
+        return self.output(self.norm(h + solution)), hidden
 
 
 @torch.no_grad()
-def generate(model, prompt, vocab, args):
-
-    stoi = {w: i for i, w in enumerate(vocab)}
-
-    q = encode(words(prompt), stoi)[:64]
-    q += [PAD] * (64 - len(q))
-
-    q = torch.tensor(
-        [q], device=DEVICE
-    )
-
-    history = [BOS] * 3
-    output = []
-
+def validate(model, loader):
     model.eval()
+    loss = correct = count = 0
+    for x,y,_ in loader:
+        x,y = x.to(DEVICE),y.to(DEVICE)
+        z,_ = model(x)
+        loss += F.cross_entropy(z.flatten(0,1), y.flatten(), ignore_index=-100, reduction='sum').item()
+        mask = y.ne(-100)
+        correct += ((z.argmax(-1)==y)&mask).sum().item()
+        count += mask.sum().item()
+    if count == 0:
+        raise RuntimeError("Validation contains no target tokens; epoch not counted.")
+    return loss/count, correct/count
 
-    for step in range(args.tokens):
 
-        t = torch.tensor(
-            [history[-3:]], device=DEVICE
-        )
+def train(args):
+    pairs = load_dataset(args.dataset, args.limit)
+    random.shuffle(pairs)
+    split = max(1,min(len(pairs)-1,int(.9*len(pairs))))
+    train_pairs, test_pairs = pairs[:split], pairs[split:]
+    rows = AssociationGenerator(train_pairs,args.axiom,args.threshold).generate()
+    print('Device:',DEVICE,'Training:',len(rows),'Validation:',len(test_pairs))
+    print('N min/max:',min(r['N'] for r in rows),max(r['N'] for r in rows))
+    print('Weight min/max:',rows[0]['weight'],rows[-1]['weight'])
+    if args.export:
+        with open(args.export,'w',encoding='utf-8') as f:
+            json.dump(rows,f,indent=2)
+    vocab = Vocabulary(train_pairs,args.vocab)
+    test_rows = [dict(instruction=q,response=a) for q,a in test_pairs]
+    loader = DataLoader(InstructionDataset(rows,vocab,args.context),batch_size=args.batch,shuffle=True)
+    test = DataLoader(InstructionDataset(test_rows,vocab,args.context),batch_size=args.batch)
+    model = Model(len(vocab.tokens),args.width,args.layers).to(DEVICE)
+    opt = torch.optim.AdamW(model.parameters(),lr=args.lr)
+    # Baseline validation is not a trained epoch.
+    best_val, best_acc = validate(model, test)
+    if not all(map(math.isfinite, (best_val, best_acc))):
+        raise RuntimeError('Invalid baseline validation')
+    trained_epochs = 0
+    best_val, best_acc = float('inf'), 0.0
+    parameters = sum(p.numel() for p in model.parameters())
+    print(f'Fixed parameters: {parameters:,} | Train batches: {len(loader)} | Validation batches: {len(test)}')
 
-        logits, e, axiom = model(
-            q, t, args.N, args.alpha
-        )
+    while trained_epochs < args.epochs:
+        started = time.perf_counter()
+        model.train()
+        total = 0.0
+        for step,(x,y,w) in enumerate(loader,1):
+            x,y,w = x.to(DEVICE),y.to(DEVICE),w.to(DEVICE)
+            opt.zero_grad(set_to_none=True)
+            z,_ = model(x)
+            losses = F.cross_entropy(z.flatten(0,1),y.flatten(),ignore_index=-100,reduction='none').view_as(y)
+            per_example = losses.sum(1)/y.ne(-100).sum(1).clamp_min(1)
+            loss = (per_example*w).mean()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(),1.0)
+            opt.step()
+            total += loss.item()
+            if step%25==0:
+                print(f'Pending epoch {trained_epochs+1} | Batch {step}/{len(loader)} | Loss {total/step:.4f}',flush=True)
+        val,acc = validate(model,test)
+        if not all(map(math.isfinite, (val, acc, total))):
+            raise RuntimeError('Nonfinite training or validation; epoch not counted')
+        trained_epochs += 1
+        improved = val < best_val
+        if improved:
+            best_val, best_acc = val, acc
+        checkpoint = dict(model=model.state_dict(), tokens=vocab.tokens,
+                          width=args.width, layers=args.layers, context=args.context,
+                          architecture='association_puzzle', axiom=args.axiom,
+                          validated_epochs=trained_epochs, validation_accuracy=acc,
+                          validation_loss=val)
+        torch.save(checkpoint, args.model + '.latest')
+        if improved:
+            torch.save(checkpoint, args.model)
+        print(f'Validated epoch {trained_epochs}/{args.epochs} | train={total/len(loader):.4f} | val={val:.4f} | accuracy={acc:.2%} | best-loss checkpoint={improved} | seconds={time.perf_counter()-started:.2f}', flush=True)
+    print(f'Finished: {trained_epochs} validated epochs. Best validation loss: {best_val:.4f}')
+    return load_model(args.model)
 
-        logits = logits[0].clone()
 
-        # Prevent unknown words and control tokens.
-        logits[PAD] = -torch.inf
-        logits[UNK] = -torch.inf
-        logits[BOS] = -torch.inf
+def load_model(path):
+    c = torch.load(path,map_location=DEVICE,weights_only=True)
+    if c.get('architecture') != 'association_puzzle':
+        raise ValueError('Incompatible checkpoint; train the refactored architecture first.')
+    vocab = Vocabulary(tokens=c['tokens'])
+    model = Model(len(vocab.tokens),c['width'],c['layers']).to(DEVICE)
+    model.load_state_dict(c['model'])
+    return model.eval(),vocab,c['context']
 
-        # Prevent premature termination.
-        if step < args.minimum:
-            logits[EOS] = -torch.inf
 
-        # Discourage repetition.
-        for token, count in Counter(output).items():
-            logits[token] -= 0.5 * count
-
-        logits /= max(args.temperature, 0.001)
-
-        k = min(40, len(vocab))
-        values, indices = torch.topk(logits, k)
-
-        probs = F.softmax(values, dim=-1)
-
-        selected = torch.multinomial(probs, 1)
-        token = indices[selected].item()
-
-        if token == EOS:
+@torch.no_grad()
+def generate(model,vocab,context,prompt,max_tokens,temperature):
+    ids = [BOS]+vocab.encode(prompt)[:context//2]+[SEP]
+    z,h = model(torch.tensor([ids],device=DEVICE))
+    result = []
+    for _ in range(max_tokens):
+        logits = z[:,-1,:].clone()
+        logits[:,[PAD,UNK,BOS,SEP]] = -float('inf')
+        token = logits.argmax(-1,keepdim=True) if temperature==0 else torch.multinomial(torch.softmax(logits/temperature,dim=-1),1)
+        if token.item()==EOS:
             break
-
-        history.append(token)
-        output.append(token)
-
-    return " ".join(vocab[i] for i in output)
+        result.append(token.item())
+        z,h = model(token,h)
+    return vocab.decode(result)
 
 
 def main():
-
-    p = argparse.ArgumentParser()
-
-    p.add_argument("--dataset")
-    p.add_argument("--train", action="store_true")
-    p.add_argument("--model", default="nalm_instruct.pt")
-
-    p.add_argument("--N", type=float, default=100)
-    p.add_argument("--alpha", type=float, default=0.8)
-
-    p.add_argument("--limit", type=int, default=3000)
-    p.add_argument("--vocab", type=int, default=8000)
-    p.add_argument("--width", type=int, default=96)
-
-    p.add_argument("--epochs", type=int, default=10)
-    p.add_argument("--batch", type=int, default=128)
-    p.add_argument("--lr", type=float, default=0.001)
-
-    p.add_argument("--tokens", type=int, default=1500)
-    p.add_argument("--minimum", type=int, default=5)
-    p.add_argument("--temperature", type=float, default=0.7)
-
-    args = p.parse_args()
-
-    if args.N < 1 or not 0 <= args.alpha <= 1:
-        p.error("N must be >= 1 and alpha between 0 and 1.")
-
-    if args.train:
-        if not args.dataset:
-            p.error("--train requires --dataset")
-        train(args)
-
-    checkpoint = torch.load(
-        args.model,
-        map_location=DEVICE,
-        weights_only=True
-    )
-
-    vocab = checkpoint["vocab"]
-
-    model = NALM(
-        len(vocab), checkpoint["width"]
-    ).to(DEVICE)
-
-    model.load_state_dict(checkpoint["model"])
-
-    print(f"N={args.N} | Axiomation={args.alpha}")
-
+    p=argparse.ArgumentParser()
+    p.add_argument('--train',action='store_true')
+    p.add_argument('--dataset')
+    p.add_argument('--model',default='euler_puzzle.pt')
+    p.add_argument('--export')
+    p.add_argument('--prompt')
+    for name,default in [('limit',10000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
+        p.add_argument('--'+name,type=int,default=default)
+    for name,default in [('axiom',.01),('threshold',.1),('lr',.001),('temperature',.8)]:
+        p.add_argument('--'+name,type=float,default=default)
+    a=p.parse_args()
+    if not all(math.isfinite(v) for v in (a.axiom,a.threshold,a.lr,a.temperature)) or a.axiom<0 or not 0<a.threshold<=1 or a.lr<=0 or a.temperature<0:
+        p.error('Invalid numeric parameter')
+    if min(a.width,a.layers,a.batch,a.epochs,a.tokens)<1 or a.context<8 or a.vocab<6 or a.limit<0:
+        p.error('Invalid dimensions')
+    random.seed(a.seed)
+    torch.manual_seed(a.seed)
+    if a.train and not a.dataset:
+        p.error('--train requires --dataset')
+    model,vocab,context=train(a) if a.train else load_model(a.model)
+    if a.prompt:
+        print('Response:',generate(model,vocab,context,a.prompt,a.tokens,a.temperature))
+        return
     while True:
         try:
-            prompt = input("\nInstruction> ").strip()
-        except (EOFError, KeyboardInterrupt):
+            q=input('Instruction> ').strip()
+        except (EOFError,KeyboardInterrupt):
             break
-
-        if prompt.lower() in ("exit", "quit"):
+        if q.lower() in ('exit','quit'):
             break
-
-        if prompt:
-            print("Response:", generate(
-                model, prompt, vocab, args
-            ))
+        if q:
+            print('Response:',generate(model,vocab,context,q,a.tokens,a.temperature))
 
 
-if __name__ == "__main__":
+if __name__=='__main__':
     main()
