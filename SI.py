@@ -267,12 +267,25 @@ def load_model(path):
 
 
 @torch.no_grad()
-def generate(model,vocab,context,prompt,max_tokens,temperature):
-    ids = [BOS]+vocab.encode(prompt if prompt.rstrip().endswith("Assistant:") else "User: " + prompt + "\nAssistant:")[-(context//2):]+[SEP]
+def generate(model,vocab,context,prompt,max_tokens,temperature,
+             shift_start=.75, shift_strength=.85):
+    model.eval()
+    instruction = prompt if prompt.rstrip().endswith("Assistant:") else "User: " + prompt + "\nAssistant:"
+    ids = [BOS]+vocab.encode(instruction)[-(context//2):]+[SEP]
     z,h = model(torch.tensor([ids],device=DEVICE))
     result = []
-    for _ in range(max_tokens):
+    for step in range(max_tokens):
+        progress = step / max(1, max_tokens-1)
+        u = max(0.0, min(1.0, (progress-shift_start)/(1.0-shift_start)))
+        weight = shift_strength * u*u*(3.0-2.0*u)
         logits = z[:,-1,:].clone()
+        if weight > 0:
+            # Replay the instruction and recent response as a fresh context.
+            # Predict an appendage, rather than copying instruction tokens.
+            room = max(0, context-len(ids))
+            recent = result[-room:] if room else []
+            anchor_z,_ = model(torch.tensor([ids+recent],device=DEVICE))
+            logits = (1.0-weight)*logits + weight*anchor_z[:,-1,:]
         logits[:,[PAD,UNK,BOS,SEP]] = -float('inf')
         token = logits.argmax(-1,keepdim=True) if temperature==0 else torch.multinomial(torch.softmax(logits/temperature,dim=-1),1)
         if token.item()==EOS:
@@ -289,11 +302,15 @@ def main():
     p.add_argument('--model',default='euler_puzzle.pt')
     p.add_argument('--export')
     p.add_argument('--prompt')
-    for name,default in [('limit',1000000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
+    for name,default in [('limit',10000),('width',128),('layers',2),('vocab',15000),('context',128),('batch',16),('epochs',10),('tokens',1000),('seed',42)]:
         p.add_argument('--'+name,type=int,default=default)
     for name,default in [('axiom',.01),('threshold',.1),('lr',.001),('temperature',.8)]:
         p.add_argument('--'+name,type=float,default=default)
+    p.add_argument('--shift-start',type=float,default=.75)
+    p.add_argument('--shift-strength',type=float,default=.85)
     a=p.parse_args()
+    if not 0 <= a.shift_start < 1 or not 0 <= a.shift_strength <= 1:
+        p.error('Invalid instruction shift parameters')
     if not all(math.isfinite(v) for v in (a.axiom,a.threshold,a.lr,a.temperature)) or a.axiom<0 or not 0<a.threshold<=1 or a.lr<=0 or a.temperature<0:
         p.error('Invalid numeric parameter')
     if min(a.width,a.layers,a.batch,a.epochs,a.tokens)<1 or a.context<8 or a.vocab<6 or a.limit<0:
@@ -304,7 +321,7 @@ def main():
         p.error('--train requires --dataset')
     model,vocab,context=train(a) if a.train else load_model(a.model)
     if a.prompt:
-        print('Response:',generate(model,vocab,context,a.prompt,a.tokens,a.temperature))
+        print('Response:',generate(model,vocab,context,a.prompt,a.tokens,a.temperature,a.shift_start,a.shift_strength))
         return
     while True:
         try:
@@ -314,7 +331,7 @@ def main():
         if q.lower() in ('exit','quit'):
             break
         if q:
-            print('Response:',generate(model,vocab,context,q,a.tokens,a.temperature))
+            print('Response:',generate(model,vocab,context,q,a.tokens,a.temperature,a.shift_start,a.shift_strength))
 
 
 if __name__=='__main__':
