@@ -1,4 +1,3 @@
-
 import argparse
 import json
 import math
@@ -84,12 +83,14 @@ class NALM(nn.Module):
             nn.LayerNorm(width)
         )
 
+        self.instruction_encoder = nn.GRU(width, width, batch_first=True)
         self.context = nn.Sequential(
             nn.Linear(width, width),
             nn.GELU()
         )
 
         self.semantic = nn.Linear(width * 2, width)
+        self.instruction_gate = nn.Linear(width, width)
         self.readout = nn.Linear(width, vocab)
 
         self.axiom = nn.Linear(width, width)
@@ -101,9 +102,9 @@ class NALM(nn.Module):
         emb = self.embedding(instruction)
         mask = (instruction != PAD).unsqueeze(-1)
 
-        q = (emb * mask).sum(1)
-        q = q / mask.sum(1).clamp_min(1)
-        q = self.context(q)
+        encoded, _ = self.instruction_encoder(emb)
+        lengths = mask.squeeze(-1).sum(1).clamp_min(1)
+        q = self.context(encoded[torch.arange(emb.size(0), device=emb.device), lengths - 1])
 
         # Three-word local context.
         t = self.embedding(trigram).flatten(1)
@@ -114,6 +115,7 @@ class NALM(nn.Module):
             self.semantic(torch.cat([q, t], dim=-1))
         )
 
+        h = h + torch.tanh(self.instruction_gate(q))
         base_logits = self.readout(h)
 
         # Candidate semantic compatibility.
@@ -126,7 +128,8 @@ class NALM(nn.Module):
         similarity = state @ candidate.T
 
         # e = semantic incompatibility.
-        e = (1.0 - similarity) / 2.0
+        instruction_similarity = F.normalize(q, dim=-1) @ candidate.T
+        e = (1.0 - (0.5 * similarity + 0.5 * instruction_similarity)) / 2.0
 
         # Trainable axiomatic constraint strength.
         axiom_state = F.normalize(
@@ -161,7 +164,7 @@ def make_examples(records, stoi, qsize=64):
         q += [PAD] * (qsize - len(q))
 
         response = [BOS] * 3
-        response += encode(a, stoi)
+        response += encode(a[:256], stoi)
         response += [EOS]
 
         for i in range(3, len(response)):
@@ -193,12 +196,15 @@ def train(args):
 
     records = load_dataset(args.dataset, args.limit)
 
-    if not records:
-        raise ValueError("No usable instruction records.")
+    if len(records) < 2:
+        raise ValueError("At least two usable instruction records are required.")
 
-    vocab, stoi = build_vocab(records, args.vocab)
-
-    examples = make_examples(records, stoi)
+    random.Random(42).shuffle(records)
+    cut = max(1, int(len(records) * 0.9))
+    train_records, test_records = records[:cut], records[cut:]
+    vocab, stoi = build_vocab(train_records, args.vocab)
+    examples = make_examples(train_records, stoi)
+    test_examples = make_examples(test_records, stoi)
 
     model = NALM(len(vocab), args.width).to(DEVICE)
 
@@ -228,9 +234,15 @@ def train(args):
                 q, t, N, args.alpha
             )
 
-            prediction_loss = F.cross_entropy(
-                logits, y
-            )
+            prediction_loss = F.cross_entropy(logits, y)
+
+            # Contrast correct instructions with mismatched instructions.
+            wrong_q = q.roll(1, dims=0)
+            wrong_logits, _, _ = model(wrong_q, t, N, args.alpha)
+            good = F.log_softmax(logits, dim=-1).gather(1, y[:, None]).squeeze(1)
+            bad = F.log_softmax(wrong_logits, dim=-1).gather(1, y[:, None]).squeeze(1)
+            distinct = (q != wrong_q).any(dim=1)
+            instruct_loss = (F.relu(0.5 - good + bad) * distinct).sum() / distinct.sum().clamp_min(1)
 
             # Correct response words should remain
             # semantically compatible.
@@ -263,6 +275,7 @@ def train(args):
 
             loss = (
                 prediction_loss
+                + 0.5 * instruct_loss
                 + 0.15 * semantic_loss
                 + 0.05 * constraint_loss
             )
@@ -290,6 +303,23 @@ def train(args):
             f"Loss={loss_sum/max(steps,1):.4f} "
             f"Accuracy={correct/max(count,1):.2%}"
         )
+
+        model.eval()
+        with torch.no_grad():
+            hits = total = 0
+            gap = 0.0
+            pairs = 0
+            for q, t, y in batches(test_examples, args.batch):
+                z, _, _ = model(q, t, N, args.alpha)
+                wrong = q.roll(1, dims=0)
+                wz, _, _ = model(wrong, t, N, args.alpha)
+                valid = (q != wrong).any(1)
+                diff = (z.log_softmax(-1) - wz.log_softmax(-1)).gather(1, y[:, None]).squeeze(1)
+                gap += (diff * valid).sum().item()
+                pairs += valid.sum().item()
+                hits += (z.argmax(-1) == y).sum().item()
+                total += y.numel()
+            print(f"Validation accuracy={hits/max(1,total):.2%} | Instruction gap={gap/max(1,pairs):.4f} | Pairs={pairs}")
 
     torch.save({
         "model": model.state_dict(),
@@ -367,7 +397,7 @@ def main():
 
     p.add_argument("--dataset")
     p.add_argument("--train", action="store_true")
-    p.add_argument("--model", default="nalm.pt")
+    p.add_argument("--model", default="nalm_instruct.pt")
 
     p.add_argument("--N", type=float, default=100)
     p.add_argument("--alpha", type=float, default=0.8)
@@ -380,8 +410,8 @@ def main():
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--lr", type=float, default=0.001)
 
-    p.add_argument("--tokens", type=int, default=1000)
-    p.add_argument("--minimum", type=int, default=600)
+    p.add_argument("--tokens", type=int, default=1500)
+    p.add_argument("--minimum", type=int, default=5)
     p.add_argument("--temperature", type=float, default=0.7)
 
     args = p.parse_args()
@@ -412,7 +442,7 @@ def main():
 
     while True:
         try:
-            prompt = input("\nPrompt> ").strip()
+            prompt = input("\nInstruction> ").strip()
         except (EOFError, KeyboardInterrupt):
             break
 
