@@ -17,7 +17,7 @@ DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
 def words(text):
-    return re.findall(r'[a-zA-Z]+', str(text).lower())
+    return str(text).lower().split()
 
 
 def features(text):
