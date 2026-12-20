@@ -1,10 +1,10 @@
 import json
-import re
 import math
 import random
 import time
 import pickle
 import os
+import sys
 
 from collections import Counter, defaultdict
 
@@ -14,16 +14,17 @@ from tokenizers.trainers import BpeTrainer
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.decoders import ByteLevel as ByteDecoder
 
+
 # ==========================================
 # UNIVERSAL CAUSAL ORTHOGONALITY
-# Trigram BPE Language Model
+# Unfiltered Trigram BPE Language Model
 # George Wagenknecht
 # ==========================================
 
 DATASET = "alpaca_gpt4_data.json"
 
-MODEL_FILE = "uco_bpe.pkl"
-TOKENIZER_FILE = "uco_tokenizer.json"
+MODEL_FILE = "uco_bpe_all_symbols.pkl"
+TOKENIZER_FILE = "uco_tokenizer_all_symbols.json"
 
 P = 0.5
 EPS = 1e-12
@@ -35,7 +36,7 @@ TEST_LIMIT = 10000
 CONTEXT = 3
 GENERATE_LENGTH = 512
 
-TEMPERATURE = 0.8
+TEMPERATURE = 1.8
 TOP_K = 40
 
 SMOOTHING = 0.01
@@ -44,16 +45,33 @@ SEED = 42
 
 random.seed(SEED)
 
+# Unicode console support
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(
+        encoding="utf-8",
+        errors="backslashreplace"
+    )
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(
+        encoding="utf-8"
+    )
+
 
 # ==========================================
-# DATASET
+# DATASET - NO CHARACTER FILTERING
 # ==========================================
 
 def load_dataset(path):
 
     if path.lower().endswith(".txt"):
 
-        with open(path, encoding="utf-8") as f:
+        with open(
+            path,
+            encoding="utf-8",
+            newline=""
+        ) as f:
 
             return [f.read()]
 
@@ -75,8 +93,8 @@ def load_dataset(path):
 
         elif isinstance(record, dict):
 
-            text = " ".join(
-                str(record.get(key, ""))
+            text = "\n".join(
+                str(record[key])
                 for key in (
                     "instruction",
                     "input",
@@ -84,14 +102,20 @@ def load_dataset(path):
                     "text",
                     "response"
                 )
+                if key in record
+                and record[key] is not None
             )
 
         else:
 
-            continue
+            text = json.dumps(
+                record,
+                ensure_ascii=False
+            )
 
+        # No filtering or whitespace stripping
 
-        if len(text.split()) > 3:
+        if text:
 
             documents.append(text)
 
@@ -99,29 +123,28 @@ def load_dataset(path):
 
 
 # ==========================================
-# BPE TOKENIZER
+# UNFILTERED BYTE LEVEL BPE TOKENIZER
 # ==========================================
 
 def train_tokenizer(documents):
 
     tokenizer = Tokenizer(
-        BPE(unk_token="[UNK]")
+        BPE(
+            unk_token=None
+        )
     )
 
     tokenizer.pre_tokenizer = ByteLevel(
-        add_prefix_space=False
+        add_prefix_space=False,
+        use_regex=False
     )
 
     tokenizer.decoder = ByteDecoder()
 
     trainer = BpeTrainer(
         vocab_size=VOCAB_SIZE,
-        min_frequency=2,
-        special_tokens=[
-            "[UNK]",
-            "[BOS]",
-            "[EOS]"
-        ],
+        min_frequency=1,
+        special_tokens=[],
         initial_alphabet=ByteLevel.alphabet(),
         show_progress=True
     )
@@ -156,9 +179,11 @@ class UCO:
 
         self.vocab = tokenizer.get_vocab_size()
 
-        self.bos = tokenizer.token_to_id("[BOS]")
-        self.eos = tokenizer.token_to_id("[EOS]")
-        self.unk = tokenizer.token_to_id("[UNK]")
+        # Internal markers outside the tokenizer
+        # vocabulary prevent literal text collisions.
+
+        self.bos = self.vocab
+        self.eos = self.vocab + 1
 
         self.events = 0
 
@@ -169,12 +194,53 @@ class UCO:
     def encode(self, text):
 
         return self.tokenizer.encode(
-            text
+            text,
+            add_special_tokens=False
         ).ids
 
     def decode(self, ids):
 
-        return self.tokenizer.decode(ids)
+        return self.tokenizer.decode(
+            ids,
+            skip_special_tokens=False
+        )
+
+    # ======================================
+    # TOKENIZER VERIFICATION
+    # ======================================
+
+    def verify_tokenizer(self):
+
+        text = (
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+            "abcdefghijklmnopqrstuvwxyz\n"
+            "0123456789\n"
+            "!@#$%^&*()-_=+[]{}<>?/\\|;:'\",.`~\n"
+            "∑ ∫ √ π ∞ ≠ ± × ÷ ≤ ≥ ∆ Ω λ\n"
+            "你好 日本語 한국어 😀 🚀\n"
+            "\t    Multiple spaces\n"
+            "[UNK] [BOS] [EOS]"
+        )
+
+        ids = self.encode(text)
+
+        decoded = self.decode(ids)
+
+        print("\nTOKENIZER VERIFICATION")
+        print("=" * 65)
+
+        print(decoded)
+
+        print("=" * 65)
+
+        print("Original characters:", len(text))
+        print("Encoded tokens:", len(ids))
+        print("Decoded characters:", len(decoded))
+        print("Exact reconstruction:", decoded == text)
+
+        assert decoded == text, (
+            "Tokenizer failed exact reconstruction."
+        )
 
     # ======================================
     # ASSOCIATION TRAINING
@@ -194,7 +260,7 @@ class UCO:
 
             for i in range(CONTEXT, len(ids)):
 
-                a, b, c = ids[i-3:i]
+                a, b, c = ids[i - 3:i]
 
                 target = ids[i]
 
@@ -211,7 +277,7 @@ class UCO:
             if (index + 1) % 1000 == 0:
 
                 print(
-                    f"Documents={index+1:,} | "
+                    f"Documents={index + 1:,} | "
                     f"Events={self.events:,} | "
                     f"Trigrams={len(self.trigrams):,}"
                 )
@@ -225,7 +291,7 @@ class UCO:
         print("Unigrams:", len(self.unigrams))
 
         print(
-            f"Elapsed: {time.time()-start:.2f}s"
+            f"Elapsed: {time.time() - start:.2f}s"
         )
 
     # ======================================
@@ -277,7 +343,7 @@ class UCO:
         return (
             counts.get(token, 0) + SMOOTHING
         ) / (
-            total + SMOOTHING * self.vocab
+            total + SMOOTHING * (self.vocab + 1)
         )
 
     def predict(self, context):
@@ -305,16 +371,13 @@ class UCO:
 
         counts, mode = self.association(context)
 
-        candidates = [
-            (token, count)
-            for token, count in counts.most_common(
-                TOP_K
-            )
-            if token not in (
-                self.bos,
-                self.unk
-            )
-        ]
+        # No character or symbol filtering.
+
+        candidates = (
+            counts.most_common(TOP_K)
+            if TOP_K > 0
+            else list(counts.items())
+        )
 
         if not candidates:
 
@@ -339,7 +402,7 @@ class UCO:
         )[0]
 
     # ======================================
-    # GENERATE
+    # GENERATE ALL SYMBOLS
     # ======================================
 
     def generate(self, prompt):
@@ -365,8 +428,123 @@ class UCO:
 
             context.append(token)
 
+        # Decode the complete sequence together.
+        # This preserves multibyte Unicode symbols.
+
         return self.decode(
             prompt_ids + generated
+        )
+
+    # ======================================
+    # CONTEXTUAL ACCURACY
+    # ======================================
+
+    def test(self, documents):
+
+        total = 0
+        correct = 0
+        logloss = 0.0
+
+        mode_total = Counter()
+        mode_correct = Counter()
+
+        start = time.time()
+
+        for document in documents:
+
+            ids = (
+                [self.bos] * CONTEXT
+                + self.encode(document)
+                + [self.eos]
+            )
+
+            for i in range(CONTEXT, len(ids)):
+
+                context = ids[i - CONTEXT:i]
+
+                actual = ids[i]
+
+                predicted, confidence, mode = (
+                    self.predict(context)
+                )
+
+                counts, _ = self.association(
+                    context
+                )
+
+                actual_probability = (
+                    self.probability(
+                        counts,
+                        actual
+                    )
+                )
+
+                logloss -= math.log(
+                    max(actual_probability, EPS)
+                )
+
+                total += 1
+
+                mode_total[mode] += 1
+
+                if predicted == actual:
+
+                    correct += 1
+
+                    mode_correct[mode] += 1
+
+                if total >= TEST_LIMIT:
+
+                    break
+
+            if total >= TEST_LIMIT:
+
+                break
+
+        if total == 0:
+
+            return
+
+        accuracy = 100.0 * correct / total
+
+        average_loss = logloss / total
+
+        perplexity = math.exp(average_loss)
+
+        print("\nCONTEXTUAL EVALUATION")
+        print("=" * 65)
+
+        print(f"Events:      {total:,}")
+        print(f"Correct:     {correct:,}")
+        print(f"Accuracy:    {accuracy:.4f}%")
+        print(f"LogLoss:     {average_loss:.6f}")
+        print(f"Perplexity:  {perplexity:.6f}")
+
+        for mode in (
+            "TRIGRAM",
+            "BIGRAM",
+            "UNIGRAM",
+            "GLOBAL"
+        ):
+
+            n = mode_total[mode]
+
+            if n:
+
+                acc = (
+                    100.0
+                    * mode_correct[mode]
+                    / n
+                )
+
+                print(
+                    f"{mode:10s} | "
+                    f"Events={n:8,d} | "
+                    f"Accuracy={acc:8.4f}%"
+                )
+
+        print(
+            f"Elapsed: {time.time() - start:.2f}s"
         )
 
     # ======================================
@@ -380,7 +558,8 @@ class UCO:
             "bigrams": dict(self.bigrams),
             "unigrams": dict(self.unigrams),
             "global_counts": self.global_counts,
-            "events": self.events
+            "events": self.events,
+            "vocab": self.vocab
         }
 
         with open(MODEL_FILE, "wb") as f:
@@ -402,6 +581,12 @@ class UCO:
         with open(MODEL_FILE, "rb") as f:
 
             state = pickle.load(f)
+
+        if state["vocab"] != self.vocab:
+
+            raise ValueError(
+                "Tokenizer vocabulary mismatch."
+            )
 
         self.trigrams = defaultdict(
             Counter,
@@ -425,8 +610,6 @@ class UCO:
         print("Model loaded.")
 
 
-
-
 # ==========================================
 # MAIN
 # ==========================================
@@ -435,9 +618,16 @@ def main():
 
     print("=" * 65)
     print("UNIVERSAL CAUSAL ORTHOGONALITY")
-    print("TRIGRAM BPE LANGUAGE MODEL")
+    print("UNFILTERED TRIGRAM BPE LANGUAGE MODEL")
     print("George Wagenknecht")
     print("=" * 65)
+
+    print("P:", P)
+    print("Context:", CONTEXT)
+    print("Vocabulary:", VOCAB_SIZE)
+    print("Temperature:", TEMPERATURE)
+    print("Character filtering: DISABLED")
+    print("Unicode support: ENABLED")
 
     if (
         os.path.exists(MODEL_FILE)
@@ -452,6 +642,8 @@ def main():
 
         model.load()
 
+        model.verify_tokenizer()
+
     else:
 
         documents = load_dataset(DATASET)
@@ -464,42 +656,55 @@ def main():
 
         if len(documents) == 1:
 
-            words = documents[0].split()
+            text = documents[0]
 
-            split = int(len(words) * 0.9)
+            split = max(
+                1,
+                int(len(text) * 0.9)
+            )
 
-            training = [
-                " ".join(words[:split])
-            ]
+            # Preserve every original character.
 
-            testing = [
-                " ".join(words[split:])
-            ]
+            training = [text[:split]]
+            testing = [text[split:]]
 
         else:
 
             random.shuffle(documents)
 
-            split = int(len(documents) * 0.9)
+            split = max(
+                1,
+                int(len(documents) * 0.9)
+            )
 
             training = documents[:split]
-
             testing = documents[split:]
 
-        print("Training BPE tokenizer...")
+        print("\nTraining BPE tokenizer...")
 
         tokenizer = train_tokenizer(training)
 
         model = UCO(tokenizer)
 
+        model.verify_tokenizer()
+
         model.train(training)
+
+        model.test(testing)
+
         model.save()
 
     print("\nEnter Q to quit.")
 
     while True:
 
-        prompt = input("\nPrompt: ")
+        try:
+
+            prompt = input("\nPrompt: ")
+
+        except (KeyboardInterrupt, EOFError):
+
+            break
 
         if prompt.lower() == "q":
 
@@ -510,8 +715,20 @@ def main():
             continue
 
         print("\nGENERATED TEXT")
+        print("=" * 65)
 
-        print(model.generate(prompt))
+        start = time.time()
+
+        result = model.generate(prompt)
+
+        print(result)
+
+        print("=" * 65)
+
+        print(
+            f"Generation time: "
+            f"{time.time() - start:.4f}s"
+        )
 
 
 if __name__ == "__main__":
