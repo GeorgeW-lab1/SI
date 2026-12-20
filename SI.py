@@ -33,7 +33,7 @@ DATASET_LIMIT = 20000
 TEST_LIMIT = 10000
 
 CONTEXT = 3
-GENERATE_LENGTH = 128
+GENERATE_LENGTH = 512
 
 TEMPERATURE = 0.8
 TOP_K = 40
@@ -733,7 +733,7 @@ def main():
 
     while True:
 
-        prompt = input("\nPrompt: ").strip()
+        prompt = input("\nPrompt: ")
 
         if prompt.lower() == "q":
 
