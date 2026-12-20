@@ -228,58 +228,6 @@ class UCO:
             f"Elapsed: {time.time()-start:.2f}s"
         )
 
-        self.evaluate_orthogonality()
-
-    # ======================================
-    # ANALYTICAL UCO PROJECTION
-    # ======================================
-
-    def evaluate_orthogonality(self):
-
-        energy = 0.0
-        supported = 0.0
-
-        for counts in self.trigrams.values():
-
-            total = sum(counts.values())
-
-            energy += total
-
-            supported += (
-                sum(n*n for n in counts.values())
-                / total
-            )
-
-        residual = max(
-            energy - supported,
-            0.0
-        )
-
-        eta = supported / max(energy, EPS)
-
-        error = math.sqrt(
-            residual / max(energy, EPS)
-        )
-
-        print("\nUCO EVIDENCE DECOMPOSITION")
-
-        print(f"Fixed P: {P:.6f}")
-        print(f"Total energy: {energy:.8f}")
-        print(f"Supported energy: {supported:.8f}")
-        print(f"Residual energy: {residual:.8f}")
-        print(f"Evidence alignment: {eta:.8f}")
-        print(f"Residual error: {error:.8f}")
-
-        print(
-            "Orthogonality: 0 "
-            "(analytical projection)"
-        )
-
-        print(
-            f"Energy error: "
-            f"{abs(energy-supported-residual):.4e}"
-        )
-
     # ======================================
     # CONTEXTUAL ASSOCIATION
     # ======================================
@@ -422,185 +370,6 @@ class UCO:
         )
 
     # ======================================
-    # CONTEXTUAL ACCURACY
-    # ======================================
-
-    def test(self, documents):
-
-        correct = 0
-        top5 = 0
-        total = 0
-
-        logloss = 0.0
-
-        modes = Counter()
-        mode_correct = Counter()
-
-        baseline_correct = 0
-
-        baseline_token = (
-            self.global_counts.most_common(1)[0][0]
-        )
-
-        for document in documents:
-
-            ids = (
-                [self.bos] * CONTEXT
-                + self.encode(document)
-                + [self.eos]
-            )
-
-            for i in range(CONTEXT, len(ids)):
-
-                context = ids[i-CONTEXT:i]
-
-                actual = ids[i]
-
-                counts, mode = self.association(
-                    context
-                )
-
-                ranked = counts.most_common(5)
-
-                if not ranked:
-
-                    continue
-
-                predicted = ranked[0][0]
-
-                match = int(predicted == actual)
-
-                correct += match
-
-                top5 += int(
-                    actual in [
-                        token
-                        for token, count in ranked
-                    ]
-                )
-
-                baseline_correct += int(
-                    actual == baseline_token
-                )
-
-                probability = self.probability(
-                    counts,
-                    actual
-                )
-
-                logloss -= math.log(
-                    max(probability, EPS)
-                )
-
-                modes[mode] += 1
-
-                mode_correct[mode] += match
-
-                total += 1
-
-                if total >= TEST_LIMIT:
-
-                    break
-
-            if total >= TEST_LIMIT:
-
-                break
-
-        if total == 0:
-
-            print("Insufficient testing data.")
-
-            return
-
-        print("\n" + "=" * 65)
-        print("UNSEEN CONTEXTUAL TEST")
-        print("=" * 65)
-
-        print(f"Predictions: {total:,}")
-        print(f"Correct: {correct:,}")
-
-        print(
-            f"Contextual accuracy: "
-            f"{correct/total:.4%}"
-        )
-
-        print(
-            f"Top-5 accuracy: "
-            f"{top5/total:.4%}"
-        )
-
-        print(
-            f"Most frequent token baseline: "
-            f"{baseline_correct/total:.4%}"
-        )
-
-        print(
-            f"Random baseline: "
-            f"{1/self.vocab:.6%}"
-        )
-
-        print(
-            f"LogLoss: "
-            f"{logloss/total:.6f}"
-        )
-
-        print(
-            f"Perplexity: "
-            f"{math.exp(logloss/total):.6f}"
-        )
-
-        print("\nCONTEXTUAL ASSOCIATIONS")
-
-        for mode, count in modes.items():
-
-            print(
-                f"{mode:10s} | "
-                f"Events={count:6d} | "
-                f"Coverage={count/total:.2%} | "
-                f"Accuracy="
-                f"{mode_correct[mode]/count:.2%}"
-            )
-
-    # ======================================
-    # INSPECT PREDICTIONS
-    # ======================================
-
-    def inspect(self, prompt):
-
-        ids = (
-            [self.bos] * CONTEXT
-            + self.encode(prompt)
-        )
-
-        counts, mode = self.association(ids)
-
-        print("\nBPE CONTEXT:")
-
-        print([
-            self.tokenizer.id_to_token(token)
-            for token in ids[-CONTEXT:]
-        ])
-
-        print("Association:", mode)
-
-        print("\nNEXT TOKEN CANDIDATES")
-
-        for token, count in counts.most_common(10):
-
-            probability = self.probability(
-                counts,
-                token
-            )
-
-            text = self.tokenizer.id_to_token(token)
-
-            print(
-                f"{text:20s} | "
-                f"Count={count:6d} | "
-                f"P={probability:.6%}"
-            )
-
-    # ======================================
     # SAVE MODEL
     # ======================================
 
@@ -655,7 +424,7 @@ class UCO:
 
         print("Model loaded.")
 
-        self.evaluate_orthogonality()
+
 
 
 # ==========================================
@@ -724,9 +493,6 @@ def main():
         model = UCO(tokenizer)
 
         model.train(training)
-
-        model.test(testing)
-
         model.save()
 
     print("\nEnter Q to quit.")
@@ -742,8 +508,6 @@ def main():
         if not prompt:
 
             continue
-
-        model.inspect(prompt)
 
         print("\nGENERATED TEXT")
 
