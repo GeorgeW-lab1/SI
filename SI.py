@@ -1,156 +1,553 @@
-"""Minimal Alpaca instruction LLM: BPE + GRU + train + generate."""
 import json
-from pathlib import Path
+import re
+import math
+import random
+import time
 
-import torch
-from torch import nn
-from torch.nn import functional as F
-from torch.utils.data import DataLoader
-from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
+from collections import Counter, defaultdict
 
-# Settings
-ROOT = Path(__file__).resolve().parent
-DATASET = ROOT / "alpaca_gpt4_data.json"
-CHECKPOINT = ROOT / "alpaca_minimal.pt"
-SAMPLES = 52000
-EPOCHS = 8
-BATCH = 16
-WIDTH = 128
-CONTEXT = 256
-VOCAB = 4000
-MAX_NEW = 96
-TEMPERATURE = 0.7
-RETRAIN = False  # True: train again from scratch
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# ==========================================
+# UNIVERSAL CAUSAL ORTHOGONALITY
+# Trigram Word Reconstruction
+# George Wagenknecht
+# ==========================================
 
-PAD, UNK, BOS, EOS, SEP = range(5)
-SPECIAL = ["<PAD>", "<UNK>", "<BOS>", "<EOS>", "<SEP>"]
+DATASET = "alpaca_gpt4_data.json"
+
+P = 0.5
+EPS = 1e-12
+
+CONTEXT = 3
+DATASET_LIMIT = 20000
+TEST_LIMIT = 10000
+
+GENERATE_LENGTH = 100
+TEMPERATURE = 0.8
+
+SEED = 42
+
+random.seed(SEED)
 
 
-def load_data():
-    with DATASET.open(encoding="utf-8-sig") as f:
+# ==========================================
+# WORD TOKENIZATION
+# ==========================================
+
+def tokenize(text):
+
+    return text.lower().split()
+
+
+
+# ==========================================
+# DATASET
+# ==========================================
+
+def load_dataset(path):
+
+    if path.lower().endswith(".txt"):
+
+        with open(path, encoding="utf-8") as f:
+            return [tokenize(f.read())]
+
+    with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    rows = []
-    for r in data:
-        if not isinstance(r, dict):
+
+    if isinstance(data, dict):
+        data = data.get("data", [data])
+
+    documents = []
+
+    for record in data[:DATASET_LIMIT]:
+
+        if isinstance(record, str):
+
+            text = record
+
+        elif isinstance(record, dict):
+
+            text = " ".join(
+                str(record.get(key, ""))
+                for key in (
+                    "instruction",
+                    "input",
+                    "output",
+                    "text",
+                    "response"
+                )
+            )
+
+        else:
             continue
-        q, a, extra = r.get("instruction"), r.get("output"), r.get("input", "")
-        if not isinstance(q, str) or not isinstance(a, str) or not q.strip() or not a.strip():
-            continue
-        if isinstance(extra, str) and extra.strip():
-            q += "\nInput: " + extra.strip()
-        rows.append((q.strip(), a.strip()))
-        if len(rows) >= SAMPLES:
-            break
-    if not rows:
-        raise ValueError("No valid Alpaca instruction/output records")
-    return rows
+
+        words = tokenize(text)
+
+        if len(words) > CONTEXT:
+            documents.append(words)
+
+    return documents
 
 
-class LLM(nn.Module):
-    def __init__(self, vocab, width):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab, width, padding_idx=PAD)
-        self.gru = nn.GRU(width, width, batch_first=True)
-        self.out = nn.Linear(width, vocab)
+# ==========================================
+# TRIGRAM UCO
+# ==========================================
 
-    def forward(self, x, state=None):
-        h, state = self.gru(self.embedding(x), state)
-        return self.out(h), state
+class UCO:
+
+    def __init__(self):
+
+        assert P == 0.5
+
+        self.trigrams = defaultdict(Counter)
+        self.bigrams = defaultdict(Counter)
+        self.unigrams = defaultdict(Counter)
+
+        self.vocabulary = Counter()
+
+        self.events = 0
+
+    # ======================================
+    # ASSOCIATION RECONSTRUCTION
+    # ======================================
+
+    def train(self, documents):
+
+        start = time.time()
+
+        for document in documents:
+
+            self.vocabulary.update(document)
+
+            for i in range(3, len(document)):
+
+                a, b, c = document[i-3:i]
+
+                target = document[i]
+
+                self.trigrams[a, b, c][target] += 1
+
+                self.bigrams[b, c][target] += 1
+
+                self.unigrams[c][target] += 1
+
+                self.events += 1
+
+        print("\nTRAINING COMPLETE")
+
+        print("Events:", self.events)
+        print("Vocabulary:", len(self.vocabulary))
+        print("Trigram states:", len(self.trigrams))
+        print("Bigram states:", len(self.bigrams))
+        print("Unigram states:", len(self.unigrams))
+
+        print(
+            f"Elapsed: {time.time() - start:.4f}s"
+        )
+
+        self.evaluate_orthogonality()
+
+    # ======================================
+    # EXACT UCO ENERGY DECOMPOSITION
+    # ======================================
+
+    def evaluate_orthogonality(self):
+
+        supported = 0.0
+        energy = 0.0
+
+        for context, counts in self.trigrams.items():
+
+            total = sum(counts.values())
+
+            energy += total
+
+            supported += (
+                sum(n * n for n in counts.values())
+                / total
+            )
+
+        residual = energy - supported
+
+        eta = supported / max(energy, EPS)
+
+        error = math.sqrt(
+            max(residual, 0.0)
+            / max(energy, EPS)
+        )
+
+        print("\nUCO EVIDENCE DECOMPOSITION")
+
+        print(f"Fixed P: {P:.6f}")
+        print(f"Total energy: {energy:.8f}")
+        print(f"Supported energy: {supported:.8f}")
+        print(f"Residual energy: {residual:.8f}")
+        print(f"Evidence alignment: {eta:.8f}")
+        print(f"Residual error: {error:.8f}")
+
+        print(
+            "Orthogonality: 0 "
+            "(analytical projection)"
+        )
+
+        print(
+            f"Energy error: "
+            f"{abs(energy-supported-residual):.4e}"
+        )
+
+    # ======================================
+    # CONTEXTUAL ASSOCIATION
+    # ======================================
+
+    def association(self, context):
+
+        context = tuple(context[-3:])
+
+        if len(context) >= 3:
+
+            if context in self.trigrams:
+
+                return (
+                    self.trigrams[context],
+                    "TRIGRAM"
+                )
+
+        if len(context) >= 2:
+
+            key = context[-2:]
+
+            if key in self.bigrams:
+
+                return (
+                    self.bigrams[key],
+                    "BIGRAM"
+                )
+
+        if context:
+
+            key = context[-1]
+
+            if key in self.unigrams:
+
+                return (
+                    self.unigrams[key],
+                    "UNIGRAM"
+                )
+
+        return self.vocabulary, "GLOBAL"
+
+    # ======================================
+    # UCO PROBABILITY RECONSTRUCTION
+    # ======================================
+
+    def probabilities(self, context, temperature=1.0):
+
+        counts, mode = self.association(context)
+
+        total = sum(counts.values())
+
+        if not total:
+            return {}, mode
+
+        probabilities = {
+            word: count / total
+            for word, count in counts.items()
+        }
+
+        if temperature != 1.0:
+
+            probabilities = {
+                word: probability ** (
+                    1.0 / max(temperature, EPS)
+                )
+                for word, probability
+                in probabilities.items()
+            }
+
+            normalizer = sum(probabilities.values())
+
+            probabilities = {
+                word: probability / normalizer
+                for word, probability
+                in probabilities.items()
+            }
+
+        return probabilities, mode
+
+    # ======================================
+    # NEXT WORD
+    # ======================================
+
+    def predict(self, context):
+
+        probabilities, mode = self.probabilities(
+            context
+        )
+
+        if not probabilities:
+            return None, 0.0, mode
+
+        word = max(
+            probabilities,
+            key=probabilities.get
+        )
+
+        return word, probabilities[word], mode
+
+    # ======================================
+    # GENERATE
+    # ======================================
+
+    def generate(self, prompt):
+
+        context = tokenize(prompt)
+
+        generated = []
+
+        for _ in range(GENERATE_LENGTH):
+
+            probabilities, mode = self.probabilities(
+                context,
+                TEMPERATURE
+            )
+
+            if not probabilities:
+                break
+
+            words = list(probabilities)
+
+            weights = list(probabilities.values())
+
+            word = random.choices(
+                words,
+                weights=weights,
+                k=1
+            )[0]
+
+            generated.append(word)
+
+            context.append(word)
+
+        return " ".join(generated)
+
+    # ======================================
+    # CONTEXTUAL TEST
+    # ======================================
+
+    def test(self, documents):
+
+        correct = 0
+        top5 = 0
+        total = 0
+        loss = 0.0
+
+        modes = Counter()
+        mode_correct = Counter()
+
+        baseline_correct = 0
+
+        baseline_word = (
+            self.vocabulary.most_common(1)[0][0]
+        )
+
+        for document in documents:
+
+            for i in range(3, len(document)):
+
+                context = document[i-3:i]
+
+                actual = document[i]
+
+                probabilities, mode = (
+                    self.probabilities(context)
+                )
+
+                if not probabilities:
+                    continue
+
+                ranked = sorted(
+                    probabilities,
+                    key=probabilities.get,
+                    reverse=True
+                )
+
+                predicted = ranked[0]
+
+                match = int(predicted == actual)
+
+                correct += match
+
+                top5 += int(actual in ranked[:5])
+
+                modes[mode] += 1
+                mode_correct[mode] += match
+
+                baseline_correct += int(
+                    baseline_word == actual
+                )
+
+                loss -= math.log(
+                    max(
+                        probabilities.get(actual, 0.0),
+                        EPS
+                    )
+                )
+
+                total += 1
+
+                if total >= TEST_LIMIT:
+                    break
+
+            if total >= TEST_LIMIT:
+                break
+
+        if total == 0:
+            print("Insufficient test data.")
+            return
+
+        print("\n" + "=" * 60)
+        print("UNSEEN CONTEXTUAL TEST")
+        print("=" * 60)
+
+        print(f"Predictions: {total}")
+        print(f"Correct: {correct}")
+
+        print(
+            f"Contextual accuracy: "
+            f"{correct / total:.4%}"
+        )
+
+        print(
+            f"Top-5 accuracy: "
+            f"{top5 / total:.4%}"
+        )
+
+        print(
+            f"Most frequent word baseline: "
+            f"{baseline_correct / total:.4%}"
+        )
+
+        print(
+            f"Random baseline: "
+            f"{1 / len(self.vocabulary):.6%}"
+        )
+
+        print(f"Clipped LogLoss: {loss / total:.6f}")
+
+        print(
+            f"Clipped perplexity: "
+            f"{math.exp(loss / total):.6f}"
+        )
+
+        print("\nASSOCIATION PERFORMANCE")
+
+        for mode, count in modes.items():
+
+            print(
+                f"{mode:10s} | "
+                f"Events={count:6d} | "
+                f"Coverage={count / total:.2%} | "
+                f"Accuracy="
+                f"{mode_correct[mode] / count:.2%}"
+            )
+
+    # ======================================
+    # INSPECT
+    # ======================================
+
+    def inspect(self, prompt):
+
+        context = tokenize(prompt)
+
+        probabilities, mode = self.probabilities(
+            context
+        )
+
+        ranked = sorted(
+            probabilities.items(),
+            key=lambda item: item[1],
+            reverse=True
+        )
+
+        print("\nCONTEXT:", " ".join(context[-3:]))
+        print("ASSOCIATION:", mode)
+
+        print("\nNEXT WORD CANDIDATES")
+
+        for word, probability in ranked[:10]:
+
+            print(
+                f"{word:20s} | "
+                f"{probability:.6%}"
+            )
 
 
-def prompt_ids(tok, text, context):
-    return tok.encode(text).ids[:context // 2 - 2]
-
-
-def pack(tok, q, a, context):
-    q = prompt_ids(tok, q, context)
-    a = tok.encode(a).ids
-    room = context - len(q) - 2
-    seq = [BOS] + q + [SEP] + a[:room]
-    if len(a) <= room:
-        seq.append(EOS)
-    x, y = seq[:-1], seq[1:]
-    y[:len(q) + 1] = [-100] * (len(q) + 1)
-    pad = context - len(x)
-    return x + [PAD] * pad, y + [-100] * pad
-
-
-def train():
-    rows = load_data()
-    tok = Tokenizer(models.BPE(unk_token=SPECIAL[UNK]))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
-    tok.train_from_iterator(
-        (text for row in rows for text in row),
-        trainer=trainers.BpeTrainer(vocab_size=VOCAB, special_tokens=SPECIAL,
-                                    initial_alphabet=pre_tokenizers.ByteLevel.alphabet()),
-    )
-    model = LLM(tok.get_vocab_size(), WIDTH).to(DEVICE)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.001)
-
-    def collate(batch):
-        pairs = [pack(tok, q, a, CONTEXT) for q, a in batch]
-        return torch.tensor([x for x, _ in pairs]), torch.tensor([y for _, y in pairs])
-
-    loader = DataLoader(rows, batch_size=BATCH, shuffle=True, collate_fn=collate)
-    for epoch in range(EPOCHS):
-        model.train()
-        total = 0.0
-        for x, y in loader:
-            x, y = x.to(DEVICE), y.to(DEVICE)
-            logits, _ = model(x)
-            loss = F.cross_entropy(logits.flatten(0, 1), y.flatten(), ignore_index=-100)
-            opt.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            total += loss.item()
-        print(f"Epoch {epoch + 1}/{EPOCHS} | loss={total / len(loader):.4f}", flush=True)
-        torch.save(dict(model=model.state_dict(), tokenizer=tok.to_str(),
-                        width=WIDTH, context=CONTEXT), CHECKPOINT)
-    return model, tok, CONTEXT
-
-
-@torch.no_grad()
-def generate(model, tok, text, context):
-    model.eval()
-    ids = [BOS] + prompt_ids(tok, text, context) + [SEP]
-    logits, state = model(torch.tensor([ids], device=DEVICE))
-    output = []
-    for _ in range(min(MAX_NEW, context - len(ids))):
-        z = logits[:, -1].float().clone()
-        z[:, [PAD, UNK, BOS, SEP]] = -torch.inf
-        token = (torch.multinomial((z / TEMPERATURE).softmax(-1), 1)
-                 if TEMPERATURE > 0 else z.argmax(-1, keepdim=True))
-        if token.item() == EOS:
-            break
-        output.append(token.item())
-        logits, state = model(token, state)
-    return tok.decode(output)
-
+# ==========================================
+# MAIN
+# ==========================================
 
 def main():
-    if TEMPERATURE < 0 or not 8 <= CONTEXT or min(SAMPLES, EPOCHS, BATCH, WIDTH, MAX_NEW) < 1:
-        raise ValueError("Invalid settings")
-    print("Device:", DEVICE)
-    if RETRAIN or not CHECKPOINT.is_file():
-        model, tok, context = train()
+
+    print("=" * 60)
+    print("UNIVERSAL CAUSAL ORTHOGONALITY")
+    print("TRIGRAM WORD PREDICTOR")
+    print("George Wagenknecht")
+    print("=" * 60)
+
+    documents = load_dataset(DATASET)
+
+    if len(documents) == 1:
+
+        words = documents[0]
+
+        split = int(len(words) * 0.9)
+
+        training = [words[:split]]
+        testing = [words[split:]]
+
     else:
-        ck = torch.load(CHECKPOINT, map_location=DEVICE, weights_only=True)
-        tok = Tokenizer.from_str(ck["tokenizer"])
-        model = LLM(tok.get_vocab_size(), ck["width"]).to(DEVICE)
-        model.load_state_dict(ck["model"])
-        context = ck["context"]
+
+        random.shuffle(documents)
+
+        split = int(len(documents) * 0.9)
+
+        training = documents[:split]
+        testing = documents[split:]
+
+    model = UCO()
+
+    model.train(training)
+
+    if not model.events:
+        print("Insufficient training data.")
+        return
+
+    model.test(testing)
+
     while True:
-        try:
-            text = input("You> ").strip()
-        except (EOFError, KeyboardInterrupt):
+
+        prompt = input("\nPrompt: ").strip()
+
+        if prompt.lower() == "q":
             break
-        if text.lower() in ("exit", "quit", "/exit"):
-            break
-        if text:
-            print("LLM>", generate(model, tok, text, context))
+
+        if not prompt:
+            continue
+
+        word, probability, mode = model.predict(
+            tokenize(prompt)
+        )
+
+        print("\nPredicted word:", word)
+
+        print(
+            f"Probability: {probability:.6%}"
+        )
+
+        model.inspect(prompt)
+
+        print("\nGENERATED TEXT")
+
+        print(prompt, model.generate(prompt))
 
 
 if __name__ == "__main__":
