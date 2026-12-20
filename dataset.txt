@@ -1,0 +1,40 @@
+The speed of light is constant in a vacuum.
+Light travels through empty space.
+The speed of sound depends on the medium.
+Energy cannot be created or destroyed.
+Matter consists of atoms and molecules.
+The earth revolves around the sun.
+The sun rises in the east and sets in the west.
+The moon reflects light from the sun.
+Gravity attracts objects with mass.
+Photons carry electromagnetic energy.
+The wavelength of light determines its frequency in a vacuum.
+Quantum mechanics describes the behaviour of particles.
+Quantum states contain measurable information.
+Artificial intelligence is a branch of computer science.
+Machine learning discovers patterns in data.
+Neural networks learn contextual associations.
+Language models predict the next character or word.
+A sentence contains words arranged in a meaningful order.
+Context provides information about missing characters.
+Correlated information supports numerical reconstruction.
+Orthogonal projection separates supported information from residual information.
+Independent random events cannot be reliably predicted from past outcomes.
+Probability describes uncertainty in an observed event.
+Mathematical equations represent relationships between variables.
+Natural numbers represent discrete quantities.
+A bounded numerical domain contains a limited range of values.
+Image reconstruction uses surrounding spatial information.
+Digital images consist of individual pixels.
+A camera captures light from the surrounding environment.
+Spatial associations can support missing pixel reconstruction.
+The quick brown fox jumps over the lazy dog.
+The cat sat on the mat.
+The dog ran across the garden.
+The children played beneath the trees.
+The water flows from the mountains into the ocean.
+The stars appear in the night sky.
+The computer processes information using logical operations.
+The reconstruction of missing information depends on available evidence.
+A mathematical model can describe observable relationships.
+The accuracy of a prediction depends on the quality of its evidence.
