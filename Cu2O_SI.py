@@ -488,7 +488,7 @@ def load_records(filename):
 
     # Maximum instruction-response pairs.
     # Set to 0 for unlimited.
-    RECORD_LIMIT = 50000000
+    RECORD_LIMIT = 50000
 
     if Path(filename).suffix.lower() in (".json", ".jsonl"):
 
