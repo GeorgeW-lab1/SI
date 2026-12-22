@@ -22,8 +22,8 @@ from collections import Counter, defaultdict
 PORT = "COM6"
 BAUD = 115200
 
-DATASET = "alpaca_gpt4_data.json"
-CACHE = "copper_instruct_memory.db"
+DATASET = "xaa"
+CACHE = "copper_trained_physical.db"
 OUTPUT = "final_generation.txt"
 
 DATASET_LIMIT = 0
@@ -78,120 +78,27 @@ cache_hits = 0
 
 ser = None
 
-# ==========================================
-# TOKENIZATION
-# ==========================================
 
-def tokenize(text):
+"""Trainable NumPy instruction language model with optional live CuO reranking.
+Requires numpy; pyserial only for --physical. Existing ROUTE firmware required.
+"""
+import os
 
-    return text.casefold().split()
-        
-    
-
-
-# ==========================================
-# LOAD DATASET
-# ==========================================
-
-parser = argparse.ArgumentParser()
-parser.add_argument("--dataset", default=DATASET)
-parser.add_argument("--prompt")
-parser.add_argument("--text-only", action="store_true")
-parser.add_argument("--length", type=int, default=GENERATE_LENGTH)
-parser.add_argument("--budget", type=int, default=PHYSICAL_BUDGET)
-args = parser.parse_args()
-if args.length < 3 or args.budget < 0: parser.error("Invalid length or budget")
-if serial is None and not args.text_only: parser.error("Install pyserial or use --text-only")
-PHYSICAL_BUDGET = args.budget
-path = Path(args.dataset)
-if not path.is_file() and args.dataset == DATASET and Path("dataset.txt").is_file():
-    path = Path("dataset.txt")
-if not path.is_file():
-    raise SystemExit(f"Dataset not found: {path}")
-raw = path.read_text(encoding="utf-8-sig")
-records = []
-if raw.lstrip().startswith(("[", "{")):
-    data = json.loads(raw)
-    if isinstance(data, dict):
-        data = data.get("data", [data])
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        question = str(item.get("instruction", "")) + " " + str(item.get("input", ""))
-        answer = str(item.get("output", ""))
-        if question.strip() and answer.strip():
-            records.append((question.strip(), answer.strip()))
-else:
-    # Plain text is evidence, not labelled instruction supervision.
-    for sentence in re.split(r"(?<=[.!?])\s+|\n+", raw):
-        if len(tokenize(sentence)) >= 3:
-            records.append(("", sentence.strip()))
-if not records:
-    raise SystemExit("No usable records")
-words = [w for _, answer in records for w in tokenize(answer)]
-word_frequency = Counter(words)
-frequency = Counter()
-context_index = defaultdict(list)
-word_index = defaultdict(list)
-record_index = defaultdict(set)
-record_terms = []
-def terms(text):
-    return set(re.findall(r"[^\W_]+", text.casefold()))
-for i, (question, answer) in enumerate(records):
-    ts = terms(question + " " + answer)
-    record_terms.append(ts)
-    for w in ts:
-        record_index[w].add(i)
-    tokens = tokenize(answer)
-    frequency.update(zip(tokens, tokens[1:], tokens[2:]))
-max_frequency = max(frequency.values(), default=1)
-for t in frequency:
-    context_index[t[:2]].append(t)
-    for w in set(t):
-        word_index[w].append(t)
-print(f"Dataset ready: {len(records):,} records, {len(frequency):,} trigrams")
-
-# ==========================================
-# PERSISTENT PHYSICAL MEMORY
-# ==========================================
-
-db = sqlite3.connect(CACHE)
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS physical_memory (
-    trigram TEXT PRIMARY KEY,
-    activity REAL,
-    redistribution REAL,
-    resistance REAL,
-    score REAL
-)
-""")
-
-db.commit()
-
+db = None
 memory = {}
 
-for row in db.execute("""
-    SELECT trigram, activity,
-           redistribution, resistance, score
-    FROM physical_memory
-"""):
-
-    memory[tuple(row[0].split())] = {
-        "activity": row[1],
-        "redistribution": row[2],
-        "resistance": row[3],
-        "score": row[4]
-    }
-
-print(
-    f"Cached physical associations: "
-    f"{len(memory):,}"
-)
-
-# ==========================================
-# LAZY HARDWARE CONNECTION
-# ==========================================
+def init_physical():
+    global db
+    if serial is None:
+        raise RuntimeError("Install pyserial for physical mode")
+    db = sqlite3.connect(CACHE)
+    db.execute("""CREATE TABLE IF NOT EXISTS physical_memory (
+        trigram TEXT PRIMARY KEY, activity REAL, redistribution REAL,
+        resistance REAL, score REAL)""")
+    for row in db.execute("SELECT trigram,activity,redistribution,resistance,score FROM physical_memory"):
+        memory[tuple(row[0].split())] = dict(zip(
+            ("activity","redistribution","resistance","score"), row[1:]))
+    db.commit()
 
 def connect():
 
@@ -559,220 +466,498 @@ def physical_measure(trigram):
     return result
 
 
-# Generative instruction-conditioned language model.
-STOP = set("a an the is are of to in and or what how why please can you me do does explain describe define summarize list give write about".split())
-BOS, EOS = "<BOS>", "<EOS>"
-NOVELTY_WEIGHT = 2.5
-LOCAL_WEIGHT = 2.0
-PHYSICAL_MIX = 0.35
+# ==========================================
+# TRAINABLE INSTRUCTION MODEL
+# ==========================================
+PAD, UNK, BOS, EOS = "<pad>", "<unk>", "<bos>", "<eos>"
+SPECIAL = [PAD, UNK, BOS, EOS]
+CONTEXT = 4
+PROMPT_SIZE = 32
+STOP = set("the a an is are of and to in for it this that what how explain describe please".split())
 
-def lex(text):
+def tokenize(text):
     return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*|[^\w\s]", text.casefold())
 
-# Learn sentence boundaries and variable-order transitions.
-transitions = [defaultdict(Counter) for _ in range(5)]
-source_ngrams = set()
-record_tokens = []
-for question, answer in records:
-    sequences = [lex(x) for x in re.split(r"(?<=[.!?])\s+|\n+", answer) if x.strip()]
-    record_tokens.append(sequences)
-    for seq in sequences:
-        padded = [BOS]*4 + seq + [EOS]
-        for i in range(4, len(padded)):
-            for n in range(1, 5):
-                transitions[n][tuple(padded[i-n:i])][padded[i]] += 1
-        source_ngrams.update(tuple(seq[i:i+6]) for i in range(len(seq)-5))
+def load_records(filename):
 
-def render(tokens):
-    text = " ".join(tokens)
-    text = re.sub(r"\s+([,.!?;:%)])", r"\1", text)
-    text = re.sub(r"([(])\s+", r"\1", text)
-    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m:m[1]+m[2].upper(), text)
+    raw = Path(filename).read_text(
+        encoding="utf-8-sig"
+    )
 
-def generate(prompt_text):
-    started = time.perf_counter()
-    budget_start, cache_start = hardware_reads, cache_hits
-    query = terms(prompt_text) - STOP
-    ids = set().union(*(record_index.get(w, set()) for w in query))
-    if not ids:
-        print("No relevant dataset associations.")
-        return
-    weights = {w: math.log1p(len(records)/max(1,len(record_index[w]))) for w in query}
-    def relevance(i):
-        return sum(weights[w] for w in query & record_terms[i]) + sum(weights[w] for w in query & terms(records[i][0]))
-    selected = sorted(ids, key=lambda i:(-relevance(i),i))[:32]
-    local = [defaultdict(Counter) for _ in range(5)]
-    for i in selected:
-        for seq in record_tokens[i]:
-            padded = [BOS]*4 + seq + [EOS]
-            for j in range(4,len(padded)):
-                for n in range(1,5):
-                    local[n][tuple(padded[j-n:j])][padded[j]] += 1
-    output, history = [], [BOS]*4
-    used = Counter()
-    sentences = 0
-    copied = 0
-    backoffs = 0
-    physical_choices = 0
-    target = min(args.length, 64 if prompt_text.lower().startswith(("define", "summarize", "summarise")) else args.length)
-    while len(output) < target:
-        scores = defaultdict(float)
-        for n in range(1,5):
-            key = tuple(history[-n:])
-            for table, weight in ((transitions,1.0),(local,LOCAL_WEIGHT)):
-                counts = table[n].get(key,{})
-                total = sum(counts.values())
-                for word,count in counts.items():
-                    scores[word] += weight * n**1.5 * count/max(total,1)
-        if not scores: break
-        def rank(word):
-            tri = tuple(history[-2:]+[word])
-            value = math.log1p(scores[word])
-            value += 0.4 * (word in query)
-            value -= 1.5 * used[tri]
-            if len(output)>=5 and tuple(output[-5:]+[word]) in source_ngrams:
-                value -= NOVELTY_WEIGHT
-            if word == EOS and len(output)<12: value -= 2.0
-            return value
-        candidates = sorted((w for w in scores if used[tuple(history[-2:]+[w])]<2),key=lambda w:(-rank(w),w))[:CANDIDATES]
-        if not candidates: break
-        ranked=[]
-        for word in candidates:
-            tri=tuple(history[-2:]+[word]); value=rank(word)
-            if not args.text_only and all(t not in (BOS,EOS) for t in tri):
-                if tri in memory or hardware_reads-budget_start+3+FEEDBACK_STEPS<=PHYSICAL_BUDGET:
-                    value += PHYSICAL_MIX*physical_measure(tri)["score"]
-                    physical_choices += 1
-            ranked.append((value,word))
-        word=max(ranked)[1]
-        used[tuple(history[-2:]+[word])] += 1
-        if word == EOS:
-            sentences += 1
-            if output and output[-1] not in ".!?": output.append(".")
-            if sentences>=3 or len(output)>=target//2: break
-            history=[BOS]*4
-            continue
-        if word not in transitions[2].get(tuple(history[-2:]),{}): backoffs+=1
-        if len(output)>=5 and tuple(output[-5:]+[word]) in source_ngrams: copied+=1
-        output.append(word); history.append(word)
-    if not output:
-        print("No continuation available."); return
-    final=render(output)
-    if final[-1] not in ".!?": final += "."
-    Path(OUTPUT).write_text(final,encoding="utf-8")
-    print("\nAssistant:\n"+final)
-    print(f"\nTokens: {len(output)} | Novel six-token windows: {100*(1-copied/max(1,len(output)-5)):.1f}% | Backoffs: {backoffs}")
-    print(f"Physical candidate scores: {physical_choices} | Hardware observations: {hardware_reads-budget_start} | Cache hits: {cache_hits-cache_start} | Elapsed: {time.perf_counter()-started:.3f}s")
-    return final
+    records = []
 
-# ==========================================
-# INTERACTIVE PROMPT PROCESSOR
-# ==========================================
+    # Maximum instruction-response pairs.
+    # Set to 0 for unlimited.
+    RECORD_LIMIT = 50000000
 
-print("\n===================================")
-print(" FAST COPPER OXIDE PROMPT PROCESSOR")
-print("===================================")
+    if Path(filename).suffix.lower() in (".json", ".jsonl"):
 
-print("Ready for prompts.")
-print("/exit  - Exit")
-print("/stats - Physical memory statistics")
-print("/clear - Clear physical memory")
+        if filename.lower().endswith(".jsonl"):
 
-try:
+            data = [
+                json.loads(line)
+                for line in raw.splitlines()
+                if line.strip()
+            ]
 
-    while True:
+        else:
 
-        prompt = args.prompt if args.prompt is not None else input("\nInput: ").strip()
-	
-        if not prompt:
-            if args.prompt is not None:
+            data = json.loads(raw)
+
+        if isinstance(data, dict):
+
+            data = data.get(
+                "data",
+                data.get("train", [data])
+            )
+
+        print(f"Dataset entries: {len(data):,}")
+
+        if data and isinstance(data[0], dict):
+
+            print(
+                "Dataset fields:",
+                list(data[0].keys())
+            )
+
+        for item in data:
+
+            if not isinstance(item, dict):
+                continue
+
+            # ==================================
+            # WIZARDLM / SHAREGPT / CHATML
+            # ==================================
+
+            conversations = item.get(
+                "conversations",
+                item.get("messages", [])
+            )
+
+            if isinstance(conversations, list) and conversations:
+
+                pending = None
+
+                for message in conversations:
+
+                    if not isinstance(message, dict):
+                        continue
+
+                    role = str(
+                        message.get(
+                            "from",
+                            message.get("role", "")
+                        )
+                    ).casefold()
+
+                    content = message.get(
+                        "value",
+                        message.get("content", "")
+                    )
+
+                    if not isinstance(content, str):
+                        continue
+
+                    content = content.strip()
+
+                    if not content:
+                        continue
+
+                    if role in ("human", "user"):
+
+                        pending = content
+
+                    elif role in ("gpt", "assistant", "bot"):
+
+                        if pending:
+
+                            records.append(
+                                (pending, content)
+                            )
+
+                            pending = None
+
+            # ==================================
+            # ALPACA / INSTRUCTION FORMATS
+            # ==================================
+
+            else:
+
+                question = item.get(
+                    "instruction",
+                    item.get(
+                        "prompt",
+                        item.get("question", "")
+                    )
+                )
+
+                extra = item.get("input", "")
+
+                answer = item.get(
+                    "output",
+                    item.get(
+                        "response",
+                        item.get(
+                            "answer",
+                            item.get(
+                                "completion",
+                                ""
+                            )
+                        )
+                    )
+                )
+
+                if isinstance(question, str):
+
+                    if isinstance(extra, str):
+
+                        question = (
+                            question + " " + extra
+                        ).strip()
+
+                    if isinstance(answer, str):
+
+                        answer = answer.strip()
+
+                        if question and answer:
+
+                            records.append(
+                                (question, answer)
+                            )
+
+            if (
+                RECORD_LIMIT > 0
+                and len(records) >= RECORD_LIMIT
+            ):
+
+                records = records[:RECORD_LIMIT]
                 break
-            continue
 
-        if prompt.lower() in (
-            "/exit",
-            "/quit"
+        mode = "instruction-response training"
+
+    # ==========================================
+    # UNSTRUCTURED TEXT
+    # ==========================================
+
+    else:
+
+        for sentence in re.split(
+            r"(?<=[.!?])\s+|\n+",
+            raw
         ):
 
-            break
+            words = [
+                w for w in tokenize(sentence)
+                if w.isalpha() and w not in STOP
+            ]
 
-        if prompt.lower() == "/stats":
+            if len(words) < 2:
+                continue
 
-            print(
-                "Physical memory:",
-                len(memory)
+            topic = " ".join(
+                dict.fromkeys(words[:5])
             )
 
-            print(
-                "Hardware observations:",
-                hardware_reads
-            )
+            records.append((
+                "explain " + topic,
+                sentence.strip()
+            ))
 
-            print(
-                "Cache hits:",
-                cache_hits
-            )
+            if (
+                RECORD_LIMIT > 0
+                and len(records) >= RECORD_LIMIT
+            ):
+                break
 
-            continue
+        mode = "unstructured text training"
 
-        if prompt.lower() == "/clear":
+    # ==========================================
+    # REMOVE DUPLICATES
+    # ==========================================
 
-            memory.clear()
+    records = list(
+        dict.fromkeys(records)
+    )
 
-            db.execute(
-                "DELETE FROM physical_memory"
-            )
+    if not records:
 
-            db.commit()
+        raise ValueError(
+            "No usable records. Check the printed "
+            "dataset fields for an unsupported format."
+        )
 
-            print("Physical memory cleared.")
+    print(f"Training format: {mode}")
+    print(f"Instruction pairs: {len(records):,}")
 
-            continue
+    print("\nSample instruction:")
+    print(records[0][0][:300])
 
+    print("\nSample response:")
+    print(records[0][1][:300])
+
+    return records, mode
+class Model:
+    def __init__(self, vocab, width=48, hidden=96, seed=42):
+        self.vocab = vocab
+        self.ids = {w:i for i,w in enumerate(vocab)}
+        self.width, self.hidden = width, hidden
+        self.epochs = 0
+        rng = np.random.default_rng(seed)
+        v = len(vocab)
+        d = (CONTEXT+1)*width
+        self.p = {
+            "E": (rng.standard_normal((v,width))*.12).astype(np.float32),
+            "W": (rng.standard_normal((d,hidden))/np.sqrt(d)).astype(np.float32),
+            "b": np.zeros(hidden,np.float32),
+            "O": (rng.standard_normal((hidden,v))/np.sqrt(hidden)).astype(np.float32),
+            "c": np.zeros(v,np.float32),
+        }
+    def encode(self, text):
+        return [self.ids.get(w,1) for w in tokenize(text)]
+    def prompt(self, text):
+        ids = self.encode(text)[:PROMPT_SIZE]
+        return (ids+[0]*PROMPT_SIZE)[:PROMPT_SIZE]
+    def forward(self, x, q):
+        E = self.p["E"]
+        mask = (q != 0).astype(np.float32)
+        den = np.maximum(mask.sum(axis=1,keepdims=True),1)
+        avg = (E[q]*mask[:,:,None]).sum(axis=1)/den
+        z = np.concatenate((E[x].reshape(len(x),-1),avg),axis=1)
+        h = np.tanh(z @ self.p["W"] + self.p["b"])
+        logits = h @ self.p["O"] + self.p["c"]
+        return logits, z, h, mask, den
+    def batch(self, x,q,y, update=False, optimizer=None):
+        logits,z,h,mask,den = self.forward(x,q)
+        logits -= logits.max(axis=1,keepdims=True)
+        prob=np.exp(logits); prob/=prob.sum(axis=1,keepdims=True)
+        loss=float(-np.log(np.maximum(prob[np.arange(len(y)),y],1e-30)).mean())
+        acc=float((prob.argmax(axis=1)==y).mean())
+        if update:
+            prob[np.arange(len(y)),y]-=1
+            prob/=len(y)
+            g={}
+            g["O"]=h.T@prob; g["c"]=prob.sum(axis=0)
+            dh=(prob@self.p["O"].T)*(1-h*h)
+            g["W"]=z.T@dh; g["b"]=dh.sum(axis=0)
+            dz=dh@self.p["W"].T
+            g["E"]=np.zeros_like(self.p["E"])
+            np.add.at(g["E"],x,dz[:,:CONTEXT*self.width].reshape(len(x),CONTEXT,self.width))
+            np.add.at(g["E"],q,dz[:,None,CONTEXT*self.width:]*mask[:,:,None]/den[:,:,None])
+            optimizer.step(g)
+        return loss,acc
+    def save(self, filename):
+        meta=json.dumps(dict(version=1,vocab=self.vocab,width=self.width,hidden=self.hidden,epochs=self.epochs))
+        tmp=str(filename)+".tmp"
+        with open(tmp,"wb") as f:
+            np.savez_compressed(f,meta=np.array(meta),**self.p)
+        os.replace(tmp,filename)
+    @classmethod
+    def load(cls, filename):
+        with np.load(filename,allow_pickle=False) as f:
+            m=json.loads(str(f["meta"].item()))
+            if m["version"]!=1 or m["vocab"][:4]!=SPECIAL: raise ValueError("Unsupported checkpoint")
+            model=cls(m["vocab"],m["width"],m["hidden"])
+            for k in model.p:
+                a=f[k]
+                if a.shape!=model.p[k].shape or not np.isfinite(a).all(): raise ValueError("Invalid weights")
+                model.p[k]=a.astype(np.float32)
+            model.epochs=m["epochs"]
+        return model
+
+class Adam:
+    def __init__(self,p,lr):
+        self.p=p; self.lr=lr; self.t=0
+        self.m={k:np.zeros_like(v) for k,v in p.items()}
+        self.v={k:np.zeros_like(v) for k,v in p.items()}
+    def step(self,g):
+        self.t+=1
+        for k in g:
+            a=np.clip(g[k],-5,5)
+            self.m[k]=.9*self.m[k]+.1*a
+            self.v[k]=.999*self.v[k]+.001*a*a
+            self.p[k]-=self.lr*(self.m[k]/(1-.9**self.t))/(np.sqrt(self.v[k]/(1-.999**self.t))+1e-8)
+
+def examples(model, records):
+    X,Q,Y=[],[],[]
+    for prompt,answer in records:
+        q=model.prompt(prompt)
+        history=[2]*CONTEXT
+        for token in model.encode(answer)+[3]:
+            X.append(history[-CONTEXT:]); Q.append(q); Y.append(token)
+            history.append(token)
+    return tuple(np.array(a,dtype=np.int32) for a in (X,Q,Y))
+
+def evaluate(model,data,batch_size):
+    X,Q,Y=data
+    if not len(Y): return None
+    loss=acc=0.
+    for i in range(0,len(Y),batch_size):
+        sl=slice(i,i+batch_size); n=len(Y[sl])
+        l,a=model.batch(X[sl],Q[sl],Y[sl])
+        loss+=l*n; acc+=a*n
+    return loss/len(Y),acc/len(Y)
+
+def train(args):
+    records,mode=load_records(args.dataset)
+    rng=np.random.default_rng(args.seed)
+    order=rng.permutation(len(records))
+    nval=max(1,int(.1*len(records))) if len(records)>=10 else 0
+    training=[records[i] for i in order[nval:]]
+    validation=[records[i] for i in order[:nval]]
+    if args.resume:
+        model=Model.load(args.model)
+        print("Resuming weights; Adam state starts fresh.")
+    else:
+        c=Counter(w for q,a in training for w in tokenize(q+" "+a))
+        vocab=SPECIAL+[w for w,_ in c.most_common(args.vocab-4) if w not in SPECIAL]
+        model=Model(vocab,args.width,args.hidden,args.seed)
+    data=examples(model,training); val=examples(model,validation)
+    opt=Adam(model.p,args.lr)
+    X,Q,Y=data
+    print(f"Training: {mode} | {len(training)} records | {len(validation)} held-out | {len(Y)} target tokens | vocabulary={len(model.vocab)}",flush=True)
+    # tqdm is optional for generation and for headless training.
+    from contextlib import nullcontext
+    tqdm = None
+    if not args.no_progress:
         try:
+            from tqdm import tqdm
+        except ImportError:
+            print("Install tqdm for progress bars: python -m pip install tqdm")
 
-            generate(prompt)
-        except (
-            OSError,
-            TimeoutError,
-            ValueError
-        ) as exc:
+    epochs = range(args.epochs)
+    outer = tqdm(epochs, desc="Training", unit="epoch", dynamic_ncols=True) if tqdm else epochs
+    with (outer if tqdm else nullcontext()):
+        for epoch in outer:
+            idx=rng.permutation(len(Y))
+            steps=range(0,len(Y),args.batch)
+            batches=tqdm(steps, desc=f"Epoch {model.epochs+1}", unit="batch",
+                         leave=False, dynamic_ncols=True) if tqdm else steps
+            running_loss=running_acc=0.0
+            seen=0
+            with (batches if tqdm else nullcontext()):
+                for i in batches:
+                    b=idx[i:i+args.batch]
+                    loss,acc=model.batch(X[b],Q[b],Y[b],True,opt)
+                    seen+=len(b)
+                    running_loss+=loss*len(b)
+                    running_acc+=acc*len(b)
+                    if tqdm:
+                        batches.set_postfix(loss=f"{running_loss/seen:.4f}",
+                                            acc=f"{running_acc/seen:.2%}",
+                                            tokens=seen, refresh=False)
+            model.epochs+=1
+            l,a=evaluate(model,data,args.batch)
+            v=evaluate(model,val,args.batch)
+            status=f"Epoch {model.epochs:03d} | train loss={l:.4f} | next-token accuracy={a:.2%}"
+            if v: status+=f" | validation loss={v[0]:.4f} | validation accuracy={v[1]:.2%}"
+            model.save(args.model)
+            if tqdm:
+                metrics={"loss":f"{l:.4f}","acc":f"{a:.2%}"}
+                if v: metrics.update(val_loss=f"{v[0]:.4f}",val_acc=f"{v[1]:.2%}")
+                outer.set_postfix(metrics,refresh=False)
+                tqdm.write(status+" | saved")
+            else:
+                print(status+" | saved",flush=True)
+    print(f"Saved model: {args.model}",flush=True)
 
-            print("\nHardware error:", exc)
+def render(tokens):
+    sentence=" ".join(tokens)
+    sentence=re.sub(r"\s+([,.!?;:%)])",r"\1",sentence)
+    sentence=re.sub(r"([(])\s+",r"\1",sentence)
+    return re.sub(r"(^|[.!?]\s+)([a-z])",lambda m:m[1]+m[2].upper(),sentence)
 
-        finally:
+def generate(model,prompt,args):
+    started=time.perf_counter()
+    start_reads=hardware_reads
+    rng=np.random.default_rng(args.seed)
+    q=np.array([model.prompt(prompt)],dtype=np.int32)
+    if not np.any(q>=4):
+        print("No familiar prompt words in vocabulary.")
+        return
+    history=[2]*CONTEXT; output=[]; used=Counter()
+    for _ in range(args.length):
+        x=np.array([history[-CONTEXT:]],dtype=np.int32)
+        logits=model.forward(x,q)[0][0].astype(float)
+        logits[:3]=-np.inf
+        for idx in range(3,len(logits)):
+            logits[idx]-=.6*used[(history[-1],idx)]
+        if len(output)<5: logits[3]=-np.inf
+        ids=np.argsort(logits)[-min(args.top_k,len(logits)-3):]
+        score=logits[ids].copy()
+        # Existing film acts as a measured reranker, not a neural optimizer.
+        if args.physical and len(output)>=2:
+            for j in np.argsort(score)[-min(CANDIDATES,len(ids)):]:
+                idx=int(ids[j])
+                if idx==3: continue
+                tri=tuple(output[-2:]+[model.vocab[idx]])
+                if tri in memory or hardware_reads-start_reads+3+FEEDBACK_STEPS <= args.budget:
+                    score[j]+=args.physical_weight*physical_measure(tri)["score"]
+        if args.temperature==0:
+            pick=int(ids[np.argmax(score)])
+        else:
+            score=(score-score.max())/args.temperature
+            p=np.exp(score);p/=p.sum()
+            pick=int(rng.choice(ids,p=p))
+        if pick==3: break
+        used[(history[-1],pick)]+=1
+        history.append(pick);output.append(model.vocab[pick])
+    if not output: print("No response generated.");return
+    final=render(output)
+    if final[-1] not in ".!?": final+="."
+    Path(OUTPUT).write_text(final,encoding="utf-8")
+    print("\nAssistant: "+final)
+    print(f"Tokens={len(output)} | hardware observations={hardware_reads-start_reads} | elapsed={time.perf_counter()-started:.3f}s")
+    return final
 
-            if ser is not None:
+def main():
+    ap=argparse.ArgumentParser(description="Train, save and load a CuO-assisted instruction model")
+    ap.add_argument("mode",choices=["train","chat","generate"])
+    ap.add_argument("--dataset",default="dataset.txt")
+    ap.add_argument("--model",default="copper_instruct_model.npz")
+    ap.add_argument("--epochs",type=int,default=2)
+    ap.add_argument("--no-progress",action="store_true",help="Disable tqdm bars")
+    ap.add_argument("--batch",type=int,default=512)
+    ap.add_argument("--lr",type=float,default=.003)
+    ap.add_argument("--vocab",type=int,default=4000)
+    ap.add_argument("--width",type=int,default=48)
+    ap.add_argument("--hidden",type=int,default=96)
+    ap.add_argument("--resume",action="store_true")
+    ap.add_argument("--prompt")
+    ap.add_argument("--length",type=int,default=128)
+    ap.add_argument("--temperature",type=float,default=.75)
+    ap.add_argument("--top-k",type=int,default=8)
+    ap.add_argument("--seed",type=int,default=42)
+    ap.add_argument("--physical",action="store_true")
+    ap.add_argument("--physical-weight",type=float,default=.35)
+    ap.add_argument("--budget",type=int,default=40)
+    args=ap.parse_args()
+    if min(args.epochs,args.batch,args.width,args.hidden,args.length,args.top_k)<1 or args.vocab<5 or args.lr<=0 or args.temperature<0 or args.budget<0:
+        ap.error("Invalid model parameters")
+    if args.mode=="train":
+        train(args);return
+    model=Model.load(args.model)
+    print(f"Loaded {args.model} | epochs={model.epochs} | vocabulary={len(model.vocab)}")
+    if args.physical: init_physical()
+    try:
+        if args.mode=="generate":
+            if not args.prompt: ap.error("generate requires --prompt")
+            generate(model,args.prompt,args)
+        else:
+            while True:
+                prompt=input("\nInput: ").strip()
+                if prompt.lower() in ("/exit","/quit"): break
+                if not prompt: continue
+                try: generate(model,prompt,args)
+                finally:
+                    if ser is not None: send("OFF")
+    except (EOFError,KeyboardInterrupt):
+        pass
+    finally:
+        if ser is not None:
+            try: send("OFF")
+            except OSError: pass
+            ser.close()
+        if db is not None: db.close()
 
-                try:
-
-                    send("OFF")
-
-                except OSError:
-
-                    pass
-        if args.prompt is not None:
-            break
-
-except (
-    KeyboardInterrupt,
-    EOFError
-):
-
-    print("\nExiting.")
-
-finally:
-
-    if ser is not None:
-
-        try:
-
-            send("OFF")
-
-        except OSError:
-
-            pass
-
-        ser.close()
-
-    db.close()
+if __name__=="__main__":
+    main()
