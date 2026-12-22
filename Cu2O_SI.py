@@ -1,10 +1,15 @@
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None
 import numpy as np
 import sqlite3
 import re
 import time
 import math
 import hashlib
+import json
+import argparse
 
 from pathlib import Path
 from collections import Counter, defaultdict
@@ -17,8 +22,8 @@ from collections import Counter, defaultdict
 PORT = "COM6"
 BAUD = 115200
 
-DATASET = "xaa"
-CACHE = "copper_memory.db"
+DATASET = "alpaca_gpt4_data.json"
+CACHE = "copper_instruct_memory.db"
 OUTPUT = "final_generation.txt"
 
 DATASET_LIMIT = 0
@@ -36,7 +41,7 @@ FEEDBACK_STEPS = 1
 # Maximum new hardware measurements
 # allowed per prompt.
 
-PHYSICAL_BUDGET = 1000
+PHYSICAL_BUDGET = 40
 
 PROMPT_WEIGHT = 3.0
 PHYSICAL_WEIGHT = 4.0
@@ -88,68 +93,63 @@ def tokenize(text):
 # LOAD DATASET
 # ==========================================
 
-path = Path(DATASET)
-
+parser = argparse.ArgumentParser()
+parser.add_argument("--dataset", default=DATASET)
+parser.add_argument("--prompt")
+parser.add_argument("--text-only", action="store_true")
+parser.add_argument("--length", type=int, default=GENERATE_LENGTH)
+parser.add_argument("--budget", type=int, default=PHYSICAL_BUDGET)
+args = parser.parse_args()
+if args.length < 3 or args.budget < 0: parser.error("Invalid length or budget")
+if serial is None and not args.text_only: parser.error("Install pyserial or use --text-only")
+PHYSICAL_BUDGET = args.budget
+path = Path(args.dataset)
+if not path.is_file() and args.dataset == DATASET and Path("dataset.txt").is_file():
+    path = Path("dataset.txt")
 if not path.is_file():
-
-    path = Path(
-        input("Dataset path: ").strip('" ')
-    )
-
-if not path.is_file():
-
-    raise SystemExit("Dataset not found.")
-
-words = tokenize(
-    path.read_text(
-        encoding="utf-8",
-        errors="replace"
-    )
-)
-
-if DATASET_LIMIT > 0:
-
-    words = words[:DATASET_LIMIT]
-
-if len(words) < 3:
-
-    raise SystemExit("Dataset is too small.")
-
-# ==========================================
-# FAST TRIGRAM INDEX
-# ==========================================
-
-frequency = Counter(
-    zip(
-        words,
-        words[1:],
-        words[2:]
-    )
-)
-
+    raise SystemExit(f"Dataset not found: {path}")
+raw = path.read_text(encoding="utf-8-sig")
+records = []
+if raw.lstrip().startswith(("[", "{")):
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data = data.get("data", [data])
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        question = str(item.get("instruction", "")) + " " + str(item.get("input", ""))
+        answer = str(item.get("output", ""))
+        if question.strip() and answer.strip():
+            records.append((question.strip(), answer.strip()))
+else:
+    # Plain text is evidence, not labelled instruction supervision.
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", raw):
+        if len(tokenize(sentence)) >= 3:
+            records.append(("", sentence.strip()))
+if not records:
+    raise SystemExit("No usable records")
+words = [w for _, answer in records for w in tokenize(answer)]
+word_frequency = Counter(words)
+frequency = Counter()
 context_index = defaultdict(list)
 word_index = defaultdict(list)
-word_frequency = Counter(words)
-
-for trigram in frequency:
-
-    context_index[trigram[:2]].append(
-        trigram
-    )
-
-    for word in set(trigram):
-
-        word_index[word].append(
-            trigram
-        )
-
-max_frequency = max(frequency.values())
-
-print("\n===== DATASET READY =====")
-
-print(f"Words: {len(words):,}")
-print(f"Trigrams: {len(frequency):,}")
-print(f"Vocabulary: {len(word_index):,}")
+record_index = defaultdict(set)
+record_terms = []
+def terms(text):
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+for i, (question, answer) in enumerate(records):
+    ts = terms(question + " " + answer)
+    record_terms.append(ts)
+    for w in ts:
+        record_index[w].add(i)
+    tokens = tokenize(answer)
+    frequency.update(zip(tokens, tokens[1:], tokens[2:]))
+max_frequency = max(frequency.values(), default=1)
+for t in frequency:
+    context_index[t[:2]].append(t)
+    for w in set(t):
+        word_index[w].append(t)
+print(f"Dataset ready: {len(records):,} records, {len(frequency):,} trigrams")
 
 # ==========================================
 # PERSISTENT PHYSICAL MEMORY
@@ -559,352 +559,111 @@ def physical_measure(trigram):
     return result
 
 
-# ==========================================
-# PROMPT RELEVANCE
-# ==========================================
+# Generative instruction-conditioned language model.
+STOP = set("a an the is are of to in and or what how why please can you me do does explain describe define summarize list give write about".split())
+BOS, EOS = "<BOS>", "<EOS>"
+NOVELTY_WEIGHT = 2.5
+LOCAL_WEIGHT = 2.0
+PHYSICAL_MIX = 0.35
 
-def relevance(trigram, prompt_set):
+def lex(text):
+    return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*|[^\w\s]", text.casefold())
 
-    total = 0.0
+# Learn sentence boundaries and variable-order transitions.
+transitions = [defaultdict(Counter) for _ in range(5)]
+source_ngrams = set()
+record_tokens = []
+for question, answer in records:
+    sequences = [lex(x) for x in re.split(r"(?<=[.!?])\s+|\n+", answer) if x.strip()]
+    record_tokens.append(sequences)
+    for seq in sequences:
+        padded = [BOS]*4 + seq + [EOS]
+        for i in range(4, len(padded)):
+            for n in range(1, 5):
+                transitions[n][tuple(padded[i-n:i])][padded[i]] += 1
+        source_ngrams.update(tuple(seq[i:i+6]) for i in range(len(seq)-5))
 
-    for word in trigram:
-
-        if word in prompt_set:
-
-            # Rare words carry more
-            # contextual information.
-
-            total += math.log1p(
-                len(words)
-                / word_frequency[word]
-            )
-
-    return total / 3.0
-
-
-# ==========================================
-# FAST DIGITAL CANDIDATE FILTER
-# ==========================================
-
-def preliminary_score(
-    trigram,
-    prompt_set,
-    used
-):
-
-    frequency_score = (
-        math.log1p(frequency[trigram])
-        / math.log1p(max_frequency)
-    )
-
-    score = (
-
-        PROMPT_WEIGHT
-        * relevance(trigram, prompt_set)
-
-        + FREQUENCY_WEIGHT
-        * frequency_score
-    )
-
-    return score / (
-        1.0
-        + REPETITION_PENALTY
-        * used[trigram]
-    )
-
-
-# ==========================================
-# PHYSICAL CANDIDATE SELECTION
-# ==========================================
-
-def select(
-    candidates,
-    prompt_set,
-    used,
-    budget_start
-):
-
-    candidates = [
-        t for t in candidates
-        if used[t] < MAX_REPETITIONS
-    ]
-
-    if not candidates:
-
-        return None
-
-    # Examine only the strongest
-    # contextual candidates.
-
-    shortlist = sorted(
-        candidates,
-        key=lambda t: preliminary_score(
-            t,
-            prompt_set,
-            used
-        ),
-        reverse=True
-    )[:CANDIDATES]
-
-    scored = []
-
-    for trigram in shortlist:
-
-        needed = 3 + FEEDBACK_STEPS
-
-        remaining = (
-            PHYSICAL_BUDGET
-            - (hardware_reads - budget_start)
-        )
-
-        if trigram in memory:
-
-            physical = physical_measure(
-                trigram
-            )
-
-        elif remaining >= needed:
-
-            physical = physical_measure(
-                trigram
-            )
-
-        else:
-
-            # Do not invent physical scores
-            # when the hardware budget ends.
-
-            continue
-
-        score = (
-
-            preliminary_score(
-                trigram,
-                prompt_set,
-                used
-            )
-
-            + PHYSICAL_WEIGHT
-            * physical["score"]
-            / (
-                1.0
-                + REPETITION_PENALTY
-                * used[trigram]
-            )
-        )
-
-        scored.append(
-            (score, trigram)
-        )
-
-    if not scored:
-
-        return None
-
-    return max(
-        scored,
-        key=lambda item: item[0]
-    )[1]
-
-
-# ==========================================
-# PROMPT STARTING CONTEXT
-# ==========================================
-
-def starting_candidates(prompt):
-
-    # Prefer exact prompt-ending context.
-
-    if len(prompt) >= 2:
-
-        context = tuple(prompt[-2:])
-
-        exact = context_index.get(
-            context, []
-        )
-
-        if exact:
-
-            return exact
-
-    candidates = set()
-
-    # Search rare prompt words first.
-
-    ordered = sorted(
-        set(prompt),
-        key=lambda word:
-            word_frequency.get(word, 0)
-    )
-
-    for word in ordered:
-
-        candidates.update(
-            word_index.get(word, [])
-        )
-
-    return list(candidates)
-
-
-# ==========================================
-# LIVE PROMPT GENERATION
-# ==========================================
+def render(tokens):
+    text = " ".join(tokens)
+    text = re.sub(r"\s+([,.!?;:%)])", r"\1", text)
+    text = re.sub(r"([(])\s+", r"\1", text)
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m:m[1]+m[2].upper(), text)
 
 def generate(prompt_text):
-
     started = time.perf_counter()
-
-    budget_start = hardware_reads
-    cache_start = cache_hits
-
-    prompt = tokenize(prompt_text)
-
-    if not prompt:
-
+    budget_start, cache_start = hardware_reads, cache_hits
+    query = terms(prompt_text) - STOP
+    ids = set().union(*(record_index.get(w, set()) for w in query))
+    if not ids:
+        print("No relevant dataset associations.")
         return
-
-    prompt_set = set(prompt)
-
+    weights = {w: math.log1p(len(records)/max(1,len(record_index[w]))) for w in query}
+    def relevance(i):
+        return sum(weights[w] for w in query & record_terms[i]) + sum(weights[w] for w in query & terms(records[i][0]))
+    selected = sorted(ids, key=lambda i:(-relevance(i),i))[:32]
+    local = [defaultdict(Counter) for _ in range(5)]
+    for i in selected:
+        for seq in record_tokens[i]:
+            padded = [BOS]*4 + seq + [EOS]
+            for j in range(4,len(padded)):
+                for n in range(1,5):
+                    local[n][tuple(padded[j-n:j])][padded[j]] += 1
+    output, history = [], [BOS]*4
     used = Counter()
-
-    candidates = starting_candidates(
-        prompt
-    )
-
-    if not candidates:
-
-        print(
-            "No matching dataset associations."
-        )
-
-        return
-
-    start = select(
-        candidates,
-        prompt_set,
-        used,
-        budget_start
-    )
-
-    if start is None:
-
-        print("No measured starting state.")
-
-        return
-
-    output = list(start)
-
-    used[start] += 1
-
-    exact_matches = 0
-    stop_reason = "Length reached"
-
-    print("\nResponse:\n")
-
-    print(output)
-
-
-    # ======================================
-    # CONTEXTUAL PHYSICAL GENERATION
-    # ======================================
-
-    while len(output) < GENERATE_LENGTH:
-
-        context = tuple(output[-2:])
-
-        candidates = context_index.get(
-            context,
-            []
-        )
-
-        if not candidates:
-
-            stop_reason = "Context exhausted"
-
-            break
-
-        selected = select(
-            candidates,
-            prompt_set,
-            used,
-            budget_start
-        )
-
-        if selected is None:
-
-            stop_reason = (
-                "Physical budget or "
-                "associations exhausted"
-            )
-
-            break
-
-        word = selected[2]
-
-        output.append(word)
-
-        used[selected] += 1
-
-        exact_matches += 1
-
-        print(
-            word,
-            end=" ",
-            flush=True
-        )
-
-    # ======================================
-    # FINALISE GENERATION
-    # ======================================
-
-    final = " ".join(output)
-
-    final = (
-        final[0].upper()
-        + final[1:]
-        + "."
-    )
-
-    Path(OUTPUT).write_text(
-        final,
-        encoding="utf-8"
-    )
-
-    elapsed = time.perf_counter() - started
-
-    reads = hardware_reads - budget_start
-
-    hits = cache_hits - cache_start
-
-    print("\n\n===== FINAL GENERATION =====\n")
-
-    print(final)
-
-    print("\n===== PERFORMANCE =====")
-
-    print(f"Words: {len(output)}")
-
-    print(f"Hardware observations: {reads}")
-
-    print(f"Physical cache hits: {hits}")
-
-    print(f"Cached trigrams: {len(memory)}")
-
-    print(f"Exact associations: {exact_matches}")
-
-    print(f"Elapsed: {elapsed:.3f}s")
-
-    print(
-        f"Words/sec: "
-        f"{len(output)/max(elapsed, EPS):.3f}"
-    )
-
-    print(f"Stop: {stop_reason}")
-
-    print(f"Saved: {OUTPUT}")
-
+    sentences = 0
+    copied = 0
+    backoffs = 0
+    physical_choices = 0
+    target = min(args.length, 64 if prompt_text.lower().startswith(("define", "summarize", "summarise")) else args.length)
+    while len(output) < target:
+        scores = defaultdict(float)
+        for n in range(1,5):
+            key = tuple(history[-n:])
+            for table, weight in ((transitions,1.0),(local,LOCAL_WEIGHT)):
+                counts = table[n].get(key,{})
+                total = sum(counts.values())
+                for word,count in counts.items():
+                    scores[word] += weight * n**1.5 * count/max(total,1)
+        if not scores: break
+        def rank(word):
+            tri = tuple(history[-2:]+[word])
+            value = math.log1p(scores[word])
+            value += 0.4 * (word in query)
+            value -= 1.5 * used[tri]
+            if len(output)>=5 and tuple(output[-5:]+[word]) in source_ngrams:
+                value -= NOVELTY_WEIGHT
+            if word == EOS and len(output)<12: value -= 2.0
+            return value
+        candidates = sorted((w for w in scores if used[tuple(history[-2:]+[w])]<2),key=lambda w:(-rank(w),w))[:CANDIDATES]
+        if not candidates: break
+        ranked=[]
+        for word in candidates:
+            tri=tuple(history[-2:]+[word]); value=rank(word)
+            if not args.text_only and all(t not in (BOS,EOS) for t in tri):
+                if tri in memory or hardware_reads-budget_start+3+FEEDBACK_STEPS<=PHYSICAL_BUDGET:
+                    value += PHYSICAL_MIX*physical_measure(tri)["score"]
+                    physical_choices += 1
+            ranked.append((value,word))
+        word=max(ranked)[1]
+        used[tuple(history[-2:]+[word])] += 1
+        if word == EOS:
+            sentences += 1
+            if output and output[-1] not in ".!?": output.append(".")
+            if sentences>=3 or len(output)>=target//2: break
+            history=[BOS]*4
+            continue
+        if word not in transitions[2].get(tuple(history[-2:]),{}): backoffs+=1
+        if len(output)>=5 and tuple(output[-5:]+[word]) in source_ngrams: copied+=1
+        output.append(word); history.append(word)
+    if not output:
+        print("No continuation available."); return
+    final=render(output)
+    if final[-1] not in ".!?": final += "."
+    Path(OUTPUT).write_text(final,encoding="utf-8")
+    print("\nAssistant:\n"+final)
+    print(f"\nTokens: {len(output)} | Novel six-token windows: {100*(1-copied/max(1,len(output)-5)):.1f}% | Backoffs: {backoffs}")
+    print(f"Physical candidate scores: {physical_choices} | Hardware observations: {hardware_reads-budget_start} | Cache hits: {cache_hits-cache_start} | Elapsed: {time.perf_counter()-started:.3f}s")
     return final
-
 
 # ==========================================
 # INTERACTIVE PROMPT PROCESSOR
@@ -922,12 +681,12 @@ print("/clear - Clear physical memory")
 try:
 
     while True:
-        memory.clear()
 
-        prompt = input("\nInput: ").strip()
+        prompt = args.prompt if args.prompt is not None else input("\nInput: ").strip()
 	
         if not prompt:
-
+            if args.prompt is not None:
+                break
             continue
 
         if prompt.lower() in (
@@ -974,7 +733,7 @@ try:
 
             generate(prompt)
         except (
-            serial.SerialException,
+            OSError,
             TimeoutError,
             ValueError
         ) as exc:
@@ -989,9 +748,11 @@ try:
 
                     send("OFF")
 
-                except serial.SerialException:
+                except OSError:
 
                     pass
+        if args.prompt is not None:
+            break
 
 except (
     KeyboardInterrupt,
@@ -1008,7 +769,7 @@ finally:
 
             send("OFF")
 
-        except serial.SerialException:
+        except OSError:
 
             pass
 
