@@ -1,15 +1,17 @@
 
 import time
+import json
+from collections import Counter, defaultdict
+import math
 import hashlib
 import re
-import argparse
-import json
-import joblib
-from tqdm import tqdm
-from sklearn.feature_extraction.text import TfidfVectorizer
+import threading
+import queue
 from pathlib import Path
 
+import serial
 import numpy as np
+import cv2
 
 # ==========================================
 # COPPER OXIDE ASSOCIATIVE PIXEL ARRAY
@@ -73,7 +75,8 @@ noise = None
 field = np.zeros((HEIGHT, WIDTH), np.float32)
 physical = np.zeros_like(field)
 
-
+commands = queue.Queue()
+input_ready = threading.Event()
 
 running = True
 awake = False
@@ -85,7 +88,17 @@ activation = 0.0
 # SERIAL CONNECTION
 # ==========================================
 
-ser = None
+print("Connecting to", PORT)
+
+ser = serial.Serial(
+    PORT,
+    BAUD,
+    timeout=0.25,
+    write_timeout=2
+)
+
+time.sleep(2)
+ser.reset_input_buffer()
 
 # ==========================================
 # MEMORY
@@ -339,7 +352,7 @@ def similarity(a, b):
 # ASSOCIATIVE ACTIVATION
 # ==========================================
 
-def activate(word):
+def activate(word, verbose=True):
 
     global field, physical
     global awake, activation
@@ -430,39 +443,330 @@ def activate(word):
 
         last_status = "STOPPED"
 
-    print(
-        f"Word={word:14s} "
-        f"Physical={rms(measured):.5f} "
-        f"Before={before:.5f} "
-        f"Activation={activation:.5f} "
-        f"Cancellation={cancellation:.5f} "
-        f"State={last_status}"
-    )
-
-    # Find the closest learned physical response.
-
-    matches = sorted(
-        (
-            (other, similarity(measured, value))
-            for other, value in memory.items()
-            if other != word
-        ),
-        key=lambda item: item[1],
-        reverse=True
-    )
-
-    if matches:
-
-        name, score = matches[0]
-
+    if verbose:
         print(
-            f"Closest physical association: "
-            f"{name} ({score:.4f})"
+            f"Word={word:14s} "
+            f"Physical={rms(measured):.5f} "
+            f"Before={before:.5f} "
+            f"Activation={activation:.5f} "
+            f"Cancellation={cancellation:.5f} "
+            f"State={last_status}"
         )
+
+        # Find the closest learned physical response.
+
+        matches = sorted(
+            (
+                (other, similarity(measured, value))
+                for other, value in memory.items()
+                if other != word
+            ),
+            key=lambda item: item[1],
+            reverse=True
+        )
+
+        if matches:
+
+            name, score = matches[0]
+
+            print(
+                f"Closest physical association: "
+                f"{name} ({score:.4f})"
+            )
+
+
+# ==========================================
+# DATASET SENTENCE TRAINING
+# ==========================================
+
+DATASET_FILE = Path("WizardLM_evol_instruct_V2_143k.json")
+TRAIN_EPOCHS = 1
+MAX_NEW_PHYSICAL_WORDS = 512  # 0 = scan every unknown word
+MASS_COUNTS_FILE = Path("copper_dataset_counts.json")
+TRIGRAM_FILE = Path("copper_trigrams.json")
+PHYSICAL_WEIGHT = 0.35
+TEMPERATURE = 0.8
+GENERATE_LENGTH = 256
+tri = defaultdict(Counter)
+bi = defaultdict(Counter)
+uni = Counter()
+rng = np.random.default_rng()
+
+
+def load_language():
+    if TRIGRAM_FILE.exists():
+        with TRIGRAM_FILE.open(encoding="utf-8") as f:
+            data = json.load(f)
+        tri.update({(a,b): Counter(c) for a,b,c in data["trigrams"]})
+        bi.update({a: Counter(c) for a,c in data["bigrams"]})
+        uni.update(data["unigrams"])
+
+
+def generate(prompt):
+    if not uni:
+        print("Train first with /train")
+        return
+    context = ["<s>", "<s>"] + re.findall(r"[a-z]+", prompt.lower())
+    output = []
+    # Fixed measured field conditions the language distribution.
+    measured_field = field.copy()
+    for _ in range(GENERATE_LENGTH):
+
+        a,b = context[-2:]
+        candidates = tri.get((a,b)) or bi.get(b) or uni
+        words = list(candidates)
+        logits = np.array([math.log(candidates[w]) for w in words], dtype=float)
+        for i,w in enumerate(words):
+            if w in memory:
+                logits[i] += PHYSICAL_WEIGHT * similarity(measured_field, memory[w])
+        logits /= max(TEMPERATURE, EPS)
+        probabilities = np.exp(logits - logits.max())
+        probabilities /= probabilities.sum()
+        i = int(rng.choice(len(words), p=probabilities))
+        w = words[i]
+
+        output.append(w)
+        context.append(w)
+    print("Response:", " ".join(output) or "[end of sentence]")
+
+
+
+def dataset_text(record):
+
+    if isinstance(record, str):
+        yield record
+
+    elif isinstance(record, list):
+        for item in record:
+            yield from dataset_text(item)
+
+    elif isinstance(record, dict):
+        for key in (
+            "instruction", "input", "output", "response",
+            "prompt", "answer", "question", "text", "sentence",
+            "conversations", "messages", "conversation",
+            "value", "content", "data", "records", "sentences"
+        ):
+            if key in record:
+                yield from dataset_text(record[key])
+
+
+def dataset_sentences(filename):
+
+    path = Path(filename)
+
+    with path.open(encoding="utf-8-sig") as source:
+
+        if path.suffix.lower() == ".json":
+            records = json.load(source)
+            texts = dataset_text(records)
+
+        elif path.suffix.lower() == ".jsonl":
+            texts = (
+                text
+                for line in source if line.strip()
+                for text in dataset_text(json.loads(line))
+            )
+
+        else:
+            texts = source
+
+        for text in texts:
+            for sentence in re.split(r"[.!?\n]+", text):
+                sentence = sentence.strip()
+                if sentence and re.search(r"[a-z]", sentence.lower()):
+                    yield sentence
+
+
+def train_dataset(filename=DATASET_FILE):
+    global last_status, last_word, physical
+    from tqdm import tqdm
+    counts = Counter()
+    pairs = Counter()
+    new_tri = defaultdict(Counter)
+    new_bi = defaultdict(Counter)
+    new_uni = Counter()
+    count = 0
+    scanned = 0
+    last_status = "MASS DATASET LEARNING"
+    try:
+        for epoch in range(TRAIN_EPOCHS):
+            with tqdm(dataset_sentences(filename), desc="Reading dataset", unit="sentence") as progress:
+                for sentence in progress:
+                    if not running:
+                        break
+                    tokens = re.findall(r"[a-z]+", sentence.lower())
+                    counts.update(tokens)
+                    pairs.update(zip(tokens, tokens[1:]))
+                    seq = ["<s>", "<s>"] + tokens
+                    for a,b,c in zip(seq, seq[1:], seq[2:]):
+                        new_tri[a,b][c] += 1
+                        new_bi[b][c] += 1
+                        new_uni[c] += 1
+                    count += 1
+        if not running:
+            return
+        tmp_lang = TRIGRAM_FILE.with_suffix(".tmp")
+        with tmp_lang.open("w", encoding="utf-8") as out:
+            json.dump({"trigrams": [[a,b,dict(c)] for (a,b),c in new_tri.items()],
+                       "bigrams": [[a,dict(c)] for a,c in new_bi.items()],
+                       "unigrams": dict(new_uni)}, out, separators=(",", ":"))
+        tmp_lang.replace(TRIGRAM_FILE)
+        tri.clear(); tri.update(new_tri)
+        bi.clear(); bi.update(new_bi)
+        uni.clear(); uni.update(new_uni)
+        # Persist corpus associations separately from measured signatures.
+        tmp = MASS_COUNTS_FILE.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as out:
+            json.dump({"sentences": count, "words": dict(counts),
+                       "pairs": [[a, b, n] for (a, b), n in pairs.items()]}, out)
+        tmp.replace(MASS_COUNTS_FILE)
+        unknown = [w for w, n in counts.most_common() if w not in memory]
+        if MAX_NEW_PHYSICAL_WORDS:
+            unknown = unknown[:MAX_NEW_PHYSICAL_WORDS]
+        last_status = "PHYSICAL SIGNATURE LEARNING"
+        with tqdm(unknown, desc="Physical signatures", unit="word") as progress:
+            for word in progress:
+                if not running:
+                    break
+                last_word = word
+                measured = response(scan_array(word))
+                physical = measured.copy()
+                memory[word] = measured.copy()
+                scanned += 1
+                if scanned % 100 == 0:
+                    save_memory()
+        print(f"Sentences: {count:,} | Tokens: {sum(counts.values()):,} | Vocabulary: {len(counts):,}")
+        print(f"New physical signatures: {scanned:,} | Total stored: {len(memory):,}")
+        print(f"Corpus associations saved to {MASS_COUNTS_FILE}")
+        last_status = "TRAINING COMPLETE" if running else "STOPPED"
+    except (OSError, ValueError) as exc:
+        print("Dataset error:", exc)
+        last_status = "ERROR"
+    finally:
+        release()
+        save_memory()
 
 
 # ==========================================
 # TEXT INPUT
+# ==========================================
+
+def input_worker():
+
+    while running:
+
+        if not input_ready.wait(timeout=0.1):
+            continue
+        if not running:
+            break
+        input_ready.clear()
+
+        try:
+
+            text = input("Words > ").strip()
+
+            commands.put(text)
+
+            if text.lower() == "/quit":
+                break
+
+        except EOFError:
+            commands.put("/quit")
+            break
+
+
+# ==========================================
+# ACQUISITION WORKER
+# ==========================================
+
+def acquisition_worker():
+
+    global running, awake
+    global activation, last_status
+
+    try:
+
+        calibrate()
+
+        while running:
+
+            input_ready.set()
+
+            while running:
+                try:
+                    text = commands.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    continue
+
+            if not running:
+                break
+
+            if text.lower() == "/train" or text.lower().startswith("/train "):
+
+                filename = text[6:].strip().strip('"')
+                train_dataset(filename or DATASET_FILE)
+                continue
+
+            text = text.lower()
+
+            if text == "/quit":
+
+                running = False
+                break
+
+            if text == "/off":
+
+                release()
+                field.fill(0)
+
+                awake = False
+                activation = 0.0
+                last_status = "STOPPED"
+
+                continue
+
+            if text == "/save":
+
+                save_memory()
+                continue
+
+            if text == "/calibrate":
+
+                calibrate()
+                continue
+
+            words = re.findall(
+                r"[a-z]+",
+                text
+            )
+
+            for word in words:
+
+                if not running:
+                    break
+
+                activate(word, verbose=False)
+
+            if words and running:
+                generate(text)
+
+    except Exception as exc:
+
+        print("Acquisition error:", exc)
+
+        last_status = "ERROR"
+        running = False
+
+    finally:
+
+        release()
+        save_memory()
+
+
+# ==========================================
+# PIXEL VISUALISATION
 # ==========================================
 
 def render_pixels(array):
@@ -567,175 +871,63 @@ def display():
 # MAIN
 # ==========================================
 
-MODEL_FILE = Path("copper_instruction.joblib")
-PIXELS = HEIGHT * WIDTH
-
-def words(text):
-    return re.findall(r"[a-z]+", str(text).lower())
-
-def clean(text):
-    return " ".join(words(text))
-
-def load_records(filename, limit=143000):
-    path = Path(filename)
-    with path.open(encoding="utf-8-sig") as f:
-        data = [json.loads(line) for line in f if line.strip()] if path.suffix.lower() == ".jsonl" else json.load(f)
-    if isinstance(data, dict):
-        data = next((data[k] for k in ("data", "train", "records") if k in data), [data])
-    prompts, answers = [], []
-    def add(q, a):
-        if q and a and len(prompts) < limit:
-            prompts.append(str(q)); answers.append(str(a))
-    for item in tqdm(data, desc="Reading dataset"):
-        if not isinstance(item, dict):
-            continue
-        messages = item.get("conversations") or item.get("messages") or []
-        if messages:
-            pending = ""
-            for msg in messages:
-                role = msg.get("from") or msg.get("role")
-                value = msg.get("value") or msg.get("content") or ""
-                if role in ("human", "user"):
-                    pending = value
-                elif role in ("gpt", "assistant") and pending:
-                    add(pending, value); pending = ""
-        else:
-            q = item.get("instruction") or item.get("prompt") or item.get("question") or ""
-            a = item.get("output") or item.get("response") or item.get("answer") or item.get("completion") or ""
-            if q:
-                add(f"{q} {item.get('input') or ''}".strip(), a)
-        if len(prompts) >= limit:
-            break
-    if not prompts:
-        raise ValueError("No usable instruction records")
-    return prompts, answers
-
-def train(filename, limit, features):
-    prompts, answers = load_records(filename, limit)
-    # Built-in preprocessing avoids pickling a __main__ function.
-    vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b[a-z]+\b", ngram_range=(1,3), max_features=features, sublinear_tf=True, dtype=np.float32, norm="l2")
-    print("Learning word associations...", flush=True)
-    matrix = vectorizer.fit_transform(prompts)
-    joblib.dump(dict(vectorizer=vectorizer, matrix=matrix, prompts=prompts, answers=answers), MODEL_FILE, compress=3)
-    print("Saved", MODEL_FILE, "matrix:", matrix.shape)
-
-def encode_association(text):
-    tokens = words(text)
-    out = np.zeros(PIXELS, dtype=np.float32)
-    for n in (1,2,3):
-        for i in range(len(tokens)-n+1):
-            token = " ".join(tokens[i:i+n])
-            value = int.from_bytes(hashlib.blake2b(token.encode(), digest_size=8).digest(), "little")
-            out[value % PIXELS] += n if value >> 63 else -n
-    return out / max(float(np.linalg.norm(out)), EPS)
-
-class CopperInstruction:
-    def __init__(self, weight=0.1):
-        self.weight = weight
-        if not MODEL_FILE.exists():
-            raise FileNotFoundError("Train the dataset first with --train")
-        # Only load a model you created or trust.
-        model = joblib.load(MODEL_FILE)
-        self.vectorizer = model["vectorizer"]
-        self.matrix = model["matrix"]
-        self.prompts = model["prompts"]
-        self.answers = model["answers"]
-        print("Loaded instructions:", len(self.prompts))
-
-    def respond(self, prompt, copper_field):
-        query = self.vectorizer.transform([prompt])
-        semantic = (self.matrix @ query.T).toarray().ravel()
-        indices = np.flatnonzero(semantic > EPS)
-        if not len(indices):
-            return dict(answer="No matching instruction.", semantic=0., copper=0., score=0., matched="")
-        indices = indices[np.argsort(semantic[indices])[-24:]]
-        p = np.array(copper_field, dtype=np.float32, copy=True).ravel()
-        if p.size != PIXELS:
-            raise ValueError("Expected 960 pixels")
-        p /= max(float(np.linalg.norm(p)), EPS)
-        best = None
-        for i in indices:
-            c = float(p @ encode_association(self.prompts[i]))
-            t = float(semantic[i])
-            score = (1-self.weight)*t + self.weight*c
-            if best is None or score > best["score"]:
-                best = dict(answer=self.answers[i], matched=self.prompts[i], semantic=t, copper=c, score=score)
-        return best
-
 def main():
-    global ser, cv2, awake, activation, last_status, running
-    parser = argparse.ArgumentParser(description="Copper oxide associative instruction model")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--train", metavar="DATASET")
-    mode.add_argument("--generate", action="store_true")
-    parser.add_argument("--port", default=PORT)
-    parser.add_argument("--baud", type=int, default=BAUD)
-    parser.add_argument("--calibration", type=int, default=4)
-    parser.add_argument("--max-records", type=int, default=143000)
-    parser.add_argument("--max-features", type=int, default=150000)
-    parser.add_argument("--copper-weight", type=float, default=0.1)
-    parser.add_argument("--text-only", action="store_true", help="Retrieve answers without hardware")
-    parser.add_argument("--no-display", action="store_true")
-    args = parser.parse_args()
-    if not 0 <= args.copper_weight <= 1 or min(args.calibration,args.max_records,args.max_features)<1:
-        parser.error("Invalid weight or count")
-    if args.train:
-        train(args.train,args.max_records,args.max_features)
-        return
-    model = CopperInstruction(0 if args.text_only else args.copper_weight)
-    show = not (args.no_display or args.text_only)
-    if show:
-        import cv2
-    if not args.text_only:
-        import serial
-        load_memory()
+
+    global running
+
+    load_memory()
+    load_language()
+
+    print("""
+COPPER OXIDE ASSOCIATIVE MACHINE
+
+Enter words or sentences to generate a trigram response.
+
+Commands:
+/train      Train from default dataset
+/train PATH Train from a JSON, JSONL or text dataset
+/off        Cancel and release electrodes
+/save       Save learned associations
+/calibrate  Recalibrate sensor baseline
+/quit       Exit
+
+ESC closes the display.
+""")
+
+    reader = threading.Thread(
+        target=input_worker,
+        daemon=True
+    )
+
+    acquisition = threading.Thread(
+        target=acquisition_worker
+    )
+
+    reader.start()
+    acquisition.start()
+
     try:
-        if not args.text_only:
-            print("Connecting to", args.port)
-            ser = serial.Serial(args.port,args.baud,timeout=0.25,write_timeout=2)
-            time.sleep(2)
-            ser.reset_input_buffer()
-            calibrate(args.calibration)
-        print("Commands: /off /save /calibrate /quit")
+
         while running:
-            if show:
-                display()
-                if cv2.waitKey(1) & 255 == 27: break
-            text = input("\nYou > ").strip()
-            if not text: continue
-            command = text.lower()
-            if command == "/quit": break
-            if command == "/off":
-                if ser is not None: release()
-                field.fill(0); awake=False; activation=0.; last_status="STOPPED"
-                continue
-            if command == "/save":
-                if ser is not None: save_memory()
-                continue
-            if command == "/calibrate":
-                if ser is not None: calibrate(args.calibration)
-                continue
-            if ser is not None:
-                for word in words(text):
-                    activate(word)
-                    if show:
-                        display()
-                        if cv2.waitKey(1) & 255 == 27:
-                            running=False; break
-                if not running: break
-                if not awake:
-                    print("Machine > [Association cancelled]"); continue
-            result = model.respond(text, field)
-            print("\nMachine >", result["answer"])
-            print(f"Semantic={result['semantic']:.4f} Copper={result['copper']:.4f} Score={result['score']:.4f}")
-    except (KeyboardInterrupt, EOFError):
-        print("Stopping.")
+
+            display()
+
+            if cv2.waitKey(20) & 0xFF == 27:
+                break
+
+    except KeyboardInterrupt:
+        pass
+
     finally:
-        if ser is not None:
-            try: release()
-            finally: ser.close()
-            save_memory()
-        if show: cv2.destroyAllWindows()
+
+        running = False
+
+        acquisition.join()
+
+        ser.close()
+
+        cv2.destroyAllWindows()
+
 
 if __name__ == "__main__":
     main()
