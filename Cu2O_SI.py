@@ -87,19 +87,20 @@ activation = 0.0
 # ==========================================
 # SERIAL CONNECTION
 # ==========================================
+try:
+    print("Connecting to", PORT)
 
-print("Connecting to", PORT)
+    ser = serial.Serial(
+        PORT,
+        BAUD,
+        timeout=0.25,
+        write_timeout=2
+    )
 
-ser = serial.Serial(
-    PORT,
-    BAUD,
-    timeout=0.25,
-    write_timeout=2
-)
-
-time.sleep(2)
-ser.reset_input_buffer()
-
+    time.sleep(2)
+    ser.reset_input_buffer()
+except:
+    False
 # ==========================================
 # MEMORY
 # ==========================================
@@ -139,20 +140,22 @@ def load_memory():
 # ==========================================
 
 def release():
-
-    ser.write(b"OFF\n")
-    ser.flush()
-
+    try:
+        ser.write(b"OFF\n")
+        ser.flush()
+    except:
+        False
 
 def read_route(source, sink):
+    try:
+        ser.reset_input_buffer()
 
-    ser.reset_input_buffer()
+        command = f"ROUTE,{source},{sink}\n"
 
-    command = f"ROUTE,{source},{sink}\n"
-
-    ser.write(command.encode())
-    ser.flush()
-
+        ser.write(command.encode())
+        ser.flush()
+    except:
+        False
     samples = np.full(
         (INTERVALS, CHANNELS),
         np.nan,
@@ -686,9 +689,10 @@ def acquisition_worker():
     global activation, last_status
 
     try:
-
-        calibrate()
-
+        try:
+            calibrate()
+        except:
+            False
         while running:
 
             input_ready.set()
@@ -746,9 +750,10 @@ def acquisition_worker():
 
                 if not running:
                     break
-
-                activate(word, verbose=False)
-
+                try:
+                    activate(word, verbose=False)
+                except:
+                    False
             if words and running:
                 generate(text)
 
@@ -923,9 +928,10 @@ ESC closes the display.
         running = False
 
         acquisition.join()
-
-        ser.close()
-
+        try:
+            ser.close()
+        except:
+                False
         cv2.destroyAllWindows()
 
 
