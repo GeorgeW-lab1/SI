@@ -1,963 +1,741 @@
-try:
-    import serial
-except ImportError:
-    serial = None
-import numpy as np
-import sqlite3
-import re
-import time
-import math
-import hashlib
-import json
-import argparse
 
+import time
+import hashlib
+import re
+import argparse
+import json
+import joblib
+from tqdm import tqdm
+from sklearn.feature_extraction.text import TfidfVectorizer
 from pathlib import Path
-from collections import Counter, defaultdict
+
+import numpy as np
 
 # ==========================================
-# FAST COPPER OXIDE PROMPT PROCESSOR
+# COPPER OXIDE ASSOCIATIVE PIXEL ARRAY
 # George Wagenknecht
 # ==========================================
 
 PORT = "COM6"
 BAUD = 115200
 
-DATASET = "xaa"
-CACHE = "copper_trained_physical.db"
-OUTPUT = "final_generation.txt"
+ELECTRODES = 5
+CHANNELS = 6
+INTERVALS = 8
 
-DATASET_LIMIT = 0
-GENERATE_LENGTH = 256
-
-# Number of candidates physically examined
-# for each contextual selection.
-
-CANDIDATES = 3
-
-# Physical routing operations per trigram.
-
-FEEDBACK_STEPS = 1
-
-# Maximum new hardware measurements
-# allowed per prompt.
-
-PHYSICAL_BUDGET = 40
-
-PROMPT_WEIGHT = 3.0
-PHYSICAL_WEIGHT = 4.0
-FREQUENCY_WEIGHT = 1.0
-
-REPETITION_PENALTY = 2.0
-MAX_REPETITIONS = 2
-
-VREF = 5.0
-ADC_LEVELS = 1024
-R_PULLUP = 35000.0
-
-TIMEOUT = 5.0
-EPS = 1e-12
-
-# ==========================================
-# PHYSICAL ROUTING SPACE
-# ==========================================
-
-PATHS = [
+ROUTES = [
     (a, b)
-    for a in range(5)
-    for b in range(5)
+    for a in range(ELECTRODES)
+    for b in range(ELECTRODES)
     if a != b
 ]
 
-PATH_COUNT = len(PATHS)
+HEIGHT = len(ROUTES)
+WIDTH = CHANNELS * INTERVALS
 
-route_visits = np.zeros(PATH_COUNT)
-route_response = np.zeros(PATH_COUNT)
+DISPLAY_WIDTH = 960
+DISPLAY_HEIGHT = 400
 
-hardware_reads = 0
-cache_hits = 0
+LEARNING_RATE = 0.25
+PERSISTENCE = 0.98
+CANCELLATION_GAIN = 1.0
+STOP_THRESHOLD = 0.025
+EPS = 1e-9
+
+MEMORY_FILE = Path("copper_oxide_memory.npz")
+
+# Explicit software-defined associations.
+# These are not measured emotions.
+
+OPPOSITES = {
+    "love": "hate",
+    "hate": "love",
+    "trust": "distrust",
+    "distrust": "trust",
+    "hope": "despair",
+    "despair": "hope",
+    "joy": "sadness",
+    "sadness": "joy",
+    "alive": "dead",
+    "dead": "alive",
+    "start": "stop",
+    "stop": "start",
+    "accept": "reject",
+    "reject": "accept",
+    "remember": "forget",
+    "forget": "remember",
+}
+
+memory = {}
+baseline = None
+noise = None
+
+field = np.zeros((HEIGHT, WIDTH), np.float32)
+physical = np.zeros_like(field)
+
+
+
+running = True
+awake = False
+last_word = ""
+last_status = "INITIALISING"
+activation = 0.0
+
+# ==========================================
+# SERIAL CONNECTION
+# ==========================================
 
 ser = None
 
+# ==========================================
+# MEMORY
+# ==========================================
 
-"""Trainable NumPy instruction language model with optional live CuO reranking.
-Requires numpy; pyserial only for --physical. Existing ROUTE firmware required.
-"""
-import os
+def save_memory():
 
-db = None
-memory = {}
+    np.savez_compressed(
+        MEMORY_FILE,
+        **memory
+    )
 
-def init_physical():
-    global db
-    if serial is None:
-        raise RuntimeError("Install pyserial for physical mode")
-    db = sqlite3.connect(CACHE)
-    db.execute("""CREATE TABLE IF NOT EXISTS physical_memory (
-        trigram TEXT PRIMARY KEY, activity REAL, redistribution REAL,
-        resistance REAL, score REAL)""")
-    for row in db.execute("SELECT trigram,activity,redistribution,resistance,score FROM physical_memory"):
-        memory[tuple(row[0].split())] = dict(zip(
-            ("activity","redistribution","resistance","score"), row[1:]))
-    db.commit()
+    print("Saved associations:", len(memory))
 
-def connect():
 
-    global ser
+def load_memory():
 
-    if ser is not None:
+    if not MEMORY_FILE.exists():
         return
 
-    print("\nConnecting to", PORT)
+    with np.load(
+        MEMORY_FILE,
+        allow_pickle=False
+    ) as data:
 
-    ser = serial.Serial(
-        PORT,
-        BAUD,
-        timeout=0.1
-    )
+        for word in data.files:
 
-    time.sleep(2)
+            value = data[word]
 
-    ser.reset_input_buffer()
+            if value.shape == field.shape:
+                memory[word] = value.copy()
+
+    print("Loaded associations:", len(memory))
 
 
-def send(command):
+# ==========================================
+# ELECTRICAL ROUTING
+# ==========================================
 
-    connect()
+def release():
 
-    ser.write(
-        (command + "\n").encode("ascii")
-    )
-
+    ser.write(b"OFF\n")
     ser.flush()
 
 
-# ==========================================
-# FAST PHYSICAL ACQUISITION
-# ==========================================
+def read_route(source, sink):
 
-def acquire(route):
+    ser.reset_input_buffer()
 
-    global hardware_reads
+    command = f"ROUTE,{source},{sink}\n"
 
-    source, sink = PATHS[route]
+    ser.write(command.encode())
+    ser.flush()
 
-    send(f"ROUTE,{source},{sink}")
+    samples = np.full(
+        (INTERVALS, CHANNELS),
+        np.nan,
+        dtype=np.float32
+    )
 
-    measurements = {}
-
-    active_scan = None
-
-    deadline = time.monotonic() + TIMEOUT
+    deadline = time.monotonic() + 5.0
+    scan_id = None
 
     while time.monotonic() < deadline:
 
         line = ser.readline().decode(
-            "ascii",
             errors="ignore"
         ).strip()
 
+        if not line:
+            continue
+
         parts = line.split(",")
 
-        if len(parts) != 12:
-            continue
+        if parts[0] == "ROUTE":
 
-        if parts[0] != "ROUTE":
-            continue
+            if len(parts) != 12:
+                continue
 
-        try:
+            try:
 
-            scan = int(parts[1])
+                sid = int(parts[1])
+                a = int(parts[2])
+                b = int(parts[3])
+                t = int(parts[4])
 
-            src = int(parts[2])
-            dst = int(parts[3])
+                if a != source or b != sink:
+                    continue
 
-            index = int(parts[4])
+                if not 0 <= t < INTERVALS:
+                    continue
 
-            elapsed = int(parts[5])
+                if scan_id is None:
+                    scan_id = sid
 
-            adc = np.array(
-                parts[6:12],
-                dtype=float
-            )
+                if sid != scan_id:
+                    continue
 
-        except ValueError:
+                values = [
+                    float(x)
+                    for x in parts[6:12]
+                ]
 
-            continue
+                samples[t] = values
 
-        if src != source or dst != sink:
-            continue
+            except ValueError:
+                continue
 
-        if not 0 <= index < 8:
-            continue
+        elif parts[0] == "DONE":
 
-        if elapsed < 0:
-            continue
-
-        if not np.all(np.isfinite(adc)):
-            continue
-
-        if np.any(adc < 0) or np.any(adc > 1023):
-            continue
-
-        if scan != active_scan:
-
-            measurements.clear()
-
-            active_scan = scan
-
-        measurements[index] = (
-            elapsed,
-            adc
-        )
-
-        if len(measurements) == 8:
-
-            times = np.array([
-                measurements[i][0]
-                for i in range(8)
-            ]) / 1e6
-
-            voltage = np.array([
-                measurements[i][1]
-                for i in range(8)
-            ]) * VREF / ADC_LEVELS
-
-            if np.any(np.diff(times) <= 0):
-
-                raise ValueError(
-                    "Invalid hardware timing."
-                )
-
-            hardware_reads += 1
-
-            return times, voltage
+            if (
+                len(parts) == 2
+                and scan_id is not None
+                and parts[1] == str(scan_id)
+                and np.isfinite(samples).all()
+            ):
+                return samples.reshape(-1)
 
     raise TimeoutError(
-        "No complete Arduino response."
+        f"Incomplete route {source},{sink}"
     )
 
 
 # ==========================================
-# WORD TO PHYSICAL ELECTRODE
+# WORD-DEPENDENT EXCITATION
 # ==========================================
 
-def encode_word(word):
+def word_routes(word):
 
-    digest = hashlib.blake2s(
-        word.encode("utf-8"),
-        digest_size=4
+    digest = hashlib.sha256(
+        word.encode("utf-8")
     ).digest()
 
-    return (
-        int.from_bytes(digest, "little")
-        % PATH_COUNT
+    # Deterministic word-dependent scan order.
+
+    seed = int.from_bytes(
+        digest[:8],
+        "little"
     )
 
+    rng = np.random.default_rng(seed)
 
-# ==========================================
-# PHYSICAL OBSERVATION
-# ==========================================
+    return rng.permutation(HEIGHT)
 
-def observe(route):
 
-    source, sink = PATHS[route]
+def scan_array(word):
 
-    times, voltage = acquire(route)
+    result = np.zeros_like(field)
 
-    # Nine differential accumulation rates.
+    for index in word_routes(word):
 
-    waveforms = (
-        voltage[:, :3, None]
-        - voltage[:, None, 3:]
-    )
+        source, sink = ROUTES[index]
 
-    x = times - times.mean()
-
-    y = waveforms - waveforms.mean(axis=0)
-
-    rates = np.tensordot(
-        x,
-        y,
-        axes=(0, 0)
-    ) / max(x @ x, EPS)
-
-    activity = float(
-        np.sqrt(
-            np.mean(rates ** 2)
+        result[index] = read_route(
+            source,
+            sink
         )
-    )
-
-    redistribution = float(
-        np.linalg.norm(
-            voltage[-1] - voltage[0]
-        )
-    )
-
-    final = voltage[-2:].mean(axis=0)
-
-    amps = max(
-        (VREF - final[source]) / R_PULLUP,
-        0.0
-    )
-
-    difference = max(
-        final[source] - final[sink],
-        0.0
-    )
-
-    resistance = (
-        difference / amps
-        if amps > EPS
-        else float("inf")
-    )
-
-    route_visits[route] += 1
-
-    route_response[route] += (
-        redistribution
-        - route_response[route]
-    ) / route_visits[route]
-
-    return {
-        "activity": activity,
-        "redistribution": redistribution,
-        "resistance": resistance,
-        "voltage": final,
-        "rates": rates
-    }
-
-
-# ==========================================
-# ADAPTIVE ENERGY REDIRECTION
-# ==========================================
-
-def redirect(route, response):
-
-    source, sink = PATHS[route]
-
-    voltage = response["voltage"]
-
-    candidates = [
-        i
-        for i, (a, b) in enumerate(PATHS)
-        if (a == source or b == sink)
-        and i != route
-    ]
-
-    def score(index):
-
-        a, b = PATHS[index]
-
-        gradient = abs(
-            voltage[a] - voltage[b]
-        )
-
-        exploration = (
-            0.05
-            / np.sqrt(route_visits[index] + 1)
-        )
-
-        return (
-            gradient
-            + route_response[index]
-            + exploration
-        )
-
-    return max(
-        candidates,
-        key=score
-    )
-
-
-# ==========================================
-# ON-DEMAND PHYSICAL ASSOCIATION
-# ==========================================
-
-def physical_measure(trigram):
-
-    global cache_hits
-
-    if trigram in memory:
-
-        cache_hits += 1
-
-        return memory[trigram]
-
-    routes = [
-        encode_word(word)
-        for word in trigram
-    ]
-
-    responses = []
-
-    for route in routes:
-
-        responses.append(
-            observe(route)
-        )
-
-    current_route = routes[-1]
-
-    for _ in range(FEEDBACK_STEPS):
-
-        current_route = redirect(
-            current_route,
-            responses[-1]
-        )
-
-        responses.append(
-            observe(current_route)
-        )
-
-    activity = float(np.mean([
-        r["activity"]
-        for r in responses
-    ]))
-
-    redistribution = float(np.mean([
-        r["redistribution"]
-        for r in responses
-    ]))
-
-    resistances = [
-        r["resistance"]
-        for r in responses
-        if np.isfinite(r["resistance"])
-    ]
-
-    resistance = (
-        float(np.median(resistances))
-        if resistances
-        else float("inf")
-    )
-
-    # Bounded physical response score.
-    # No invented measurements.
-
-    score = (
-        0.5 * activity / (1.0 + activity)
-
-        + 0.5 * redistribution
-        / (1.0 + redistribution)
-    )
-
-    result = {
-        "activity": activity,
-        "redistribution": redistribution,
-        "resistance": resistance,
-        "score": score
-    }
-
-    memory[trigram] = result
-
-    db.execute("""
-        INSERT OR REPLACE INTO physical_memory
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        " ".join(trigram),
-        activity,
-        redistribution,
-        resistance,
-        score
-    ))
-
-    db.commit()
 
     return result
 
 
 # ==========================================
-# TRAINABLE INSTRUCTION MODEL
+# BASELINE CALIBRATION
 # ==========================================
-PAD, UNK, BOS, EOS = "<pad>", "<unk>", "<bos>", "<eos>"
-SPECIAL = [PAD, UNK, BOS, EOS]
-CONTEXT = 4
-PROMPT_SIZE = 32
-STOP = set("the a an is are of and to in for it this that what how explain describe please".split())
 
-def tokenize(text):
-    return re.findall(r"[^\W_]+(?:['’-][^\W_]+)*|[^\w\s]", text.casefold())
+def calibrate(count=4):
 
-def load_records(filename):
+    global baseline, noise
+    global last_status
 
-    raw = Path(filename).read_text(
-        encoding="utf-8-sig"
-    )
+    last_status = "CALIBRATING"
 
-    records = []
+    frames = []
 
-    # Maximum instruction-response pairs.
-    # Set to 0 for unlimited.
-    RECORD_LIMIT = 50000
+    for i in range(count):
 
-    if Path(filename).suffix.lower() in (".json", ".jsonl"):
-
-        if filename.lower().endswith(".jsonl"):
-
-            data = [
-                json.loads(line)
-                for line in raw.splitlines()
-                if line.strip()
-            ]
-
-        else:
-
-            data = json.loads(raw)
-
-        if isinstance(data, dict):
-
-            data = data.get(
-                "data",
-                data.get("train", [data])
-            )
-
-        print(f"Dataset entries: {len(data):,}")
-
-        if data and isinstance(data[0], dict):
-
-            print(
-                "Dataset fields:",
-                list(data[0].keys())
-            )
-
-        for item in data:
-
-            if not isinstance(item, dict):
-                continue
-
-            # ==================================
-            # WIZARDLM / SHAREGPT / CHATML
-            # ==================================
-
-            conversations = item.get(
-                "conversations",
-                item.get("messages", [])
-            )
-
-            if isinstance(conversations, list) and conversations:
-
-                pending = None
-
-                for message in conversations:
-
-                    if not isinstance(message, dict):
-                        continue
-
-                    role = str(
-                        message.get(
-                            "from",
-                            message.get("role", "")
-                        )
-                    ).casefold()
-
-                    content = message.get(
-                        "value",
-                        message.get("content", "")
-                    )
-
-                    if not isinstance(content, str):
-                        continue
-
-                    content = content.strip()
-
-                    if not content:
-                        continue
-
-                    if role in ("human", "user"):
-
-                        pending = content
-
-                    elif role in ("gpt", "assistant", "bot"):
-
-                        if pending:
-
-                            records.append(
-                                (pending, content)
-                            )
-
-                            pending = None
-
-            # ==================================
-            # ALPACA / INSTRUCTION FORMATS
-            # ==================================
-
-            else:
-
-                question = item.get(
-                    "instruction",
-                    item.get(
-                        "prompt",
-                        item.get("question", "")
-                    )
-                )
-
-                extra = item.get("input", "")
-
-                answer = item.get(
-                    "output",
-                    item.get(
-                        "response",
-                        item.get(
-                            "answer",
-                            item.get(
-                                "completion",
-                                ""
-                            )
-                        )
-                    )
-                )
-
-                if isinstance(question, str):
-
-                    if isinstance(extra, str):
-
-                        question = (
-                            question + " " + extra
-                        ).strip()
-
-                    if isinstance(answer, str):
-
-                        answer = answer.strip()
-
-                        if question and answer:
-
-                            records.append(
-                                (question, answer)
-                            )
-
-            if (
-                RECORD_LIMIT > 0
-                and len(records) >= RECORD_LIMIT
-            ):
-
-                records = records[:RECORD_LIMIT]
-                break
-
-        mode = "instruction-response training"
-
-    # ==========================================
-    # UNSTRUCTURED TEXT
-    # ==========================================
-
-    else:
-
-        for sentence in re.split(
-            r"(?<=[.!?])\s+|\n+",
-            raw
-        ):
-
-            words = [
-                w for w in tokenize(sentence)
-                if w.isalpha() and w not in STOP
-            ]
-
-            if len(words) < 2:
-                continue
-
-            topic = " ".join(
-                dict.fromkeys(words[:5])
-            )
-
-            records.append((
-                "explain " + topic,
-                sentence.strip()
-            ))
-
-            if (
-                RECORD_LIMIT > 0
-                and len(records) >= RECORD_LIMIT
-            ):
-                break
-
-        mode = "unstructured text training"
-
-    # ==========================================
-    # REMOVE DUPLICATES
-    # ==========================================
-
-    records = list(
-        dict.fromkeys(records)
-    )
-
-    if not records:
-
-        raise ValueError(
-            "No usable records. Check the printed "
-            "dataset fields for an unsupported format."
+        print(
+            f"Calibration {i + 1}/{count}"
         )
 
-    print(f"Training format: {mode}")
-    print(f"Instruction pairs: {len(records):,}")
+        frames.append(
+            scan_array("calibration")
+        )
 
-    print("\nSample instruction:")
-    print(records[0][0][:300])
+    frames = np.stack(frames)
 
-    print("\nSample response:")
-    print(records[0][1][:300])
+    baseline = np.mean(
+        frames,
+        axis=0
+    )
 
-    return records, mode
-class Model:
-    def __init__(self, vocab, width=48, hidden=96, seed=42):
-        self.vocab = vocab
-        self.ids = {w:i for i,w in enumerate(vocab)}
-        self.width, self.hidden = width, hidden
-        self.epochs = 0
-        rng = np.random.default_rng(seed)
-        v = len(vocab)
-        d = (CONTEXT+1)*width
-        self.p = {
-            "E": (rng.standard_normal((v,width))*.12).astype(np.float32),
-            "W": (rng.standard_normal((d,hidden))/np.sqrt(d)).astype(np.float32),
-            "b": np.zeros(hidden,np.float32),
-            "O": (rng.standard_normal((hidden,v))/np.sqrt(hidden)).astype(np.float32),
-            "c": np.zeros(v,np.float32),
-        }
-    def encode(self, text):
-        return [self.ids.get(w,1) for w in tokenize(text)]
-    def prompt(self, text):
-        ids = self.encode(text)[:PROMPT_SIZE]
-        return (ids+[0]*PROMPT_SIZE)[:PROMPT_SIZE]
-    def forward(self, x, q):
-        E = self.p["E"]
-        mask = (q != 0).astype(np.float32)
-        den = np.maximum(mask.sum(axis=1,keepdims=True),1)
-        avg = (E[q]*mask[:,:,None]).sum(axis=1)/den
-        z = np.concatenate((E[x].reshape(len(x),-1),avg),axis=1)
-        h = np.tanh(z @ self.p["W"] + self.p["b"])
-        logits = h @ self.p["O"] + self.p["c"]
-        return logits, z, h, mask, den
-    def batch(self, x,q,y, update=False, optimizer=None):
-        logits,z,h,mask,den = self.forward(x,q)
-        logits -= logits.max(axis=1,keepdims=True)
-        prob=np.exp(logits); prob/=prob.sum(axis=1,keepdims=True)
-        loss=float(-np.log(np.maximum(prob[np.arange(len(y)),y],1e-30)).mean())
-        acc=float((prob.argmax(axis=1)==y).mean())
-        if update:
-            prob[np.arange(len(y)),y]-=1
-            prob/=len(y)
-            g={}
-            g["O"]=h.T@prob; g["c"]=prob.sum(axis=0)
-            dh=(prob@self.p["O"].T)*(1-h*h)
-            g["W"]=z.T@dh; g["b"]=dh.sum(axis=0)
-            dz=dh@self.p["W"].T
-            g["E"]=np.zeros_like(self.p["E"])
-            np.add.at(g["E"],x,dz[:,:CONTEXT*self.width].reshape(len(x),CONTEXT,self.width))
-            np.add.at(g["E"],q,dz[:,None,CONTEXT*self.width:]*mask[:,:,None]/den[:,:,None])
-            optimizer.step(g)
-        return loss,acc
-    def save(self, filename):
-        meta=json.dumps(dict(version=1,vocab=self.vocab,width=self.width,hidden=self.hidden,epochs=self.epochs))
-        tmp=str(filename)+".tmp"
-        with open(tmp,"wb") as f:
-            np.savez_compressed(f,meta=np.array(meta),**self.p)
-        os.replace(tmp,filename)
-    @classmethod
-    def load(cls, filename):
-        with np.load(filename,allow_pickle=False) as f:
-            m=json.loads(str(f["meta"].item()))
-            if m["version"]!=1 or m["vocab"][:4]!=SPECIAL: raise ValueError("Unsupported checkpoint")
-            model=cls(m["vocab"],m["width"],m["hidden"])
-            for k in model.p:
-                a=f[k]
-                if a.shape!=model.p[k].shape or not np.isfinite(a).all(): raise ValueError("Invalid weights")
-                model.p[k]=a.astype(np.float32)
-            model.epochs=m["epochs"]
-        return model
+    noise = np.maximum(
+        np.std(frames, axis=0),
+        2.0
+    )
 
-class Adam:
-    def __init__(self,p,lr):
-        self.p=p; self.lr=lr; self.t=0
-        self.m={k:np.zeros_like(v) for k,v in p.items()}
-        self.v={k:np.zeros_like(v) for k,v in p.items()}
-    def step(self,g):
-        self.t+=1
-        for k in g:
-            a=np.clip(g[k],-5,5)
-            self.m[k]=.9*self.m[k]+.1*a
-            self.v[k]=.999*self.v[k]+.001*a*a
-            self.p[k]-=self.lr*(self.m[k]/(1-.9**self.t))/(np.sqrt(self.v[k]/(1-.999**self.t))+1e-8)
+    release()
 
-def examples(model, records):
-    X,Q,Y=[],[],[]
-    for prompt,answer in records:
-        q=model.prompt(prompt)
-        history=[2]*CONTEXT
-        for token in model.encode(answer)+[3]:
-            X.append(history[-CONTEXT:]); Q.append(q); Y.append(token)
-            history.append(token)
-    return tuple(np.array(a,dtype=np.int32) for a in (X,Q,Y))
+    last_status = "READY"
 
-def evaluate(model,data,batch_size):
-    X,Q,Y=data
-    if not len(Y): return None
-    loss=acc=0.
-    for i in range(0,len(Y),batch_size):
-        sl=slice(i,i+batch_size); n=len(Y[sl])
-        l,a=model.batch(X[sl],Q[sl],Y[sl])
-        loss+=l*n; acc+=a*n
-    return loss/len(Y),acc/len(Y)
+    print("Calibration complete")
 
-def train(args):
-    records,mode=load_records(args.dataset)
-    rng=np.random.default_rng(args.seed)
-    order=rng.permutation(len(records))
-    nval=max(1,int(.1*len(records))) if len(records)>=10 else 0
-    training=[records[i] for i in order[nval:]]
-    validation=[records[i] for i in order[:nval]]
-    if args.resume:
-        model=Model.load(args.model)
-        print("Resuming weights; Adam state starts fresh.")
+
+# ==========================================
+# PHYSICAL RESPONSE
+# ==========================================
+
+def response(raw):
+
+    delta = raw - baseline
+
+    # Suppress fluctuations close to
+    # the measured baseline noise.
+
+    z = delta / noise
+
+    signal = (
+        np.sign(z)
+        * np.maximum(np.abs(z) - 1.0, 0.0)
+    )
+
+    return np.tanh(signal / 4.0)
+
+
+def rms(array):
+
+    return float(
+        np.sqrt(np.mean(array ** 2))
+    )
+
+
+def similarity(a, b):
+
+    a = a.ravel()
+    b = b.ravel()
+
+    denominator = (
+        np.linalg.norm(a)
+        * np.linalg.norm(b)
+    )
+
+    if denominator < EPS:
+        return 0.0
+
+    return float(
+        np.dot(a, b) / denominator
+    )
+
+
+# ==========================================
+# ASSOCIATIVE ACTIVATION
+# ==========================================
+
+def activate(word):
+
+    global field, physical
+    global awake, activation
+    global last_word, last_status
+
+    last_word = word
+    last_status = "EXCITING"
+
+    raw = scan_array(word)
+
+    measured = response(raw)
+
+    physical = measured.copy()
+
+    # Learn persistent electrical signatures.
+
+    if word in memory:
+
+        memory[word] = (
+            (1.0 - LEARNING_RATE)
+            * memory[word]
+            + LEARNING_RATE
+            * measured
+        )
+
     else:
-        c=Counter(w for q,a in training for w in tokenize(q+" "+a))
-        vocab=SPECIAL+[w for w,_ in c.most_common(args.vocab-4) if w not in SPECIAL]
-        model=Model(vocab,args.width,args.hidden,args.seed)
-    data=examples(model,training); val=examples(model,validation)
-    opt=Adam(model.p,args.lr)
-    X,Q,Y=data
-    print(f"Training: {mode} | {len(training)} records | {len(validation)} held-out | {len(Y)} target tokens | vocabulary={len(model.vocab)}",flush=True)
-    # tqdm is optional for generation and for headless training.
-    from contextlib import nullcontext
-    tqdm = None
-    if not args.no_progress:
-        try:
-            from tqdm import tqdm
-        except ImportError:
-            print("Install tqdm for progress bars: python -m pip install tqdm")
 
-    epochs = range(args.epochs)
-    outer = tqdm(epochs, desc="Training", unit="epoch", dynamic_ncols=True) if tqdm else epochs
-    with (outer if tqdm else nullcontext()):
-        for epoch in outer:
-            idx=rng.permutation(len(Y))
-            steps=range(0,len(Y),args.batch)
-            batches=tqdm(steps, desc=f"Epoch {model.epochs+1}", unit="batch",
-                         leave=False, dynamic_ncols=True) if tqdm else steps
-            running_loss=running_acc=0.0
-            seen=0
-            with (batches if tqdm else nullcontext()):
-                for i in batches:
-                    b=idx[i:i+args.batch]
-                    loss,acc=model.batch(X[b],Q[b],Y[b],True,opt)
-                    seen+=len(b)
-                    running_loss+=loss*len(b)
-                    running_acc+=acc*len(b)
-                    if tqdm:
-                        batches.set_postfix(loss=f"{running_loss/seen:.4f}",
-                                            acc=f"{running_acc/seen:.2%}",
-                                            tokens=seen, refresh=False)
-            model.epochs+=1
-            l,a=evaluate(model,data,args.batch)
-            v=evaluate(model,val,args.batch)
-            status=f"Epoch {model.epochs:03d} | train loss={l:.4f} | next-token accuracy={a:.2%}"
-            if v: status+=f" | validation loss={v[0]:.4f} | validation accuracy={v[1]:.2%}"
-            model.save(args.model)
-            if tqdm:
-                metrics={"loss":f"{l:.4f}","acc":f"{a:.2%}"}
-                if v: metrics.update(val_loss=f"{v[0]:.4f}",val_acc=f"{v[1]:.2%}")
-                outer.set_postfix(metrics,refresh=False)
-                tqdm.write(status+" | saved")
-            else:
-                print(status+" | saved",flush=True)
-    print(f"Saved model: {args.model}",flush=True)
+        memory[word] = measured.copy()
 
-def render(tokens):
-    sentence=" ".join(tokens)
-    sentence=re.sub(r"\s+([,.!?;:%)])",r"\1",sentence)
-    sentence=re.sub(r"([(])\s+",r"\1",sentence)
-    return re.sub(r"(^|[.!?]\s+)([a-z])",lambda m:m[1]+m[2].upper(),sentence)
+    signature = memory[word]
 
-def generate(model,prompt,args):
-    started=time.perf_counter()
-    start_reads=hardware_reads
-    rng=np.random.default_rng(args.seed)
-    q=np.array([model.prompt(prompt)],dtype=np.int32)
-    if not np.any(q>=4):
-        print("No familiar prompt words in vocabulary.")
-        return
-    history=[2]*CONTEXT; output=[]; used=Counter()
-    for _ in range(args.length):
-        x=np.array([history[-CONTEXT:]],dtype=np.int32)
-        logits=model.forward(x,q)[0][0].astype(float)
-        logits[:3]=-np.inf
-        for idx in range(3,len(logits)):
-            logits[idx]-=.6*used[(history[-1],idx)]
-        if len(output)<5: logits[3]=-np.inf
-        ids=np.argsort(logits)[-min(args.top_k,len(logits)-3):]
-        score=logits[ids].copy()
-        # Existing film acts as a measured reranker, not a neural optimizer.
-        if args.physical and len(output)>=2:
-            for j in np.argsort(score)[-min(CANDIDATES,len(ids)):]:
-                idx=int(ids[j])
-                if idx==3: continue
-                tri=tuple(output[-2:]+[model.vocab[idx]])
-                if tri in memory or hardware_reads-start_reads+3+FEEDBACK_STEPS <= args.budget:
-                    score[j]+=args.physical_weight*physical_measure(tri)["score"]
-        if args.temperature==0:
-            pick=int(ids[np.argmax(score)])
+    field *= PERSISTENCE
+
+    before = rms(field)
+
+    opposite = OPPOSITES.get(word)
+
+    cancellation = 0.0
+
+    if opposite in memory:
+
+        # Cancel the previously learned
+        # opposing electrical signature.
+
+        opposing = memory[opposite]
+
+        denominator = float(
+            np.sum(opposing ** 2)
+        )
+
+        projection = max(
+            0.0,
+            float(np.sum(field * opposing))
+            / max(denominator, EPS)
+        )
+
+        correction = (
+            CANCELLATION_GAIN
+            * projection
+            * opposing
+        )
+
+        field -= correction
+
+        cancellation = rms(correction)
+
+        last_status = "CANCELLATION"
+
+    else:
+
+        field += signature
+
+        last_status = "ASSOCIATION"
+
+    field = np.clip(
+        field,
+        -1.0,
+        1.0
+    )
+
+    activation = rms(field)
+
+    awake = activation > STOP_THRESHOLD
+
+    if not awake:
+
+        release()
+
+        last_status = "STOPPED"
+
+    print(
+        f"Word={word:14s} "
+        f"Physical={rms(measured):.5f} "
+        f"Before={before:.5f} "
+        f"Activation={activation:.5f} "
+        f"Cancellation={cancellation:.5f} "
+        f"State={last_status}"
+    )
+
+    # Find the closest learned physical response.
+
+    matches = sorted(
+        (
+            (other, similarity(measured, value))
+            for other, value in memory.items()
+            if other != word
+        ),
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    if matches:
+
+        name, score = matches[0]
+
+        print(
+            f"Closest physical association: "
+            f"{name} ({score:.4f})"
+        )
+
+
+# ==========================================
+# TEXT INPUT
+# ==========================================
+
+def render_pixels(array):
+
+    # Blue = negative response.
+    # Orange = positive response.
+    # Black = approximately zero.
+
+    positive = np.maximum(array, 0)
+    negative = np.maximum(-array, 0)
+
+    image = np.zeros(
+        (HEIGHT, WIDTH, 3),
+        dtype=np.uint8
+    )
+
+    image[:, :, 0] = negative * 255
+
+    image[:, :, 1] = (
+        positive * 140
+        + negative * 80
+    )
+
+    image[:, :, 2] = positive * 255
+
+    return cv2.resize(
+        image,
+        (DISPLAY_WIDTH, DISPLAY_HEIGHT),
+        interpolation=cv2.INTER_NEAREST
+    )
+
+
+def label(image, text, y, colour):
+
+    cv2.putText(
+        image,
+        text,
+        (15, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        colour,
+        1,
+        cv2.LINE_AA
+    )
+
+
+def display():
+
+    physical_image = render_pixels(
+        physical.copy()
+    )
+
+    association_image = render_pixels(
+        field.copy()
+    )
+
+    canvas = np.zeros(
+        (920, DISPLAY_WIDTH, 3),
+        dtype=np.uint8
+    )
+
+    canvas[40:440] = physical_image
+    canvas[480:880] = association_image
+
+    label(
+        canvas,
+        "COPPER OXIDE - PHYSICAL RESPONSE",
+        27,
+        (230, 230, 230)
+    )
+
+    label(
+        canvas,
+        "ASSOCIATIVE ACTIVATION FIELD",
+        467,
+        (230, 230, 230)
+    )
+
+    colour = (
+        (60, 255, 100)
+        if awake
+        else (80, 80, 255)
+    )
+
+    label(
+        canvas,
+        f"{last_status} | "
+        f"Word: {last_word} | "
+        f"Activation: {activation:.5f} | "
+        f"Memory: {len(memory)}",
+        906,
+        colour
+    )
+
+    cv2.imshow(
+        "Copper Oxide Associative Machine",
+        canvas
+    )
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
+MODEL_FILE = Path("copper_instruction.joblib")
+PIXELS = HEIGHT * WIDTH
+
+def words(text):
+    return re.findall(r"[a-z]+", str(text).lower())
+
+def clean(text):
+    return " ".join(words(text))
+
+def load_records(filename, limit=143000):
+    path = Path(filename)
+    with path.open(encoding="utf-8-sig") as f:
+        data = [json.loads(line) for line in f if line.strip()] if path.suffix.lower() == ".jsonl" else json.load(f)
+    if isinstance(data, dict):
+        data = next((data[k] for k in ("data", "train", "records") if k in data), [data])
+    prompts, answers = [], []
+    def add(q, a):
+        if q and a and len(prompts) < limit:
+            prompts.append(str(q)); answers.append(str(a))
+    for item in tqdm(data, desc="Reading dataset"):
+        if not isinstance(item, dict):
+            continue
+        messages = item.get("conversations") or item.get("messages") or []
+        if messages:
+            pending = ""
+            for msg in messages:
+                role = msg.get("from") or msg.get("role")
+                value = msg.get("value") or msg.get("content") or ""
+                if role in ("human", "user"):
+                    pending = value
+                elif role in ("gpt", "assistant") and pending:
+                    add(pending, value); pending = ""
         else:
-            score=(score-score.max())/args.temperature
-            p=np.exp(score);p/=p.sum()
-            pick=int(rng.choice(ids,p=p))
-        if pick==3: break
-        used[(history[-1],pick)]+=1
-        history.append(pick);output.append(model.vocab[pick])
-    if not output: print("No response generated.");return
-    final=render(output)
-    if final[-1] not in ".!?": final+="."
-    Path(OUTPUT).write_text(final,encoding="utf-8")
-    print("\nAssistant: "+final)
-    print(f"Tokens={len(output)} | hardware observations={hardware_reads-start_reads} | elapsed={time.perf_counter()-started:.3f}s")
-    return final
+            q = item.get("instruction") or item.get("prompt") or item.get("question") or ""
+            a = item.get("output") or item.get("response") or item.get("answer") or item.get("completion") or ""
+            if q:
+                add(f"{q} {item.get('input') or ''}".strip(), a)
+        if len(prompts) >= limit:
+            break
+    if not prompts:
+        raise ValueError("No usable instruction records")
+    return prompts, answers
+
+def train(filename, limit, features):
+    prompts, answers = load_records(filename, limit)
+    # Built-in preprocessing avoids pickling a __main__ function.
+    vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b[a-z]+\b", ngram_range=(1,3), max_features=features, sublinear_tf=True, dtype=np.float32, norm="l2")
+    print("Learning word associations...", flush=True)
+    matrix = vectorizer.fit_transform(prompts)
+    joblib.dump(dict(vectorizer=vectorizer, matrix=matrix, prompts=prompts, answers=answers), MODEL_FILE, compress=3)
+    print("Saved", MODEL_FILE, "matrix:", matrix.shape)
+
+def encode_association(text):
+    tokens = words(text)
+    out = np.zeros(PIXELS, dtype=np.float32)
+    for n in (1,2,3):
+        for i in range(len(tokens)-n+1):
+            token = " ".join(tokens[i:i+n])
+            value = int.from_bytes(hashlib.blake2b(token.encode(), digest_size=8).digest(), "little")
+            out[value % PIXELS] += n if value >> 63 else -n
+    return out / max(float(np.linalg.norm(out)), EPS)
+
+class CopperInstruction:
+    def __init__(self, weight=0.1):
+        self.weight = weight
+        if not MODEL_FILE.exists():
+            raise FileNotFoundError("Train the dataset first with --train")
+        # Only load a model you created or trust.
+        model = joblib.load(MODEL_FILE)
+        self.vectorizer = model["vectorizer"]
+        self.matrix = model["matrix"]
+        self.prompts = model["prompts"]
+        self.answers = model["answers"]
+        print("Loaded instructions:", len(self.prompts))
+
+    def respond(self, prompt, copper_field):
+        query = self.vectorizer.transform([prompt])
+        semantic = (self.matrix @ query.T).toarray().ravel()
+        indices = np.flatnonzero(semantic > EPS)
+        if not len(indices):
+            return dict(answer="No matching instruction.", semantic=0., copper=0., score=0., matched="")
+        indices = indices[np.argsort(semantic[indices])[-24:]]
+        p = np.array(copper_field, dtype=np.float32, copy=True).ravel()
+        if p.size != PIXELS:
+            raise ValueError("Expected 960 pixels")
+        p /= max(float(np.linalg.norm(p)), EPS)
+        best = None
+        for i in indices:
+            c = float(p @ encode_association(self.prompts[i]))
+            t = float(semantic[i])
+            score = (1-self.weight)*t + self.weight*c
+            if best is None or score > best["score"]:
+                best = dict(answer=self.answers[i], matched=self.prompts[i], semantic=t, copper=c, score=score)
+        return best
 
 def main():
-    ap=argparse.ArgumentParser(description="Train, save and load a CuO-assisted instruction model")
-    ap.add_argument("mode",choices=["train","chat","generate"])
-    ap.add_argument("--dataset",default="dataset.txt")
-    ap.add_argument("--model",default="copper_instruct_model.npz")
-    ap.add_argument("--epochs",type=int,default=2)
-    ap.add_argument("--no-progress",action="store_true",help="Disable tqdm bars")
-    ap.add_argument("--batch",type=int,default=512)
-    ap.add_argument("--lr",type=float,default=.003)
-    ap.add_argument("--vocab",type=int,default=4000)
-    ap.add_argument("--width",type=int,default=48)
-    ap.add_argument("--hidden",type=int,default=96)
-    ap.add_argument("--resume",action="store_true")
-    ap.add_argument("--prompt")
-    ap.add_argument("--length",type=int,default=128)
-    ap.add_argument("--temperature",type=float,default=.75)
-    ap.add_argument("--top-k",type=int,default=8)
-    ap.add_argument("--seed",type=int,default=42)
-    ap.add_argument("--physical",action="store_true")
-    ap.add_argument("--physical-weight",type=float,default=.35)
-    ap.add_argument("--budget",type=int,default=40)
-    args=ap.parse_args()
-    if min(args.epochs,args.batch,args.width,args.hidden,args.length,args.top_k)<1 or args.vocab<5 or args.lr<=0 or args.temperature<0 or args.budget<0:
-        ap.error("Invalid model parameters")
-    if args.mode=="train":
-        train(args);return
-    model=Model.load(args.model)
-    print(f"Loaded {args.model} | epochs={model.epochs} | vocabulary={len(model.vocab)}")
-    if args.physical: init_physical()
+    global ser, cv2, awake, activation, last_status, running
+    parser = argparse.ArgumentParser(description="Copper oxide associative instruction model")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--train", metavar="DATASET")
+    mode.add_argument("--generate", action="store_true")
+    parser.add_argument("--port", default=PORT)
+    parser.add_argument("--baud", type=int, default=BAUD)
+    parser.add_argument("--calibration", type=int, default=4)
+    parser.add_argument("--max-records", type=int, default=143000)
+    parser.add_argument("--max-features", type=int, default=150000)
+    parser.add_argument("--copper-weight", type=float, default=0.1)
+    parser.add_argument("--text-only", action="store_true", help="Retrieve answers without hardware")
+    parser.add_argument("--no-display", action="store_true")
+    args = parser.parse_args()
+    if not 0 <= args.copper_weight <= 1 or min(args.calibration,args.max_records,args.max_features)<1:
+        parser.error("Invalid weight or count")
+    if args.train:
+        train(args.train,args.max_records,args.max_features)
+        return
+    model = CopperInstruction(0 if args.text_only else args.copper_weight)
+    show = not (args.no_display or args.text_only)
+    if show:
+        import cv2
+    if not args.text_only:
+        import serial
+        load_memory()
     try:
-        if args.mode=="generate":
-            if not args.prompt: ap.error("generate requires --prompt")
-            generate(model,args.prompt,args)
-        else:
-            while True:
-                prompt=input("\nInput: ").strip()
-                if prompt.lower() in ("/exit","/quit"): break
-                if not prompt: continue
-                try: generate(model,prompt,args)
-                finally:
-                    if ser is not None: send("OFF")
-    except (EOFError,KeyboardInterrupt):
-        pass
+        if not args.text_only:
+            print("Connecting to", args.port)
+            ser = serial.Serial(args.port,args.baud,timeout=0.25,write_timeout=2)
+            time.sleep(2)
+            ser.reset_input_buffer()
+            calibrate(args.calibration)
+        print("Commands: /off /save /calibrate /quit")
+        while running:
+            if show:
+                display()
+                if cv2.waitKey(1) & 255 == 27: break
+            text = input("\nYou > ").strip()
+            if not text: continue
+            command = text.lower()
+            if command == "/quit": break
+            if command == "/off":
+                if ser is not None: release()
+                field.fill(0); awake=False; activation=0.; last_status="STOPPED"
+                continue
+            if command == "/save":
+                if ser is not None: save_memory()
+                continue
+            if command == "/calibrate":
+                if ser is not None: calibrate(args.calibration)
+                continue
+            if ser is not None:
+                for word in words(text):
+                    activate(word)
+                    if show:
+                        display()
+                        if cv2.waitKey(1) & 255 == 27:
+                            running=False; break
+                if not running: break
+                if not awake:
+                    print("Machine > [Association cancelled]"); continue
+            result = model.respond(text, field)
+            print("\nMachine >", result["answer"])
+            print(f"Semantic={result['semantic']:.4f} Copper={result['copper']:.4f} Score={result['score']:.4f}")
+    except (KeyboardInterrupt, EOFError):
+        print("Stopping.")
     finally:
         if ser is not None:
-            try: send("OFF")
-            except OSError: pass
-            ser.close()
-        if db is not None: db.close()
+            try: release()
+            finally: ser.close()
+            save_memory()
+        if show: cv2.destroyAllWindows()
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
