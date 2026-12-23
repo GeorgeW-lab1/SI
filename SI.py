@@ -47,13 +47,13 @@ MODEL_FILE = Path("poec_bpe.pkl")
 
 TOKENIZER_FILE = Path("poec_tokenizer.json")
 
-MAX_RECORDS = 143000
+MAX_RECORDS = 14300
 
 VOCAB_SIZE = 16000
 MAX_WORDS = 10000
 
 MAX_ORDER = 4
-CONTEXT = 128
+CONTEXT = 4
 
 PERIOD = 16
 
