@@ -4,9 +4,9 @@ Python 3.12+, standard library only. python markovian_road_map.py --self-test
 Real road geometry can be imported from OpenStreetMap XML or downloaded by an
 explicit UI action. Offline demo is synthetic. Signal cycles, traffic, speeds
 when absent, and travel times are simulated, NOT live traffic or navigation advice.
-Each entity compares actual whole-cycle time against its pre-cycle ETA and
-previous cycle; paired future synthetic travel scenarios test a proposed personal
-model against its incumbent. This fixed-leg A* proxy is not live route validation.
+Each entity measures targets/minute and stochastic action rates over a full tour.
+Matched synthetic stochastic control rollouts compare proposed versus incumbent
+exploration rates. Signal phases and traffic remain simulated.
 Turn restrictions, lane-specific phases, congestion interactions and conditional
 access are not fully modeled; entities share geometry, not learned statistics.
 """
@@ -194,69 +194,138 @@ def tour_eta(g,targets,order,t,model,signals):
         u=targets[j]
     return t-start,wait
 
-def shadow_tour(g,targets,order,start,model,signals,noise,seed):
-    """ Paired forward scenario, fixed A* path per leg, no learning or live RNG.
-    Same edge/visit gets the same simulated stochastic delay in both policies.
-    The live controller replans at intersections; this is a route-level proxy.
+def control_policy(g,u,goal,target,t,model,q,signals,alpha):
+    """Mixture policy: pi=(1-alpha) delta_A* + alpha softmax(personal score).
+    No other entity's Q values or transition observations enter this policy.
     """
-    t=start;u=targets[0];wait=0.;visits=Counter()
-    for j in order:
-        path,_=g.astar(u,targets[j],t,model,True,signals)
-        for x,y in zip(path,path[1:]):
-            w=g.signal_wait(x,t) if signals else 0.
-            key=x,y;visits[key]+=1
-            r=random.Random(f"{seed}:{x}:{y}:{visits[key]}").random()
-            t+=w+g.edges[key].seconds*(1+2*noise*r);wait+=w
-        u=targets[j]
-    return t-start,wait
+    path,_=g.astar(u,goal,t,model,True,signals)
+    best=path[1];opts=list(g.adj[u]);scores=[]
+    for v in opts:
+        e=g.edges[u,v]
+        expected=max(e.seconds,model.get((u,v),0.))
+        tail=meters(g.nodes[v],g.nodes[goal])/g.maxspeed
+        qvalue=max(-12.,min(12.,q.get((target,u,v),0.)))
+        scores.append(-.12*(expected+tail)+qvalue+1.5*(v==best))
+    top=max(scores);w=[math.exp(max(-60.,z-top)) for z in scores]
+    z=sum(w);soft=[x/z for x in w]
+    mixture=[alpha*p+(1-alpha)*(v==best) for v,p in zip(opts,soft)]
+    entropy=-sum(p*math.log(p) for p in mixture if p>0)
+    return best,opts,soft,mixture,entropy
 
-def time_review(g,targets,prompt,signals,noise,a,t,seed,pairs=8):
-    """Each entity's frozen incumbent vs proposed model; matched future scenarios.
-    Accept only with enough out-of-sample edge forecasts and practical time gain.
-    This descriptive gate is not a formal confidence interval or live traffic test.
+def control_sample(best,opts,soft,alpha,u1,u2):
+    if u1>=alpha:return best,False
+    cumulative=0.
+    for v,p in zip(opts,soft):
+        cumulative+=p
+        if u2<cumulative:return v,True
+    return opts[-1],True
+
+def shadow_tour(g,targets,order,start,model,q,signals,noise,alpha,seed,budget):
+    """Frozen stochastic policy with full per-intersection signal-aware replanning.
+    Common random numbers by decision index, and delays by directed edge/visit;
+    no live learning or RNG is consumed. Incomplete tours receive zero rate.
     """
+    t=start;u=targets[0];wait=0.;visits=Counter();steps=0;explore=0;off=0;entropy=0.
+    serviced=0
+    for j in order:
+        goal=targets[j]
+        while u!=goal:
+            if t-start>=budget or steps>=4000:
+                return dict(seconds=budget,wait=wait,rate=0.,complete=False,decisions=steps,
+                            explores=explore,off=off,entropy=entropy/max(1,steps))
+            best,opts,soft,_,h=control_policy(g,u,goal,j,t,model,q,signals,alpha)
+            r=random.Random(f"{seed}:choice:{steps}")
+            v,instigated=control_sample(best,opts,soft,alpha,r.random(),r.random())
+            w=g.signal_wait(u,t) if signals else 0.
+            key=u,v;visits[key]+=1
+            delay=random.Random(f"{seed}:edge:{u}:{v}:{visits[key]}").random()
+            t+=w+g.edges[key].seconds*(1+2*noise*delay);wait+=w
+            steps+=1;explore+=instigated;off+=v!=best;entropy+=h;u=v
+            if t-start>budget:
+                return dict(seconds=budget,wait=wait,rate=0.,complete=False,decisions=steps,
+                            explores=explore,off=off,entropy=entropy/max(1,steps))
+        if j:serviced+=1
+    elapsed=t-start
+    return dict(seconds=elapsed,wait=wait,rate=60*serviced/max(1e-9,elapsed),complete=True,
+                decisions=steps,explores=explore,off=off,entropy=entropy/max(1,steps))
+
+def rate_review(g,targets,prompt,signals,noise,a,t,seed,pairs=8):
+    """Per-entity rate epilogue, primary objective complete-targets/minute.
+    Eight paired frozen-policy simulations give a practical directional gate,
+    not a formal confidence interval. The accepted alpha is an actual rate
+    parameter of the next cycle's stochastic control law.
+    """
+    count=a.cycle_decisions;actual=60*(len(targets)-1)/max(1e-9,a.last_cycle)
+    previous=60*(len(targets)-1)/a.previous_cycle if a.previous_cycle else None
     r=dict(entity=a.id+1,cycle=a.cycles,sim_time_s=t,
            actual_cycle_s=a.last_cycle,predicted_cycle_s=a.cycle_eta,
            prediction_error_s=a.last_cycle-a.cycle_eta,
-           previous_cycle_s=a.previous_cycle if a.previous_cycle else None,
+           previous_cycle_s=a.previous_cycle or None,
            previous_cycle_gain_s=a.previous_cycle-a.last_cycle if a.previous_cycle else None,
-           previous_cycle_gain_percent=100*(a.previous_cycle-a.last_cycle)/a.previous_cycle if a.previous_cycle else None,
            actual_wait_s=a.last_cycle_wait,predicted_wait_s=a.cycle_eta_wait,
-           actual_drive_s=a.last_cycle-a.last_cycle_wait,
-           predicted_drive_s=a.cycle_eta-a.cycle_eta_wait,
+           actual_target_rate_per_min=actual,previous_target_rate_per_min=previous,
+           actual_rate_gain_per_min=actual-previous if previous is not None else None,
+           actual_control_alpha=a.alpha,actual_decisions=count,
+           actual_instigations=a.cycle_explore,actual_off_astar=a.cycle_off,
+           actual_instigation_fraction=a.cycle_explore/max(1,count),
+           actual_deviation_fraction=a.cycle_off/max(1,count),
+           actual_decisions_per_min=60*count/max(1e-9,a.last_cycle),
+           actual_instigations_per_min=60*a.cycle_explore/max(1e-9,a.last_cycle),
+           actual_entropy_nats=a.cycle_entropy/max(1,count),
            forecast_count=len(a.errors),incumbent_mae_s=None,candidate_mae_s=None,
-           shadow_pairs=0,incumbent_time_s=None,candidate_time_s=None,
-           incumbent_wait_s=None,candidate_wait_s=None,mean_time_gain_s=None,
-           gain_percent=None,wins=0,accepted=False,reason="Too few personal forecasts")
-    if len(a.errors)<10:return r,None,None
-    base=sum(x for x,y in a.errors)/len(a.errors)
-    learned=sum(y for x,y in a.errors)/len(a.errors)
-    r.update(incumbent_mae_s=base,candidate_mae_s=learned)
-    candidate={k:max(g.edges[k].seconds,(a.time_sum[k]+2*g.edges[k].seconds)/(n+2))
-               for k,n in a.edge_n.items() if n>=2}
-    if learned>=base*.98:
-        r["reason"]="No meaningful forecast improvement"
-        return r,None,None
-    proposal=plan_tour(g,targets,prompt,candidate,signals)
-    rng=random.Random(f"{seed}:review:{a.id}:{a.cycles}")
-    old_times=[];new_times=[];old_wait=[];new_wait=[]
-    # Sample start phases with the same phase and noise in each paired scenario.
+           shadow_pairs=0,incumbent_alpha=a.alpha,candidate_alpha=None,
+           incumbent_time_s=None,candidate_time_s=None,mean_time_gain_s=None,
+           incumbent_wait_s=None,candidate_wait_s=None,
+           incumbent_rate_per_min=None,candidate_rate_per_min=None,
+           rate_gain_per_min=None,rate_gain_percent=None,
+           incumbent_complete_fraction=None,candidate_complete_fraction=None,
+           incumbent_instigation_fraction=None,candidate_instigation_fraction=None,
+           incumbent_deviation_fraction=None,candidate_deviation_fraction=None,
+           incumbent_entropy_nats=None,candidate_entropy_nats=None,
+           wins=0,accepted=False,reason="Too few completed control actions",model_qualified=False)
+    if count<4:return r,None,None,None
+    # Test a new stochastic rate even when time-model forecasts cannot qualify.
+    grid=(.02,.08,.15,.25,.40,.55)
+    options=[x for x in grid if abs(x-a.alpha)>1e-9]
+    candidate_alpha=options[(a.cycles-1+a.id)%len(options)]
+    r["candidate_alpha"]=candidate_alpha
+    candidate=dict(a.approved)
+    if len(a.errors)>=10:
+        base=sum(x for x,y in a.errors)/len(a.errors)
+        learned=sum(y for x,y in a.errors)/len(a.errors)
+        r.update(incumbent_mae_s=base,candidate_mae_s=learned)
+        if learned<base*.98:
+            candidate={k:max(g.edges[k].seconds,(a.time_sum[k]+2*g.edges[k].seconds)/(n+2))
+                       for k,n in a.edge_n.items() if n>=2}
+            r["model_qualified"]=True
+    proposal=plan_tour(g,targets,prompt,candidate,signals) if r["model_qualified"] else (a.order,a.plan_seq,a.plan_opt)
+    rng=random.Random(f"{seed}:rate-review:{a.id}:{a.cycles}")
+    old=[];new=[]
     max_period=max((x.period for x in g.signals.values()),default=70.)
+    budget=max(120.,4*max(a.cycle_eta,a.last_cycle,a.plan_opt)+max_period)
     for i in range(pairs):
-        phase=t if i==0 else t+rng.uniform(0,max_period)
-        scenario=rng.getrandbits(64)
-        b,bw=shadow_tour(g,targets,a.order,phase,a.approved,signals,noise,scenario)
-        c,cw=shadow_tour(g,targets,proposal[0],phase,candidate,signals,noise,scenario)
-        old_times.append(b);new_times.append(c);old_wait.append(bw);new_wait.append(cw)
-    b=sum(old_times)/pairs;c=sum(new_times)/pairs;gain=b-c
-    wins=sum(x>y for x,y in zip(old_times,new_times))
-    accepted=gain>max(1.,.01*b) and wins>=math.ceil(.625*pairs)
-    r.update(shadow_pairs=pairs,incumbent_time_s=b,candidate_time_s=c,
-             incumbent_wait_s=sum(old_wait)/pairs,candidate_wait_s=sum(new_wait)/pairs,
-             mean_time_gain_s=gain,gain_percent=100*gain/max(1e-9,b),
+        phase=t if i==0 else t+rng.uniform(0,max_period);scenario=rng.getrandbits(64)
+        old.append(shadow_tour(g,targets,a.order,phase,a.approved,a.q,signals,noise,a.alpha,scenario,budget))
+        new.append(shadow_tour(g,targets,proposal[0],phase,candidate,a.q,signals,noise,candidate_alpha,scenario,budget))
+    def mean(rows,key):return sum(x[key] for x in rows)/len(rows)
+    def fraction(rows,key):return sum(x[key] for x in rows)/max(1,sum(x["decisions"] for x in rows))
+    b=mean(old,"rate");c=mean(new,"rate");gain=c-b
+    bcomplete=mean(old,"complete");ccomplete=mean(new,"complete")
+    wins=sum(y["rate"]>x["rate"]+1e-9 for x,y in zip(old,new))
+    accepted=(gain>max(.005,.01*b) and ccomplete>=bcomplete and ccomplete>0
+              and wins>=math.ceil(.625*pairs))
+    r.update(shadow_pairs=pairs,incumbent_time_s=mean(old,"seconds"),candidate_time_s=mean(new,"seconds"),
+             mean_time_gain_s=mean(old,"seconds")-mean(new,"seconds"),
+             incumbent_wait_s=mean(old,"wait"),candidate_wait_s=mean(new,"wait"),
+             incumbent_rate_per_min=b,candidate_rate_per_min=c,rate_gain_per_min=gain,
+             rate_gain_percent=100*gain/b if b>0 else None,
+             incumbent_complete_fraction=bcomplete,candidate_complete_fraction=ccomplete,
+             incumbent_instigation_fraction=fraction(old,"explores"),candidate_instigation_fraction=fraction(new,"explores"),
+             incumbent_deviation_fraction=fraction(old,"off"),candidate_deviation_fraction=fraction(new,"off"),
+             incumbent_entropy_nats=mean(old,"entropy"),candidate_entropy_nats=mean(new,"entropy"),
              wins=wins,accepted=accepted,
-             reason="Accepted time gain" if accepted else "Abstained: insufficient time gain")
-    return r,candidate if accepted else None,proposal if accepted else None
+             reason="Accepted control-rate gain" if accepted else "Abstained: rate/completeness gate")
+    return r,candidate if accepted else None,proposal if accepted else None,candidate_alpha if accepted else None
 
 @dataclass
 class Entity:
@@ -276,13 +345,16 @@ class Entity:
     leg_start:float=0.;nll:float=0.;pred_n:int=0;correct:int=0
     errors:list=field(default_factory=list);version:int=0
     review:str="Awaiting cycle";plan_seq:float=0.;plan_opt:float=0.
+    alpha:float=.08
+    cycle_decisions:int=0;cycle_explore:int=0;cycle_off:int=0;cycle_entropy:float=0.
+    edge_explore:bool=False;edge_off:bool=False;edge_entropy:float=0.
     path:deque=field(default_factory=lambda:deque(maxlen=90))
 
 class Simulator:
     def __init__(self,g,targets,n=8,prompt=PROMPTS[1],signals=True,noise=.25,seed=42):
         self.g=g;self.targets=targets;self.prompt=prompt;self.signals=signals;self.noise=noise
         self.clock=0.;self.logs=[];self.cycles=[];self.reviews=[];self.seed=seed
-        self.entities=[Entity(i,targets[0],random.Random(seed+100003*i)) for i in range(n)]
+        self.entities=[Entity(i,targets[0],random.Random(seed+100003*i),alpha=.30 if prompt==PROMPTS[2] else .08) for i in range(n)]
         for a in self.entities:
             a.path.append(a.node);self.plan(a)
     def plan(self,a,precomputed=None):
@@ -291,19 +363,10 @@ class Simulator:
         a.cycle_eta,a.cycle_eta_wait=tour_eta(self.g,self.targets,a.order,a.cycle_start,a.approved,self.signals)
     def start_edge(self,a,t):
         g=self.g;goal=self.targets[a.target]
-        path,_=g.astar(a.node,goal,t,a.approved,phase=True,signals=self.signals)
-        planned=path[1];opts=list(g.adj[a.node]);wait=g.signal_wait(a.node,t) if self.signals else 0.
-        if self.prompt==PROMPTS[2]:
-            # Personal target-conditioned Q and A* continuation values for
-            # exploratory choice, never another entity's model.
-            # Retain a 70% A* exploitation floor to avoid aimless wandering.
-            values=[]
-            for v in opts:
-                e=g.adj[a.node][v];est=max(e.seconds,a.approved.get((a.node,v),e.seconds))
-                _,tail=g.astar(v,goal,t+wait+est,a.approved,True,self.signals)
-                values.append(-.12*(est+tail)+a.q.get((a.target,a.node,v),0.))
-            top=max(values);weights=[math.exp(max(-60,v-top)) for v in values]
-            if a.rng.random()<.30:planned=a.rng.choices(opts,weights)[0]
+        best,opts,soft,mixture,h=control_policy(g,a.node,goal,a.target,t,a.approved,a.q,self.signals,a.alpha)
+        planned,explored=control_sample(best,opts,soft,a.alpha,a.rng.random(),a.rng.random())
+        wait=g.signal_wait(a.node,t) if self.signals else 0.
+        a.edge_explore=explored;a.edge_off=planned!=best;a.edge_entropy=h
         e=g.adj[a.node][planned];key=a.node,planned
         # Dirichlet categorical forecast, learned individually and pre-outcome.
         n=a.rows[a.target,a.node];probs=[(a.counts[a.target,a.node,v]+1)/(n+len(opts)) for v in opts]
@@ -324,13 +387,14 @@ class Simulator:
             a.errors.append((abs(a.edge_reference-a.edge_duration),abs(a.edge_forecast-a.edge_duration)))
         a.edge_n[key]+=1;a.time_sum[key]+=a.edge_duration
         a.wait_total+=a.edge_wait;a.distance+=e.length;a.node=v;a.path.append(v);a.next_node=None
+        a.cycle_decisions+=1;a.cycle_explore+=a.edge_explore;a.cycle_off+=a.edge_off;a.cycle_entropy+=a.edge_entropy
         arrived=v==self.targets[target]
         keyq=target,u,v;old=a.q.get(keyq,0.)
         future=0. if arrived else max((a.q.get((target,v,w),0.) for w in g.adj[v]),default=0.)
         # Relative timing penalty; reward service rather than simply moving.
         reward=(1. if arrived else 0.)-.005*(a.edge_wait+a.edge_duration)
         a.q[keyq]=old+.15*(reward+.95*future-old)
-        self.logs.append((a.id+1,t,target,u,v,e.name,e.length,a.edge_wait,a.edge_duration,a.edge_forecast,a.version,arrived))
+        self.logs.append((a.id+1,t,target,u,v,e.name,e.length,a.edge_wait,a.edge_duration,a.edge_forecast,a.version,arrived,a.alpha,a.edge_explore,a.edge_off,a.edge_entropy))
         if arrived:
             a.target_hits[target]+=1;a.target_steps[target]+=t-a.leg_start
             if target:a.covered.add(target)
@@ -339,19 +403,23 @@ class Simulator:
                     a.cycles+=1;a.previous_cycle=a.last_cycle;a.last_cycle=t-a.cycle_start
                     a.last_cycle_wait=a.wait_total-a.cycle_wait_start
                     old_version=a.version
-                    result,candidate,proposal=time_review(g,self.targets,self.prompt,self.signals,self.noise,a,t,self.seed)
-                    if candidate is not None:a.approved=candidate;a.version+=1
+                    result,candidate,proposal,next_alpha=rate_review(g,self.targets,self.prompt,self.signals,self.noise,a,t,self.seed)
+                    if next_alpha is not None:
+                        a.approved=candidate;a.alpha=next_alpha;a.version+=1
                     a.last_review=result;self.reviews.append({**result,"version_before":old_version,"version_after":a.version})
                     self.cycles.append((a.id+1,a.cycles,t,a.last_cycle,a.wait_total,old_version,
                                         a.cycle_eta,a.last_cycle_wait,a.cycle_eta_wait,
                                         a.last_cycle-a.cycle_eta,a.previous_cycle or None,a.version))
                     if result["shadow_pairs"]:
                         a.review=(f'{result["reason"]} | {result["wins"]}/{result["shadow_pairs"]} wins'
-                                  f'\nTime: {result["incumbent_time_s"]:.1f} → {result["candidate_time_s"]:.1f}s'
-                                  f'\nGain: {result["mean_time_gain_s"]:+.1f}s ({result["gain_percent"]:+.1f}%)'
-                                  f'\nRed wait: {result["incumbent_wait_s"]:.1f} → {result["candidate_wait_s"]:.1f}s')
+                                  f'\nα: {result["incumbent_alpha"]:.2f} → {result["candidate_alpha"]:.2f}'
+                                  f'\nRate: {result["incumbent_rate_per_min"]:.2f} → {result["candidate_rate_per_min"]:.2f}/min'
+                                  f'\nGain: {result["rate_gain_per_min"]:+.2f}/min'
+                                  f'\nComplete: {result["incumbent_complete_fraction"]:.0%} → {result["candidate_complete_fraction"]:.0%}'
+                                  f'\nMean time: {result["incumbent_time_s"]:.1f} → {result["candidate_time_s"]:.1f}s')
                     else:a.review=result["reason"]
                     a.cycle_start=t;a.cycle_wait_start=a.wait_total;a.covered.clear();a.errors.clear()
+                    a.cycle_decisions=a.cycle_explore=a.cycle_off=0;a.cycle_entropy=0.
                     self.plan(a,proposal);a.leg_start=t;return
             a.origin=target;a.cursor=(a.cursor+1)%len(a.order);a.target=a.order[a.cursor];a.leg_start=t
     def advance(self,dt):
@@ -434,15 +502,15 @@ class App(tk.Tk):
         self.status=ttk.Label(main,text="",wraplength=700);self.status.pack(fill="x",pady=5)
         title(right,"Independent entities")
         self.table=ttk.Treeview(right,columns=("id","to","cycles","last","gain"),show="headings",height=6)
-        for k,t,w in [("id","ID",30),("to","To",38),("cycles","Cycles",46),("last","Last s",65),("gain","Gain s",65)]:
+        for k,t,w in [("id","ID",30),("to","To",38),("cycles","Cycles",46),("last","Last s",65),("gain","Δ/min",65)]:
             self.table.heading(k,text=t);self.table.column(k,width=w,anchor="center")
         self.table.pack();self.table.bind("<<TreeviewSelect>>",self.select)
-        ttk.Label(right,text="Gain s = paired epilogue time saving",foreground="#a6c5d4").pack(anchor="w")
+        ttk.Label(right,text="Δ/min = paired target-rate gain",foreground="#a6c5d4").pack(anchor="w")
         title(right,"Selected entity")
         self.detail=ttk.Label(right,text="",font=("Consolas",10),justify="left");self.detail.pack(anchor="w")
         title(right,"Personal target statistics")
         self.stats=ttk.Label(right,text="",font=("Consolas",9),justify="left");self.stats.pack(anchor="w")
-        title(right,"Personal time epilogue")
+        title(right,"Stochastic control epilogue")
         self.review=ttk.Label(right,text="",wraplength=255,justify="left");self.review.pack(anchor="w")
     def install(self,g):
         self.running=False
@@ -545,15 +613,15 @@ class App(tk.Tk):
                 x2,y2=self.xy[ent.next_node];x+=(x2-x)*f;y+=(y2-y)*f
             ang=ent.id*2.39996;x+=3*math.cos(ang);y+=3*math.sin(ang)
             c.create_oval(x-5,y-5,x+5,y+5,fill=color,outline="white" if ent is a else color,tags="live")
-            id=str(ent.id+1);gain=ent.last_review.get("mean_time_gain_s")
+            id=str(ent.id+1);gain=ent.last_review.get("rate_gain_per_min")
             vals=(id,"H" if ent.target==0 else f"T{ent.target}",ent.cycles,f"{ent.last_cycle:.1f}" if ent.cycles else "—",
-                  "—" if gain is None else f"{gain:+.1f}")
+                  "—" if gain is None else f"{gain:+.2f}")
             if self.table.exists(id):self.table.item(id,values=vals)
             else:self.table.insert("","end",iid=id,values=vals)
         for id in self.table.get_children():
             if int(id)>len(s.entities):self.table.delete(id)
         plan=" → ".join("H" if i==0 else f"T{i}" for i in (0,)+a.order)
-        self.detail.config(text=f"Entity {a.id+1}    {len(a.covered)}/{len(s.targets)-1} serviced\nFull cycles     {a.cycles}\nCycle elapsed   {s.clock-a.cycle_start:.1f}s\nCycle ETA       {a.cycle_eta:.1f}s\nDistance        {a.distance/1000:.2f}km\nChoice accuracy {a.correct/max(1,a.pred_n):.1%}\nMean log loss   {a.nll/max(1,a.pred_n):.3f}\nPersonal Q      {len(a.q)}\nKnowledge ver   {a.version}\nSequential est  {a.plan_seq:.1f}s\nOptimized est   {a.plan_opt:.1f}s")
+        self.detail.config(text=f"Entity {a.id+1}    {len(a.covered)}/{len(s.targets)-1} serviced\nFull cycles     {a.cycles}\nCycle elapsed   {s.clock-a.cycle_start:.1f}s\nCycle ETA       {a.cycle_eta:.1f}s\nDistance        {a.distance/1000:.2f}km\nChoice accuracy {a.correct/max(1,a.pred_n):.1%}\nMean log loss   {a.nll/max(1,a.pred_n):.3f}\nPersonal α      {a.alpha:.2f}\nPersonal Q      {len(a.q)}\nKnowledge ver   {a.version}\nSequential est  {a.plan_seq:.1f}s\nOptimized est   {a.plan_opt:.1f}s")
         lines=["Target   Hits   Mean s"]
         for i in range(len(s.targets)):
             n=a.target_hits[i];avg=a.target_steps[i]/n if n else 0
@@ -561,12 +629,10 @@ class App(tk.Tk):
         self.stats.config(text="\n".join(lines))
         r=a.last_review
         if r:
-            prev="—" if r["previous_cycle_s"] is None else f'{r["previous_cycle_s"]:.1f}s'
-            actual_gain=r["previous_cycle_gain_s"]
-            gaintext="—" if actual_gain is None else f"{actual_gain:+.1f}s"
-            text=(f'Actual / ETA: {r["actual_cycle_s"]:.1f} / {r["predicted_cycle_s"]:.1f}s'
-                  f'\nPrevious: {prev} | gain {gaintext}\nETA error: {r["prediction_error_s"]:+.1f}s'
-                  f'\nRed wait actual: {r["actual_wait_s"]:.1f}s'
+            text=(f'Actual: {r["actual_target_rate_per_min"]:.2f} targets/min'
+                  f'\nInstigation: {r["actual_instigation_fraction"]:.1%}'
+                  f' | off A*: {r["actual_deviation_fraction"]:.1%}'
+                  f'\nEntropy: {r["actual_entropy_nats"]:.3f} nats'
                   f'\n{a.review}')
         else:text="Awaiting complete target cycle."
         self.review.config(text=text)
@@ -593,7 +659,7 @@ class App(tk.Tk):
         if not p:return
         try:
             with open(p,"w",newline="",encoding="utf-8") as f:
-                w=csv.writer(f);w.writerow(["entity","sim_time_s","target","from_node","to_node","road","metres","red_wait_s","travel_s","predicted_travel_s","knowledge_version","service_arrival"]);w.writerows(self.sim.logs)
+                w=csv.writer(f);w.writerow(["entity","sim_time_s","target","from_node","to_node","road","metres","red_wait_s","travel_s","predicted_travel_s","knowledge_version","service_arrival","alpha","stochastic_instigation","off_astar","policy_entropy_nats"]);w.writerows(self.sim.logs)
             with open(p.rsplit(".",1)[0]+"_cycles.csv","w",newline="",encoding="utf-8") as f:
                 w=csv.writer(f);w.writerow(["entity","cycle","sim_time_s","duration_s","cumulative_wait_s","knowledge_version_before",
                                                                   "predicted_cycle_s","cycle_wait_s","predicted_cycle_wait_s","prediction_error_s","previous_cycle_s","knowledge_version_after"]);w.writerows(self.sim.cycles)
@@ -623,14 +689,20 @@ def self_test():
     assert all(row[7]>=0 for row in sim.logs)
     assert len(sim.reviews)==len(sim.cycles)
     for r in sim.reviews:
-        assert abs(r["actual_cycle_s"]-r["actual_wait_s"]-r["actual_drive_s"])<1e-7
+        assert abs(r["actual_target_rate_per_min"]-60*(len(targets)-1)/r["actual_cycle_s"])<1e-7
         assert r["actual_cycle_s"]>=r["actual_wait_s"]>=0
         if r["accepted"]:
-            assert r["mean_time_gain_s"]>0 and r["candidate_time_s"]<r["incumbent_time_s"]
+            assert r["rate_gain_per_min"]>0 and r["candidate_rate_per_min"]>r["incumbent_rate_per_min"]
+            assert r["candidate_complete_fraction"]>=r["incumbent_complete_fraction"]
             assert r["version_after"]==r["version_before"]+1
         else:assert r["version_before"]==r["version_after"]
     assert all(a.last_review["entity"]==a.id+1 for a in sim.entities)
-    print("Time epilogues:",len(sim.reviews),"paired comparisons:",sum(r["shadow_pairs"]>0 for r in sim.reviews),
+    assert all(0<=a.alpha<=1 for a in sim.entities)
+    for a in sim.entities:
+        _,opts,soft,prob,h=control_policy(g,targets[0],targets[1],1,0.,a.approved,a.q,True,a.alpha)
+        assert abs(sum(prob)-1)<1e-10 and abs(sum(soft)-1)<1e-10 and h>=0
+    assert all(0<=r["actual_instigation_fraction"]<=1 and 0<=r["actual_deviation_fraction"]<=1 for r in sim.reviews)
+    print("Stochastic-rate epilogues:",len(sim.reviews),"paired comparisons:",sum(r["shadow_pairs"]>0 for r in sim.reviews),
           "accepted:",sum(r["accepted"] for r in sim.reviews))
     xml=b"""<osm><node id="1" lat="0" lon="0"><tag k="highway" v="traffic_signals"/></node><node id="2" lat="0" lon=".001"/><node id="3" lat=".001" lon=".001"/><way id="9"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="highway" v="residential"/><tag k="oneway" v="yes"/><tag k="maxspeed" v="30"/></way></osm>"""
     real=parse_osm(xml,"XML fixture");assert len(real.nodes)==3 and len(real.edges)==3 and "1" in real.signals
