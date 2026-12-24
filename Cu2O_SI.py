@@ -31,19 +31,15 @@ class Copper:
         self.ser.flush()
         samples = np.full((8,6),np.nan,np.float32)
         sid = None
-        deadline = time.monotonic()+5
-        while time.monotonic()<deadline:
-            p = self.ser.readline().decode(errors='ignore').strip().split(',')
-            try:
-                if p[0]=='ROUTE' and len(p)==12:
-                    s,x,y,t = map(int,p[1:5])
-                    if (x,y)!=(a,b) or not 0<=t<8: continue
-                    if sid is None: sid=s
-                    if sid==s: samples[t]=list(map(float,p[6:12]))
-                elif p==['DONE',str(sid)] and np.isfinite(samples).all():
-                    return samples.ravel()
-            except ValueError: continue
-        raise TimeoutError(f'Incomplete route {a},{b}')
+
+        p = self.ser.readline().decode(errors='ignore').strip().split(',')
+
+        if p[0]=='ROUTE' and len(p)==12:
+            s,x,y,t = map(int,p[1:5])
+            if sid is None: sid=s
+            if sid==s: samples[t]=list(map(float,p[6:12]))
+        elif p==['DONE',str(sid)] and np.isfinite(samples).all():
+            return samples.ravel()
 
     def scan(self,w):
         seed=int.from_bytes(hashlib.sha256(w.encode()).digest()[:8],'little')
