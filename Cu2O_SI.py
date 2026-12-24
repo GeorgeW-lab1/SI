@@ -1,939 +1,189 @@
-
-import time
-import json
-from collections import Counter, defaultdict
-import math
+"""Copper oxide pretraining and offline trigram generation.
+George Wagenknecht
+"""
+import argparse
 import hashlib
+import json
 import re
-import threading
-import queue
+import time
+from collections import Counter, defaultdict
 from pathlib import Path
-
-import serial
 import numpy as np
-import cv2
 
-# ==========================================
-# COPPER OXIDE ASSOCIATIVE PIXEL ARRAY
-# George Wagenknecht
-# ==========================================
-
-PORT = "COM6"
-BAUD = 115200
-
-ELECTRODES = 5
-CHANNELS = 6
-INTERVALS = 8
-
-ROUTES = [
-    (a, b)
-    for a in range(ELECTRODES)
-    for b in range(ELECTRODES)
-    if a != b
-]
-
-HEIGHT = len(ROUTES)
-WIDTH = CHANNELS * INTERVALS
-
-DISPLAY_WIDTH = 960
-DISPLAY_HEIGHT = 400
-
-LEARNING_RATE = 0.25
-PERSISTENCE = 0.98
-CANCELLATION_GAIN = 1.0
-STOP_THRESHOLD = 0.025
-EPS = 1e-9
-
-MEMORY_FILE = Path("copper_oxide_memory.npz")
-
-# Explicit software-defined associations.
-# These are not measured emotions.
-
-OPPOSITES = {
-    "love": "hate",
-    "hate": "love",
-    "trust": "distrust",
-    "distrust": "trust",
-    "hope": "despair",
-    "despair": "hope",
-    "joy": "sadness",
-    "sadness": "joy",
-    "alive": "dead",
-    "dead": "alive",
-    "start": "stop",
-    "stop": "start",
-    "accept": "reject",
-    "reject": "accept",
-    "remember": "forget",
-    "forget": "remember",
-}
-
-memory = {}
-baseline = None
-noise = None
-
-field = np.zeros((HEIGHT, WIDTH), np.float32)
-physical = np.zeros_like(field)
-
-commands = queue.Queue()
-input_ready = threading.Event()
-
-running = True
-awake = False
-last_word = ""
-last_status = "INITIALISING"
-activation = 0.0
-
-# ==========================================
-# SERIAL CONNECTION
-# ==========================================
-try:
-    print("Connecting to", PORT)
-
-    ser = serial.Serial(
-        PORT,
-        BAUD,
-        timeout=0.25,
-        write_timeout=2
-    )
-
-    time.sleep(2)
-    ser.reset_input_buffer()
-except:
-    False
-# ==========================================
-# MEMORY
-# ==========================================
-
-def save_memory():
-
-    np.savez_compressed(
-        MEMORY_FILE,
-        **memory
-    )
-
-    print("Saved associations:", len(memory))
-
-
-def load_memory():
-
-    if not MEMORY_FILE.exists():
-        return
-
-    with np.load(
-        MEMORY_FILE,
-        allow_pickle=False
-    ) as data:
-
-        for word in data.files:
-
-            value = data[word]
-
-            if value.shape == field.shape:
-                memory[word] = value.copy()
-
-    print("Loaded associations:", len(memory))
-
-
-# ==========================================
-# ELECTRICAL ROUTING
-# ==========================================
-
-def release():
-    try:
-        ser.write(b"OFF\n")
-        ser.flush()
-    except:
-        False
-
-def read_route(source, sink):
-    try:
-        ser.reset_input_buffer()
-
-        command = f"ROUTE,{source},{sink}\n"
-
-        ser.write(command.encode())
-        ser.flush()
-    except:
-        False
-    samples = np.full(
-        (INTERVALS, CHANNELS),
-        np.nan,
-        dtype=np.float32
-    )
-
-    deadline = time.monotonic() + 5.0
-    scan_id = None
-
-    while time.monotonic() < deadline:
-
-        line = ser.readline().decode(
-            errors="ignore"
-        ).strip()
-
-        if not line:
-            continue
-
-        parts = line.split(",")
-
-        if parts[0] == "ROUTE":
-
-            if len(parts) != 12:
-                continue
-
-            try:
-
-                sid = int(parts[1])
-                a = int(parts[2])
-                b = int(parts[3])
-                t = int(parts[4])
-
-                if a != source or b != sink:
-                    continue
-
-                if not 0 <= t < INTERVALS:
-                    continue
-
-                if scan_id is None:
-                    scan_id = sid
-
-                if sid != scan_id:
-                    continue
-
-                values = [
-                    float(x)
-                    for x in parts[6:12]
-                ]
-
-                samples[t] = values
-
-            except ValueError:
-                continue
-
-        elif parts[0] == "DONE":
-
-            if (
-                len(parts) == 2
-                and scan_id is not None
-                and parts[1] == str(scan_id)
-                and np.isfinite(samples).all()
-            ):
-                return samples.reshape(-1)
-
-    raise TimeoutError(
-        f"Incomplete route {source},{sink}"
-    )
-
-
-# ==========================================
-# WORD-DEPENDENT EXCITATION
-# ==========================================
-
-def word_routes(word):
-
-    digest = hashlib.sha256(
-        word.encode("utf-8")
-    ).digest()
-
-    # Deterministic word-dependent scan order.
-
-    seed = int.from_bytes(
-        digest[:8],
-        "little"
-    )
-
-    rng = np.random.default_rng(seed)
-
-    return rng.permutation(HEIGHT)
-
-
-def scan_array(word):
-
-    result = np.zeros_like(field)
-
-    for index in word_routes(word):
-
-        source, sink = ROUTES[index]
-
-        result[index] = read_route(
-            source,
-            sink
-        )
-
-    return result
-
-
-# ==========================================
-# BASELINE CALIBRATION
-# ==========================================
-
-def calibrate(count=4):
-
-    global baseline, noise
-    global last_status
-
-    last_status = "CALIBRATING"
-
-    frames = []
-
-    for i in range(count):
-
-        print(
-            f"Calibration {i + 1}/{count}"
-        )
-
-        frames.append(
-            scan_array("calibration")
-        )
-
-    frames = np.stack(frames)
-
-    baseline = np.mean(
-        frames,
-        axis=0
-    )
-
-    noise = np.maximum(
-        np.std(frames, axis=0),
-        2.0
-    )
-
-    release()
-
-    last_status = "READY"
-
-    print("Calibration complete")
-
-
-# ==========================================
-# PHYSICAL RESPONSE
-# ==========================================
-
-def response(raw):
-
-    delta = raw - baseline
-
-    # Suppress fluctuations close to
-    # the measured baseline noise.
-
-    z = delta / noise
-
-    signal = (
-        np.sign(z)
-        * np.maximum(np.abs(z) - 1.0, 0.0)
-    )
-
-    return np.tanh(signal / 4.0)
-
-
-def rms(array):
-
-    return float(
-        np.sqrt(np.mean(array ** 2))
-    )
-
-
-def similarity(a, b):
-
-    a = a.ravel()
-    b = b.ravel()
-
-    denominator = (
-        np.linalg.norm(a)
-        * np.linalg.norm(b)
-    )
-
-    if denominator < EPS:
-        return 0.0
-
-    return float(
-        np.dot(a, b) / denominator
-    )
-
-
-# ==========================================
-# ASSOCIATIVE ACTIVATION
-# ==========================================
-
-def activate(word, verbose=True):
-
-    global field, physical
-    global awake, activation
-    global last_word, last_status
-
-    last_word = word
-    last_status = "EXCITING"
-
-    raw = scan_array(word)
-
-    measured = response(raw)
-
-    physical = measured.copy()
-
-    # Learn persistent electrical signatures.
-
-    if word in memory:
-
-        memory[word] = (
-            (1.0 - LEARNING_RATE)
-            * memory[word]
-            + LEARNING_RATE
-            * measured
-        )
-
-    else:
-
-        memory[word] = measured.copy()
-
-    signature = memory[word]
-
-    field *= PERSISTENCE
-
-    before = rms(field)
-
-    opposite = OPPOSITES.get(word)
-
-    cancellation = 0.0
-
-    if opposite in memory:
-
-        # Cancel the previously learned
-        # opposing electrical signature.
-
-        opposing = memory[opposite]
-
-        denominator = float(
-            np.sum(opposing ** 2)
-        )
-
-        projection = max(
-            0.0,
-            float(np.sum(field * opposing))
-            / max(denominator, EPS)
-        )
-
-        correction = (
-            CANCELLATION_GAIN
-            * projection
-            * opposing
-        )
-
-        field -= correction
-
-        cancellation = rms(correction)
-
-        last_status = "CANCELLATION"
-
-    else:
-
-        field += signature
-
-        last_status = "ASSOCIATION"
-
-    field = np.clip(
-        field,
-        -1.0,
-        1.0
-    )
-
-    activation = rms(field)
-
-    awake = activation > STOP_THRESHOLD
-
-    if not awake:
-
-        release()
-
-        last_status = "STOPPED"
-
-    if verbose:
-        print(
-            f"Word={word:14s} "
-            f"Physical={rms(measured):.5f} "
-            f"Before={before:.5f} "
-            f"Activation={activation:.5f} "
-            f"Cancellation={cancellation:.5f} "
-            f"State={last_status}"
-        )
-
-        # Find the closest learned physical response.
-
-        matches = sorted(
-            (
-                (other, similarity(measured, value))
-                for other, value in memory.items()
-                if other != word
-            ),
-            key=lambda item: item[1],
-            reverse=True
-        )
-
-        if matches:
-
-            name, score = matches[0]
-
-            print(
-                f"Closest physical association: "
-                f"{name} ({score:.4f})"
-            )
-
-
-# ==========================================
-# DATASET SENTENCE TRAINING
-# ==========================================
-
-DATASET_FILE = Path("WizardLM_evol_instruct_V2_143k.json")
-TRAIN_EPOCHS = 1
-MAX_NEW_PHYSICAL_WORDS = 512  # 0 = scan every unknown word
-MASS_COUNTS_FILE = Path("copper_dataset_counts.json")
-TRIGRAM_FILE = Path("copper_trigrams.json")
-PHYSICAL_WEIGHT = 0.35
-TEMPERATURE = 0.8
-GENERATE_LENGTH = 256
-tri = defaultdict(Counter)
-bi = defaultdict(Counter)
-uni = Counter()
-rng = np.random.default_rng()
-
-
-def load_language():
-    if TRIGRAM_FILE.exists():
-        with TRIGRAM_FILE.open(encoding="utf-8") as f:
-            data = json.load(f)
-        tri.update({(a,b): Counter(c) for a,b,c in data["trigrams"]})
-        bi.update({a: Counter(c) for a,c in data["bigrams"]})
-        uni.update(data["unigrams"])
-
-
-def generate(prompt):
-    if not uni:
-        print("Train first with /train")
-        return
-    context = ["<s>", "<s>"] + re.findall(r"[a-z]+", prompt.lower())
-    output = []
-    # Fixed measured field conditions the language distribution.
-    measured_field = field.copy()
-    for _ in range(GENERATE_LENGTH):
-
-        a,b = context[-2:]
-        candidates = tri.get((a,b)) or bi.get(b) or uni
-        words = list(candidates)
-        logits = np.array([math.log(candidates[w]) for w in words], dtype=float)
-        for i,w in enumerate(words):
-            if w in memory:
-                logits[i] += PHYSICAL_WEIGHT * similarity(measured_field, memory[w])
-        logits /= max(TEMPERATURE, EPS)
-        probabilities = np.exp(logits - logits.max())
-        probabilities /= probabilities.sum()
-        i = int(rng.choice(len(words), p=probabilities))
-        w = words[i]
-
-        output.append(w)
-        context.append(w)
-    print("Response:", " ".join(output) or "[end of sentence]")
-
-
-
-def dataset_text(record):
-
-    if isinstance(record, str):
-        yield record
-
-    elif isinstance(record, list):
-        for item in record:
-            yield from dataset_text(item)
-
-    elif isinstance(record, dict):
-        for key in (
-            "instruction", "input", "output", "response",
-            "prompt", "answer", "question", "text", "sentence",
-            "conversations", "messages", "conversation",
-            "value", "content", "data", "records", "sentences"
-        ):
-            if key in record:
-                yield from dataset_text(record[key])
-
-
-def dataset_sentences(filename):
-
-    path = Path(filename)
-
-    with path.open(encoding="utf-8-sig") as source:
-
-        if path.suffix.lower() == ".json":
-            records = json.load(source)
-            texts = dataset_text(records)
-
-        elif path.suffix.lower() == ".jsonl":
-            texts = (
-                text
-                for line in source if line.strip()
-                for text in dataset_text(json.loads(line))
-            )
-
+MODEL = Path('copper.npz')
+ROUTES = [(a,b) for a in range(5) for b in range(5) if a != b]
+SHAPE = (20,48)
+OPPOSITES = dict(zip('love hate trust distrust hope despair joy sadness alive dead start stop accept reject remember forget'.split(), 'hate love distrust trust despair hope sadness joy dead alive stop start reject accept forget remember'.split()))
+
+def words(s):
+    return re.findall(r'[a-z]+', str(s).lower())
+
+class Copper:
+    def __init__(self, port):
+        import serial
+        self.ser = serial.Serial(port,115200,timeout=.25,write_timeout=2)
+        time.sleep(2)
+        self.ser.reset_input_buffer()
+
+    def route(self,a,b):
+        self.ser.reset_input_buffer()
+        self.ser.write(f'ROUTE,{a},{b}\n'.encode())
+        self.ser.flush()
+        samples = np.full((8,6),np.nan,np.float32)
+        sid = None
+
+        p = self.ser.readline().decode(errors='ignore').strip().split(',')
+        if p[0]=='ROUTE' and len(p)==12:
+            s,x,y,t = map(int,p[1:5])
+            if sid is None: sid=s
+            if sid==s: samples[t]=list(map(float,p[6:12]))
+        elif p==['DONE',str(sid)] and np.isfinite(samples).all():
+            return samples.ravel()
+
+    def scan(self,w):
+        seed=int.from_bytes(hashlib.sha256(w.encode()).digest()[:8],'little')
+        result=np.zeros(SHAPE,np.float32)
+        for i in np.random.default_rng(seed).permutation(20):
+            result[i]=self.route(*ROUTES[i])
+        return result
+
+    def off(self):
+        self.ser.write(b'OFF\n'); self.ser.flush()
+
+    def calibrate(self):
+        x=np.stack([self.scan('calibration') for _ in range(4)])
+        self.baseline=x.mean(0); self.noise=np.maximum(x.std(0),2)
+        self.off()
+
+    def measure(self,w):
+        z=(self.scan(w)-self.baseline)/self.noise
+        return np.tanh(np.sign(z)*np.maximum(abs(z)-1,0)/4)
+
+    def close(self):
+        try: self.off()
+        finally: self.ser.close()
+
+def records(path):
+    with open(path,encoding='utf-8-sig') as f:
+        if str(path).lower().endswith('.json'):
+            yield from flatten(json.load(f))
+        elif str(path).lower().endswith('.jsonl'):
+            for line in f:
+                if line.strip(): yield from flatten(json.loads(line))
         else:
-            texts = source
+            for line in f:
+                if line.strip(): yield '',line
 
-        for text in texts:
-            for sentence in re.split(r"[.!?\n]+", text):
-                sentence = sentence.strip()
-                if sentence and re.search(r"[a-z]", sentence.lower()):
-                    yield sentence
+def flatten(x):
+    if isinstance(x,str): yield '',x
+    elif isinstance(x,list):
+        for item in x: yield from flatten(item)
+    elif isinstance(x,dict):
+        p=next((x[k] for k in ('instruction','prompt','question') if isinstance(x.get(k),str)), '')
+        a=next((x[k] for k in ('output','response','answer','completion') if isinstance(x.get(k),str)), '')
+        if a:
+            yield p+' '+str(x.get('input') or ''),a
+        elif isinstance(x.get('text'),str): yield '',x['text']
+        else:
+            for k in ('data','records','sentences','messages','conversations','content','value','conversation'):
+                if k in x: yield from flatten(x[k])
 
-
-def train_dataset(filename=DATASET_FILE):
-    global last_status, last_word, physical
+def pretrain(args):
     from tqdm import tqdm
-    counts = Counter()
-    pairs = Counter()
-    new_tri = defaultdict(Counter)
-    new_bi = defaultdict(Counter)
-    new_uni = Counter()
-    count = 0
-    scanned = 0
-    last_status = "MASS DATASET LEARNING"
-    try:
-        for epoch in range(TRAIN_EPOCHS):
-            with tqdm(dataset_sentences(filename), desc="Reading dataset", unit="sentence") as progress:
-                for sentence in progress:
-                    if not running:
-                        break
-                    tokens = re.findall(r"[a-z]+", sentence.lower())
-                    counts.update(tokens)
-                    pairs.update(zip(tokens, tokens[1:]))
-                    seq = ["<s>", "<s>"] + tokens
-                    for a,b,c in zip(seq, seq[1:], seq[2:]):
-                        new_tri[a,b][c] += 1
-                        new_bi[b][c] += 1
-                        new_uni[c] += 1
-                    count += 1
-        if not running:
-            return
-        tmp_lang = TRIGRAM_FILE.with_suffix(".tmp")
-        with tmp_lang.open("w", encoding="utf-8") as out:
-            json.dump({"trigrams": [[a,b,dict(c)] for (a,b),c in new_tri.items()],
-                       "bigrams": [[a,dict(c)] for a,c in new_bi.items()],
-                       "unigrams": dict(new_uni)}, out, separators=(",", ":"))
-        tmp_lang.replace(TRIGRAM_FILE)
-        tri.clear(); tri.update(new_tri)
-        bi.clear(); bi.update(new_bi)
-        uni.clear(); uni.update(new_uni)
-        # Persist corpus associations separately from measured signatures.
-        tmp = MASS_COUNTS_FILE.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as out:
-            json.dump({"sentences": count, "words": dict(counts),
-                       "pairs": [[a, b, n] for (a, b), n in pairs.items()]}, out)
-        tmp.replace(MASS_COUNTS_FILE)
-        unknown = [w for w, n in counts.most_common() if w not in memory]
-        if MAX_NEW_PHYSICAL_WORDS:
-            unknown = unknown[:MAX_NEW_PHYSICAL_WORDS]
-        last_status = "PHYSICAL SIGNATURE LEARNING"
-        with tqdm(unknown, desc="Physical signatures", unit="word") as progress:
-            for word in progress:
-                if not running:
-                    break
-                last_word = word
-                measured = response(scan_array(word))
-                physical = measured.copy()
-                memory[word] = measured.copy()
-                scanned += 1
-                if scanned % 100 == 0:
-                    save_memory()
-        print(f"Sentences: {count:,} | Tokens: {sum(counts.values()):,} | Vocabulary: {len(counts):,}")
-        print(f"New physical signatures: {scanned:,} | Total stored: {len(memory):,}")
-        print(f"Corpus associations saved to {MASS_COUNTS_FILE}")
-        last_status = "TRAINING COMPLETE" if running else "STOPPED"
-    except (OSError, ValueError) as exc:
-        print("Dataset error:", exc)
-        last_status = "ERROR"
-    finally:
-        release()
-        save_memory()
-
-
-# ==========================================
-# TEXT INPUT
-# ==========================================
-
-def input_worker():
-
-    while running:
-
-        if not input_ready.wait(timeout=0.1):
-            continue
-        if not running:
-            break
-        input_ready.clear()
-
+    vocab=['<s>','</s>']; ids={w:i for i,w in enumerate(vocab)}
+    def encode(s):
+        out=[]
+        for w in words(s):
+            if w not in ids: ids[w]=len(vocab); vocab.append(w)
+            out.append(ids[w])
+        return out
+    counts=defaultdict(Counter); freq=Counter()
+    for prompt,answer in tqdm(records(args.pretrain),desc='Corpus',unit='record'):
+        p=encode(prompt); a=encode(answer)
+        if not a: continue
+        freq.update(p+a)
+        seq=([0,0]+p)[-2:]+a+[1]
+        for x,y,z in zip(seq,seq[1:],seq[2:]):
+            counts[x,y][z]+=1; counts[-1,y][z]+=1; counts[-1,-1][z]+=1
+    if not counts: raise ValueError('No usable training records')
+    memory={}
+    if not args.text_only:
+        device=Copper(args.port)
         try:
+            device.calibrate()
+            selected=freq.most_common(args.physical_words or None)
+            for i,_ in tqdm(selected,desc='Copper signatures',unit='word'):
+                for _ in range(args.scans):
+                    m=device.measure(vocab[i])
+                    memory[i]=.75*memory[i]+.25*m if i in memory else m
+        finally: device.close()
+    zero=np.zeros(SHAPE,np.float32)
+    def context_field(key):
+        f=zero.copy()
+        for i in key:
+            if i<0: continue
+            f*=.98
+            opposite=ids.get(OPPOSITES.get(vocab[i]),-1)
+            if opposite in memory:
+                o=memory[opposite]; f-=max(0,float(np.sum(f*o))/max(float(np.sum(o*o)),1e-9))*o
+            else: f+=memory.get(i,zero)
+            np.clip(f,-1,1,out=f)
+            if np.sqrt(np.mean(f*f))<=.025: f.fill(0)
+        return f.ravel()
+    keys=[]; offsets=[0]; tokens=[]; cdf=[]
+    for key,row in tqdm(sorted(counts.items()),desc='Compile probabilities',unit='context'):
+        candidates=np.array(list(row),dtype=np.int32)
+        logits=np.log(np.array(list(row.values()),dtype=np.float64))
+        f=context_field(key); norm=np.linalg.norm(f)
+        if norm>1e-9:
+            for j,i in enumerate(candidates):
+                if i in memory:
+                    m=memory[i].ravel(); logits[j]+=.35*float(f@m)/max(float(norm*np.linalg.norm(m)),1e-9)
+        logits/=args.temperature
+        probs=np.exp(logits-logits.max()); probs/=probs.sum()
+        cumulative=np.cumsum(probs); cumulative[-1]=1
+        keys.append(key); tokens.extend(candidates); cdf.extend(cumulative); offsets.append(len(tokens))
+    # One self-contained model; no pickle or sidecar files.
+    tmp=MODEL.with_suffix('.tmp')
+    with tmp.open('wb') as f:
+        np.savez_compressed(f,vocab=np.array(vocab),keys=np.array(keys,np.int32),offsets=np.array(offsets,np.int64),tokens=np.array(tokens,np.int32),cdf=np.array(cdf,np.float64),physical_ids=np.array(list(memory),np.int32),signatures=np.stack(list(memory.values())) if memory else np.empty((0,*SHAPE),np.float32))
+    tmp.replace(MODEL)
+    print(f'Saved {MODEL}: {len(vocab):,} words, {len(keys):,} contexts, {len(memory):,} measured signatures')
 
-            text = input("Words > ").strip()
+class Generator:
+    def __init__(self):
+        with np.load(MODEL,allow_pickle=False) as m:
+            self.vocab=m['vocab']; self.offsets=m['offsets']; self.tokens=m['tokens']; self.cdf=m['cdf']
+            self.rows={tuple(k):i for i,k in enumerate(m['keys'])}
+        self.ids={w:i for i,w in enumerate(self.vocab)}
+        self.rng=np.random.default_rng()
 
-            commands.put(text)
-
-            if text.lower() == "/quit":
-                break
-
-        except EOFError:
-            commands.put("/quit")
-            break
-
-
-# ==========================================
-# ACQUISITION WORKER
-# ==========================================
-
-def acquisition_worker():
-
-    global running, awake
-    global activation, last_status
-
-    try:
-        try:
-            calibrate()
-        except:
-            False
-        while running:
-
-            input_ready.set()
-
-            while running:
-                try:
-                    text = commands.get(timeout=0.1)
-                    break
-                except queue.Empty:
-                    continue
-
-            if not running:
-                break
-
-            if text.lower() == "/train" or text.lower().startswith("/train "):
-
-                filename = text[6:].strip().strip('"')
-                train_dataset(filename or DATASET_FILE)
-                continue
-
-            text = text.lower()
-
-            if text == "/quit":
-
-                running = False
-                break
-
-            if text == "/off":
-
-                release()
-                field.fill(0)
-
-                awake = False
-                activation = 0.0
-                last_status = "STOPPED"
-
-                continue
-
-            if text == "/save":
-
-                save_memory()
-                continue
-
-            if text == "/calibrate":
-
-                calibrate()
-                continue
-
-            words = re.findall(
-                r"[a-z]+",
-                text
-            )
-
-            for word in words:
-
-                if not running:
-                    break
-                try:
-                    activate(word, verbose=False)
-                except:
-                    False
-            if words and running:
-                generate(text)
-
-    except Exception as exc:
-
-        print("Acquisition error:", exc)
-
-        last_status = "ERROR"
-        running = False
-
-    finally:
-
-        release()
-        save_memory()
-
-
-# ==========================================
-# PIXEL VISUALISATION
-# ==========================================
-
-def render_pixels(array):
-
-    # Blue = negative response.
-    # Orange = positive response.
-    # Black = approximately zero.
-
-    positive = np.maximum(array, 0)
-    negative = np.maximum(-array, 0)
-
-    image = np.zeros(
-        (HEIGHT, WIDTH, 3),
-        dtype=np.uint8
-    )
-
-    image[:, :, 0] = negative * 255
-
-    image[:, :, 1] = (
-        positive * 140
-        + negative * 80
-    )
-
-    image[:, :, 2] = positive * 255
-
-    return cv2.resize(
-        image,
-        (DISPLAY_WIDTH, DISPLAY_HEIGHT),
-        interpolation=cv2.INTER_NEAREST
-    )
-
-
-def label(image, text, y, colour):
-
-    cv2.putText(
-        image,
-        text,
-        (15, y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        colour,
-        1,
-        cv2.LINE_AA
-    )
-
-
-def display():
-
-    physical_image = render_pixels(
-        physical.copy()
-    )
-
-    association_image = render_pixels(
-        field.copy()
-    )
-
-    canvas = np.zeros(
-        (920, DISPLAY_WIDTH, 3),
-        dtype=np.uint8
-    )
-
-    canvas[40:440] = physical_image
-    canvas[480:880] = association_image
-
-    label(
-        canvas,
-        "COPPER OXIDE - PHYSICAL RESPONSE",
-        27,
-        (230, 230, 230)
-    )
-
-    label(
-        canvas,
-        "ASSOCIATIVE ACTIVATION FIELD",
-        467,
-        (230, 230, 230)
-    )
-
-    colour = (
-        (60, 255, 100)
-        if awake
-        else (80, 80, 255)
-    )
-
-    label(
-        canvas,
-        f"{last_status} | "
-        f"Word: {last_word} | "
-        f"Activation: {activation:.5f} | "
-        f"Memory: {len(memory)}",
-        906,
-        colour
-    )
-
-    cv2.imshow(
-        "Copper Oxide Associative Machine",
-        canvas
-    )
-
-
-# ==========================================
-# MAIN
-# ==========================================
+    def generate(self,prompt,length=256):
+        a,b=([0,0]+[self.ids.get(w,-2) for w in words(prompt)])[-2:]
+        out=[]
+        for _ in range(length):
+            row=self.rows.get((a,b),self.rows.get((-1,b),self.rows[-1,-1]))
+            lo,hi=self.offsets[row:row+2]
+            i=lo+np.searchsorted(self.cdf[lo:hi],self.rng.random(),side='right')
+            c=int(self.tokens[i])
+            if c==1: break
+            out.append(str(self.vocab[c])); a,b=b,c
+        return ' '.join(out)
 
 def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('--pretrain'); p.add_argument('--prompt'); p.add_argument('--port',default='COM6')
+    p.add_argument('--physical-words',type=int,default=512); p.add_argument('--scans',type=int,default=1)
+    p.add_argument('--temperature',type=float,default=.8); p.add_argument('--length',type=int,default=256)
+    p.add_argument('--text-only',action='store_true'); args=p.parse_args()
+    if args.temperature<=0 or args.scans<1 or args.physical_words<0 or args.length<1: p.error('Invalid training or generation settings')
+    if args.pretrain: pretrain(args); return
+    g=Generator()
+    if args.prompt is not None: print('Assistant:',g.generate(args.prompt,args.length)); return
+    while True:
+        try: prompt=input('You: ')
+        except (EOFError,KeyboardInterrupt): break
+        if prompt.strip().lower()=='/quit': break
+        if prompt.strip(): print('Assistant:',g.generate(prompt,args.length))
 
-    global running
-
-    load_memory()
-    load_language()
-
-    print("""
-COPPER OXIDE ASSOCIATIVE MACHINE
-
-Enter words or sentences to generate a trigram response.
-
-Commands:
-/train      Train from default dataset
-/train PATH Train from a JSON, JSONL or text dataset
-/off        Cancel and release electrodes
-/save       Save learned associations
-/calibrate  Recalibrate sensor baseline
-/quit       Exit
-
-ESC closes the display.
-""")
-
-    reader = threading.Thread(
-        target=input_worker,
-        daemon=True
-    )
-
-    acquisition = threading.Thread(
-        target=acquisition_worker
-    )
-
-    reader.start()
-    acquisition.start()
-
-    try:
-
-        while running:
-
-            display()
-
-            if cv2.waitKey(20) & 0xFF == 27:
-                break
-
-    except KeyboardInterrupt:
-        pass
-
-    finally:
-
-        running = False
-
-        acquisition.join()
-        try:
-            ser.close()
-        except:
-                False
-        cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__': main()
