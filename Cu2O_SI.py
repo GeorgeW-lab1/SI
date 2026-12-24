@@ -16,7 +16,7 @@ SHAPE = (20,48)
 OPPOSITES = dict(zip('love hate trust distrust hope despair joy sadness alive dead start stop accept reject remember forget'.split(), 'hate love distrust trust despair hope sadness joy dead alive stop start reject accept forget remember'.split()))
 
 def words(s):
-    return str(s).lower().split()
+    return re.findall(r'[a-z]+', str(s).lower())
 
 class Copper:
     def __init__(self, port):
@@ -31,14 +31,19 @@ class Copper:
         self.ser.flush()
         samples = np.full((8,6),np.nan,np.float32)
         sid = None
-
-        p = self.ser.readline().decode(errors='ignore').strip().split(',')
-        if p[0]=='ROUTE' and len(p)==12:
-            s,x,y,t = map(int,p[1:5])
-            if sid is None: sid=s
-            if sid==s: samples[t]=list(map(float,p[6:12]))
-        elif p==['DONE',str(sid)] and np.isfinite(samples).all():
-            return samples.ravel()
+        deadline = time.monotonic()+5
+        while time.monotonic()<deadline:
+            p = self.ser.readline().decode(errors='ignore').strip().split(',')
+            try:
+                if p[0]=='ROUTE' and len(p)==12:
+                    s,x,y,t = map(int,p[1:5])
+                    if (x,y)!=(a,b) or not 0<=t<8: continue
+                    if sid is None: sid=s
+                    if sid==s: samples[t]=list(map(float,p[6:12]))
+                elif p==['DONE',str(sid)] and np.isfinite(samples).all():
+                    return samples.ravel()
+            except ValueError: continue
+        raise TimeoutError(f'Incomplete route {a},{b}')
 
     def scan(self,w):
         seed=int.from_bytes(hashlib.sha256(w.encode()).digest()[:8],'little')
@@ -146,44 +151,100 @@ def pretrain(args):
     # One self-contained model; no pickle or sidecar files.
     tmp=MODEL.with_suffix('.tmp')
     with tmp.open('wb') as f:
-        np.savez_compressed(f,vocab=np.array(vocab),keys=np.array(keys,np.int32),offsets=np.array(offsets,np.int64),tokens=np.array(tokens,np.int32),cdf=np.array(cdf,np.float64),physical_ids=np.array(list(memory),np.int32),signatures=np.stack(list(memory.values())) if memory else np.empty((0,*SHAPE),np.float32))
+        np.savez_compressed(f,vocab=np.array(vocab),keys=np.array(keys,np.int32),offsets=np.array(offsets,np.int64),tokens=np.array(tokens,np.int32),cdf=np.array(cdf,np.float64),compiled_temperature=np.array(args.temperature),physical_ids=np.array(list(memory),np.int32),signatures=np.stack(list(memory.values())) if memory else np.empty((0,*SHAPE),np.float32))
     tmp.replace(MODEL)
     print(f'Saved {MODEL}: {len(vocab):,} words, {len(keys):,} contexts, {len(memory):,} measured signatures')
 
+class ModelInputs(dict):
+    @property
+    def input_ids(self):
+        return self["input_ids"]
+
+    def to(self, device):
+        return ModelInputs({k: v.to(device) for k, v in self.items()})
+
+
+class CopperTokenizer:
+    def __init__(self, vocab):
+        self.vocab = vocab
+        self.ids = {w: i for i, w in enumerate(vocab)}
+
+    def __call__(self, texts, return_tensors="pt"):
+        import torch
+        if return_tensors != "pt":
+            raise ValueError("Only PyTorch tensors are supported")
+        if isinstance(texts, str):
+            texts = [texts]
+        if len(texts) != 1:
+            raise ValueError("Only one prompt at a time is supported")
+        ids = [0, 0] + [self.ids.get(w, -2) for w in words(texts[0])]
+        return ModelInputs(input_ids=torch.tensor([ids], dtype=torch.long))
+
+    def decode(self, ids, skip_special_tokens=True):
+        return " ".join(str(self.vocab[i]) if 0 <= i < len(self.vocab) else "<unk>"
+                        for i in map(int, ids)
+                        if not skip_special_tokens or i not in (0, 1, -2))
+
+
 class Generator:
     def __init__(self):
-        with np.load(MODEL,allow_pickle=False) as m:
+        import torch
+        self.device = torch.device("cpu")
+        with np.load(MODEL, allow_pickle=False) as m:
             self.vocab=m['vocab']; self.offsets=m['offsets']; self.tokens=m['tokens']; self.cdf=m['cdf']
             self.rows={tuple(k):i for i,k in enumerate(m['keys'])}
-        self.ids={w:i for i,w in enumerate(self.vocab)}
+            self.compiled_temperature = float(m['compiled_temperature']) if 'compiled_temperature' in m else 0.8
         self.rng=np.random.default_rng()
 
-    def generate(self,prompt,length=256):
-        a,b=([0,0]+[self.ids.get(w,-2) for w in words(prompt)])[-2:]
-        out=[]
-        for _ in range(length):
+    def generate(self, input_ids, max_new_tokens=512, temperature=0.2, do_sample=True):
+        import torch
+        if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+            raise ValueError("Expected one prompt")
+        if max_new_tokens < 0 or not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("Invalid generation settings")
+        sequence = input_ids[0].tolist()
+        a,b=([0,0]+sequence)[-2:]
+        for _ in range(max_new_tokens):
             row=self.rows.get((a,b),self.rows.get((-1,b),self.rows[-1,-1]))
             lo,hi=self.offsets[row:row+2]
-            i=lo+np.searchsorted(self.cdf[lo:hi],self.rng.random(),side='right')
-            c=int(self.tokens[i])
+            cumulative=self.cdf[lo:hi]
+            probabilities=np.maximum(np.diff(cumulative,prepend=0.0),0.0)
+            if do_sample:
+                logits=np.full_like(probabilities,-np.inf)
+                valid=probabilities>0
+                logits[valid]=np.log(probabilities[valid]) * self.compiled_temperature / temperature
+                weights=np.exp(logits-logits.max())
+                j=int(self.rng.choice(len(weights),p=weights/weights.sum()))
+            else:
+                j=int(np.argmax(probabilities))
+            c=int(self.tokens[lo+j]); sequence.append(c)
             if c==1: break
-            out.append(str(self.vocab[c])); a,b=b,c
-        return ' '.join(out)
+            a,b=b,c
+        return torch.tensor([sequence],dtype=torch.long,device=self.device)
+
+
+def respond(model, tokenizer, text, length=512, temperature=0.2, do_sample=True):
+    model_inputs = tokenizer([text], return_tensors="pt").to(model.device)
+    generated_ids = model.generate(**model_inputs, max_new_tokens=length,
+                                   temperature=temperature, do_sample=do_sample)
+    output_ids = generated_ids[0][len(model_inputs.input_ids[0]):]
+    return tokenizer.decode(output_ids, skip_special_tokens=True)
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--pretrain'); p.add_argument('--prompt'); p.add_argument('--port',default='COM6')
     p.add_argument('--physical-words',type=int,default=512); p.add_argument('--scans',type=int,default=1)
-    p.add_argument('--temperature',type=float,default=.8); p.add_argument('--length',type=int,default=256)
+    p.add_argument('--temperature',type=float,default=None); p.add_argument('--length',type=int,default=512); p.add_argument('--greedy',action='store_true')
     p.add_argument('--text-only',action='store_true'); args=p.parse_args()
+    if args.temperature is None: args.temperature = .8 if args.pretrain else .2
     if args.temperature<=0 or args.scans<1 or args.physical_words<0 or args.length<1: p.error('Invalid training or generation settings')
     if args.pretrain: pretrain(args); return
-    g=Generator()
-    if args.prompt is not None: print('Assistant:',g.generate(args.prompt,args.length)); return
+    g=Generator(); tokenizer=CopperTokenizer(g.vocab)
+    if args.prompt is not None: print('Assistant:',respond(g,tokenizer,args.prompt,args.length,args.temperature,not args.greedy)); return
     while True:
         try: prompt=input('You: ')
         except (EOFError,KeyboardInterrupt): break
         if prompt.strip().lower()=='/quit': break
-        if prompt.strip(): print('Assistant:',g.generate(prompt,args.length))
+        if prompt.strip(): print('Assistant:',respond(g,tokenizer,prompt,args.length,args.temperature,not args.greedy))
 
 if __name__=='__main__': main()
