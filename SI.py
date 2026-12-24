@@ -84,7 +84,7 @@ class PAE:
         return self.ids[token]
 
     def train(self, prompt, answer):
-        seq = [BOS, BOS] + words(answer) + [EOS]
+        seq = [BOS, BOS] + words(answer)
         context = set(words(prompt))
         for a,b,c in zip(seq,seq[1:],seq[2:]):
             j = self.index((a,b,c))
@@ -117,7 +117,7 @@ class PAE:
     def train_reference(self, filename):
         self.reference = defaultdict(Counter)
         for _, text in tqdm(records(filename), desc='Reference probabilities'):
-            seq = [BOS, BOS] + words(text) + [EOS]
+            seq = [BOS, BOS] + words(text)
             for a, b, c in zip(seq, seq[1:], seq[2:]):
                 self.reference[a, b][c] += 1
 
@@ -190,14 +190,8 @@ class PAE:
                 nxt = (pair[-1], word)
                 cost = -math.log(min(1.0, prob)) + step_cost
                 edges.append((nxt, cost, j))
-                if word == EOS or (word in context and level > 0):
-                    goals.add(nxt)
-                elif nxt not in seen:
-                    if level + 1 < depth and len(seen) < nodes:
-                        seen.add(nxt)
-                        pending.append((nxt, level + 1))
-                    else:
-                        truncated += 1
+
+                
             graph[pair] = edges
         # Reverse Dijkstra computes minimum remaining cost to any goal.
         reverse = defaultdict(list)
@@ -250,7 +244,7 @@ class PAE:
         loss = 0.0
         for prompt,answer in data:
             prefix = []
-            for word in words(answer)+[EOS]:
+            for word in words(answer):
                 p = self.mixture(prompt,prefix,**config)
                 j = self.ids.get(tuple(([BOS,BOS]+prefix)[-2:]+[word]))
                 hits += bool(p) and max(p,key=p.get)==j
