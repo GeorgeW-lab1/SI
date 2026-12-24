@@ -236,7 +236,6 @@ class PAE:
             if not p: break
             j = rng.choices(list(p),weights=list(p.values()))[0]
             word = self.tokens[j][-1]
-            if word == EOS: break
             prefix.append(word)
         return ' '.join(prefix)
 
