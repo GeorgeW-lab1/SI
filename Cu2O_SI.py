@@ -16,7 +16,7 @@ SHAPE = (20,48)
 OPPOSITES = dict(zip('love hate trust distrust hope despair joy sadness alive dead start stop accept reject remember forget'.split(), 'hate love distrust trust despair hope sadness joy dead alive stop start reject accept forget remember'.split()))
 
 def words(s):
-    return re.findall(r'[a-z]+', str(s).lower())
+    return str(s).lower().split()
 
 class Copper:
     def __init__(self, port):
