@@ -1,163 +1,139 @@
-"""Intrinsic XOR-reset neural language model — George Wagenknecht."""
-import argparse
+import argparse, json, math, pickle
+from collections import Counter, defaultdict
 from pathlib import Path
-import torch
-from torch import nn
-import torch.nn.functional as F
-KB_LIMIT = 9999
-class Network(nn.Module):
-    def __init__(self, vocab, context=4, width=128, depth=3):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab, width)
-        self.input = nn.Linear(context*width, width)
-        self.layers = nn.ModuleList(nn.Linear(width, width) for _ in range(depth))
-        self.output = nn.Linear(width, vocab)
+import numpy as np
+from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
+from tqdm import tqdm
 
-    def forward(self, ids):
-        x = self.input(self.embedding(ids).flatten(1)).tanh()
-        patterns = [x]
-        for layer in self.layers:
-            x = layer(x).tanh()
-            patterns.append(x)
-        return self.output(x), patterns
+class TILR:
+    def __init__(self):
+        self.ids = {}
+        self.tokens = []
+        self.edges = defaultdict(Counter)
+        self.starts = defaultdict(Counter)
+        self.freq = Counter()
 
-    @torch.no_grad()
-    def randomise(self, optimizer):
-        for layer in [self.input, *self.layers]:
-            layer.reset_parameters()
-            for parameter in layer.parameters():
-                optimizer.state.pop(parameter, None)
+    @staticmethod
+    def words(text):
+        return str(text).lower().split()
 
-@torch.no_grad()
-def detect_xor(patterns, threshold=1., support=2, chunk=256):
-    # Within-layer, distinct neuron triples; signs encode binary patterns.
-    tested = 0
-    found = {}
-    for layer, h in enumerate(patterns):
-        n, d = h.shape
-        if n < 4*support or d < 3:
-            continue
-        x = torch.where(h > 0, 1., -1.)
-        i, j = torch.triu_indices(d, d, offset=1, device=h.device)
-        for a, b in zip(i.split(chunk), j.split(chunk)):
-            u, v = x[:, a], x[:, b]
-            valid = torch.ones(len(a), dtype=torch.bool, device=h.device)
-            for sa, sb in ((1,1),(1,-1),(-1,1),(-1,-1)):
-                valid &= ((u == sa) & (v == sb)).sum(0) >= support
-            a,b,u,v = a[valid],b[valid],u[:,valid],v[:,valid]
-            if not len(a): continue
-            agreement = (1 - (u*v).T @ x / n) / 2
-            rows = torch.arange(len(a),device=h.device)
-            agreement[rows,a] = -1
-            agreement[rows,b] = -1
-            tested += len(a)*(d-2)
-            hits = (agreement >= threshold-1e-7).nonzero()
-            if len(hits):
-                found.setdefault(layer, set()).update(hits[:,1].unique().tolist())
-    return found,tested
+    def index(self, t):
+        if t not in self.ids:
+            self.ids[t] = len(self.tokens)
+            self.tokens.append(t)
+        return self.ids[t]
 
-@torch.no_grad()
-def purge(model, optimizer, inputs, args):
-    resets = checks = 0
-    for attempt in range(args.retries+1):
-        _, patterns = model(inputs)
-        hits, tested = detect_xor(patterns,args.xor_threshold,args.support)
-        checks += tested
-        if not hits:
-            return resets,checks
-        if attempt == args.retries:
-            raise RuntimeError('XOR remains after retry limit; batch not accepted')
-        # Collect every implicated output neuron before changing any weights.
-        for index, neurons in hits.items():
-            layer = [model.input, *model.layers][index]
-            rows = torch.tensor(sorted(neurons),device=layer.weight.device)
-            bound = layer.in_features ** -0.5
-            layer.weight[rows] = torch.empty_like(layer.weight[rows]).uniform_(-bound,bound)
-            layer.bias[rows] = torch.empty_like(layer.bias[rows]).uniform_(-bound,bound)
-            for param in (layer.weight,layer.bias):
-                for value in optimizer.state.get(param,{}).values():
-                    if torch.is_tensor(value) and value.shape == param.shape:
-                        value[rows] = 0
-            resets += len(neurons)
-    raise AssertionError('unreachable')
+    def train(self, prompt, answer):
+        w = ['<bos>', '<bos>'] + self.words(answer) + ['<eos>']
+        seq = [self.index(tuple(w[i:i+3])) for i in range(len(w)-2)]
+        self.freq.update(seq)
+        for a,b in zip(seq, seq[1:]):
+            self.edges[a][b] += 1
+        for word in set(self.words(prompt)):
+            self.starts[word][seq[0]] += 1
 
-@torch.no_grad()
-def generate(model, vocab, lookup, prompt, context, length, device, temperature=1.0):
-    model.eval()
-    history = [lookup.get(w,0) for w in prompt.lower().split()]
-    result = []
-    for _ in range(length):
-        x = torch.tensor([([0]*context+history)[-context:]],device=device)
-        logits,_ = model(x)
-        logits[:,0] = -torch.inf
-        token = torch.multinomial((logits/temperature).softmax(-1),1).item()
-        history.append(token); result.append(vocab[token])
-        print(vocab[token],end=' ',flush=True)
-    print()
-    return ' '.join(result)
+    def expand(self, roots, context, horizon, width, beam, weight):
+        # Layered directed graph, including a virtual source and sink.
+        arcs = []
+        def add(a,b,s): arcs.append((a,b,s))
+        for i,c in roots:
+            add((-1,-1),(0,i), math.log(c))
+        layer = {i: math.log(c) for i,c in roots}
+        for h in range(horizon):
+            nxt = {}
+            pending = []
+            for i,score in layer.items():
+                if self.tokens[i][-1] == '<eos>' or not self.edges[i]:
+                    add((h,i),(-2,-2),0.)
+                    continue
+                total = sum(self.edges[i].values())
+                for j,c in self.edges[i].most_common(width):
+                    s = math.log(c/total) + weight * len(set(self.tokens[j]) & context)/3
+                    pending.append((i,j,s))
+                    nxt[j] = max(nxt.get(j,-math.inf),score+s)
+            layer = dict(sorted(nxt.items(),key=lambda p:p[1],reverse=True)[:beam])
+            for i,j,s in pending:
+                if j in layer: add((h,i),(h+1,j),s)
+            if not layer: break
+        else:
+            for i in layer: add((horizon,i),(-2,-2),0.)
+        nodes = {n:k for k,n in enumerate(dict.fromkeys(n for a,b,s in arcs for n in (a,b)))}
+        if (-2,-2) not in nodes: return []
+        rows,cols,vals = [],[],[]
+        for k,(a,b,s) in enumerate(arcs):
+            rows.extend([nodes[a],nodes[b]]); cols.extend([k,k]); vals.extend([1,-1])
+        A = coo_matrix((vals,(rows,cols)),shape=(len(nodes),len(arcs))).tocsr()
+        rhs = np.zeros(len(nodes)); rhs[nodes[(-1,-1)]]=1; rhs[nodes[(-2,-2)]]=-1
+        result = linprog([-s for a,b,s in arcs], A_eq=A,b_eq=rhs,bounds=(0,1),method='highs')
+        if not result.success: return []
+        path=[]; node=(-1,-1)
+        while node != (-2,-2):
+            options=[(result.x[k],b) for k,(a,b,s) in enumerate(arcs) if a==node and result.x[k]>1e-8]
+            if not options: break
+            node=max(options)[1]
+            if node[0]>=0: path.append(node[1])
+        return path
+
+    def generate(self,prompt,length=128,horizon=6,width=8,beam=64,weight=1.5):
+        context=set(self.words(prompt)); scores=Counter()
+        for w in context: scores.update(self.starts.get(w,{}))
+        if not scores:
+            scores.update({i:c for i,c in self.freq.items() if self.tokens[i][:2]==('<bos>','<bos>')})
+        roots=scores.most_common(width)
+        if not roots: return ''
+        total=sum(c for i,c in roots); roots=[(i,c/total) for i,c in roots]
+        output=[]; current=None
+        for step in range(length):
+            path=self.expand(roots,context,horizon,width,beam,weight)
+            if not path: break
+            if current is None:
+                current=path[0]; output.extend(w for w in self.tokens[current] if w not in ('<bos>','<eos>'))
+            elif len(path)>1:
+                current=path[1]; word=self.tokens[current][-1]
+                if word=='<eos>': break
+                output.append(word)
+            else: break
+            if self.tokens[current][-1]=='<eos>': break
+            roots=[(current,1.)]
+        return ' '.join(output)
+
+def records(path):
+    p=Path(path)
+    if p.suffix=='.jsonl':
+        data=(json.loads(l) for l in p.open(encoding='utf8') if l.strip())
+    elif p.suffix=='.json':
+        data=json.loads(p.read_text(encoding='utf8'))
+        if isinstance(data,dict): data=data.get('data',[data])
+    else:
+        for line in p.read_text(encoding='utf8').splitlines():
+            if line.strip(): yield line,line
+        return
+    for r in data:
+        if isinstance(r,str): yield r,r; continue
+        if not isinstance(r,dict): continue
+        if 'conversations' in r:
+            prompt=''
+            for m in r['conversations']:
+                role=m.get('from',m.get('role','')); value=m.get('value',m.get('content',''))
+                if role in ('human','user'): prompt=value
+                elif role in ('gpt','assistant') and prompt and value: yield prompt,value
+        else:
+            q=r.get('instruction',r.get('prompt',r.get('question','')))
+            a=r.get('output',r.get('response',r.get('answer',r.get('text',''))))
+            if a: yield str(q)+' '+str(r.get('input','')),a
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('--train'); p.add_argument('--prompt'); p.add_argument('--model', default='xor_context.pt')
-    for name, default in [('context',4),('width',128),('depth',3),('epochs',3),('batch',128),('length',100),('seed',42)]:
-        p.add_argument('--'+name,type=int,default=default)
-    for name, default in [('xor-threshold',1.),('lr',.001)]:
-        p.add_argument('--'+name,type=float,default=default)
-    p.add_argument('--retries',type=int,default=100)
-    p.add_argument('--support',type=int,default=2)
-    p.add_argument('--context-steps',type=int,default=2)
-    p.add_argument('--temperature',type=float,default=1.0)
-    p.add_argument('--interactive',action='store_true')
-    a=p.parse_args(); torch.manual_seed(a.seed)
-    if a.context_steps<1 or a.temperature<=0: p.error('Invalid context steps or temperature')
-    if min(a.context,a.width,a.depth,a.batch,a.epochs)<1 or not .5 < a.xor_threshold <= 1 or a.retries<0 or a.support<1 or a.lr<=0: p.error('Invalid hyperparameters')
-    device='cuda' if torch.cuda.is_available() else 'cpu'
+    p=argparse.ArgumentParser(); p.add_argument('--train'); p.add_argument('--prompt'); p.add_argument('--model',default='tilr.pkl'); p.add_argument('--length',type=int,default=128); p.add_argument('--horizon',type=int,default=6); p.add_argument('--width',type=int,default=8); p.add_argument('--beam',type=int,default=64); p.add_argument('--weight',type=float,default=1.5); p.add_argument('--limit',type=int,default=143000); a=p.parse_args()
+    if min(a.length,a.horizon,a.width,a.beam,a.limit)<1: p.error('sizes must be positive')
     if a.train:
-        text=Path(a.train).read_text(encoding='utf-8').lower().split()[:KB_LIMIT]
-        split=int(len(text)*.95)
-        if split<=a.context: p.error('Dataset too short')
-        vocab=['[UNK]']+sorted(set(text[:split])-{'[UNK]'})
-        lookup={w:i for i,w in enumerate(vocab)}
-        if len(vocab)<2: p.error("Empty vocabulary")
-        ids=torch.tensor([lookup.get(w,0) for w in text],dtype=torch.long)
-        cfg=dict(vocab=len(vocab),context=a.context,width=a.width,depth=a.depth)
-        model=Network(**cfg).to(device); opt=torch.optim.AdamW(model.parameters(),lr=a.lr)
-        train=ids[:split].unfold(0,a.context+1,1)
-        val=ids[split:].unfold(0,a.context+1,1) if len(ids)-split>a.context else None
-        for epoch in range(a.epochs):
-            model.train(); sums=torch.zeros(2,device=device); count=0; resets=0; checks=0
-            for ix in torch.arange(len(train)).split(a.batch):
-                b=train[ix].to(device)
-                r,t=purge(model,opt,b[:,:-1],a); resets+=r; checks+=t
-                for step in range(a.context_steps):
-                    logits,_=model(b[:,:-1]); loss=F.cross_entropy(logits,b[:,-1])
-                    opt.zero_grad(); loss.backward(); opt.step()
-                    r,t=purge(model,opt,b[:,:-1],a); resets+=r; checks+=t
-                with torch.no_grad():
-                    logits,_=model(b[:,:-1]); ce=F.cross_entropy(logits,b[:,-1])
-                    sums+=torch.stack([ce,(logits.argmax(1)==b[:,-1]).float().mean()])*len(b); count+=len(b)
-                print(f'Windows {count}/{len(train)} | resets={resets} | checked={checks}',end='\r',flush=True)
-            print()
-            ce,acc=(sums/count).tolist()
-            print(f'Epoch {epoch+1} CE={ce:.5f} accuracy={acc:.2%} resets={resets} final-scan triples={checks} XOR=0 at each accepted batch scan')
-            if val is not None:
-                model.eval(); total=correct=0; nll=0.
-                with torch.no_grad():
-                    for b in val.split(a.batch):
-                        b=b.to(device); z,_=model(b[:,:-1]); nll+=F.cross_entropy(z,b[:,-1],reduction='sum').item(); correct+=(z.argmax(1)==b[:,-1]).sum().item(); total+=len(b)
-                print(f'  Held-out accuracy={correct/total:.2%} logloss={nll/total:.5f}')
-        torch.save(dict(config=cfg,vocab=vocab,state=model.state_dict()),a.model)
+        from itertools import islice
+        m=TILR()
+        for q,r in tqdm(islice(records(a.train),a.limit),desc='Pretraining',unit='record'): m.train(q,r)
+        if not m.tokens: raise ValueError('No usable records')
+        with open(a.model,'wb') as f: pickle.dump(m,f)
+        print('Indexed trigrams:',len(m.tokens))
     else:
-        state=torch.load(a.model,map_location=device,weights_only=True); cfg=state['config']; vocab=state['vocab']; lookup={w:i for i,w in enumerate(vocab)}; model=Network(**cfg).to(device); model.load_state_dict(state['state'])
-    model.eval()
-    def respond(prompt):
-        return generate(model,vocab,lookup,prompt,cfg['context'],a.length,device,a.temperature)
-    if a.prompt is not None: respond(a.prompt)
-    if a.interactive or (not a.train and a.prompt is None):
-        while True:
-            try: prompt=input('You: ')
-            except (EOFError,KeyboardInterrupt): break
-            if prompt.lower()=='exit': break
-            respond(prompt)
-
+        with open(a.model,'rb') as f: m=pickle.load(f)
+    if a.prompt is not None: print('Assistant:',m.generate(a.prompt,a.length,a.horizon,a.width,a.beam,a.weight))
 if __name__=='__main__': main()
