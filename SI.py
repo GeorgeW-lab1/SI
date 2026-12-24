@@ -128,7 +128,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--train'); p.add_argument('--test'); p.add_argument('--prompt')
     p.add_argument('--model',default='pae.pkl'); p.add_argument('--baseline',action='store_true')
-    for name,default in [('periods',8),('phases',4),('width',4),('cap',256),('length',128)]: p.add_argument('--'+name,type=int,default=default)
+    for name,default in [('periods',80),('phases',40),('width',40),('cap',256),('length',128)]: p.add_argument('--'+name,type=int,default=default)
     p.add_argument('--temperature',type=float,default=.8); p.add_argument('--persistence',type=float,default=1.0); p.add_argument('--seed',type=int)
     a=p.parse_args()
     if min(a.periods,a.phases,a.width,a.cap,a.length)<1 or a.temperature<0 or a.persistence<0: p.error('Invalid configuration')
