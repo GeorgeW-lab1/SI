@@ -1,300 +1,682 @@
-"""PAE-LLM: indexed trigram statistical language model."""
-import argparse, json, math, pickle, random, heapq
-from collections import deque
-from collections import Counter, defaultdict
+
+import argparse
+import json
+import math
 from pathlib import Path
+from collections import defaultdict, Counter
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from tqdm import tqdm
 
-BOS, EOS = '<bos>', '<eos>'
 
-def words(s):
-    return str(s).lower().split()
+# ============================================================
+# DATASET LOADER
+# ============================================================
 
-def records(path):
-    p = Path(path)
-    if p.suffix == '.jsonl':
-        data = [json.loads(s) for s in p.read_text(encoding='utf8').splitlines() if s.strip()]
-    elif p.suffix == '.json':
-        data = json.loads(p.read_text(encoding='utf8'))
-        if isinstance(data, dict): data = data.get('data', [data])
+def load_records(path):
+
+    path = Path(path)
+
+    if path.suffix.lower() == ".json":
+
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig")
+        )
+
+        if isinstance(data, dict):
+            data = data.get("data", [data])
+
+    elif path.suffix.lower() == ".jsonl":
+
+        with path.open(encoding="utf-8-sig") as f:
+            data = [
+                json.loads(line)
+                for line in f
+                if line.strip()
+            ]
+
     else:
-        data = p.read_text(encoding='utf8').splitlines()
+
+        data = path.read_text(
+            encoding="utf-8-sig"
+        ).splitlines()
+
     for row in data:
+
         if isinstance(row, str):
-            if row.strip(): yield '', row
+
+            if row.strip():
+                yield "", row.strip()
+
             continue
-        if not isinstance(row, dict): continue
-        prompt = row.get('instruction', row.get('prompt', row.get('question', '')))
-        answer = row.get('output', row.get('response', row.get('answer', row.get('text', ''))))
-        if row.get('input'): prompt = str(prompt) + ' ' + str(row['input'])
-        if not answer and row.get('conversations'):
-            for msg in row['conversations']:
-                role = msg.get('from', msg.get('role'))
-                value = msg.get('value', msg.get('content', ''))
-                if role in ('human', 'user'): prompt = value
-                elif role in ('gpt', 'assistant') and value: yield prompt, value
+
+        if not isinstance(row, dict):
             continue
-        if answer: yield prompt, answer
 
-class ReadingPromise:
-    """Account for every scheduled array before releasing probabilities."""
-    def __init__(self, total):
-        if total < 1:
-            raise ValueError('Empty reading schedule')
-        self.total = total
-        self.remaining = total
-        self.mass = Counter()
-        self.support = Counter()
+        prompt = (
+            row.get("instruction")
+            or row.get("prompt")
+            or row.get("question")
+            or ""
+        )
 
-    @property
-    def exhausted(self):
-        return self.remaining == 0
+        extra = row.get("input") or ""
 
-    @property
-    def completed(self):
-        return self.total - self.remaining
+        answer = (
+            row.get("output")
+            or row.get("response")
+            or row.get("answer")
+            or row.get("completion")
+            or row.get("text")
+            or ""
+        )
 
-    def read(self, probabilities, repetitions=1):
-        if not 1 <= repetitions <= self.remaining:
-            raise RuntimeError('Invalid reading obligation')
-        for j, p in probabilities.items():
-            self.mass[j] += p * repetitions
-            self.support[j] += repetitions
-        self.remaining -= repetitions
+        prompt = f"{prompt} {extra}".strip()
 
-    def resolve(self, persistence):
-        if not self.exhausted:
-            raise RuntimeError('Reading promise not exhausted')
-        return {j: v / self.total * (1 + persistence * self.support[j] / self.total)
-                for j, v in self.mass.items()}
+        if isinstance(answer, str) and answer.strip():
+            yield prompt, answer.strip()
 
 
-class PAE:
-    def __init__(self):
+# ============================================================
+# CONSTRAINED HYPOTHETICAL INFERENCE LANGUAGE MODEL
+# ============================================================
+
+class CHILLM(nn.Module):
+
+    def __init__(self, vocab_size, width=64):
+
+        super().__init__()
+
+        self.embedding = nn.Embedding(
+            vocab_size, width
+        )
+
+        self.inference = nn.GRU(
+            width,
+            width,
+            batch_first=True
+        )
+
+        self.output = nn.Linear(
+            width, vocab_size
+        )
+
+        self.rules = defaultdict(set)
+
+        self.vocab = []
         self.ids = {}
-        self.tokens = []
-        self.edges = defaultdict(Counter)
-        self.associations = defaultdict(Counter)
-        self.reference = defaultdict(Counter)
 
-    def index(self, token):
-        if token not in self.ids:
-            self.ids[token] = len(self.tokens)
-            self.tokens.append(token)
-        return self.ids[token]
+    def forward(self, x):
 
-    def train(self, prompt, answer):
-        seq = [BOS, BOS] + words(answer)
-        context = set(words(prompt))
-        for a,b,c in zip(seq,seq[1:],seq[2:]):
-            j = self.index((a,b,c))
-            self.edges[a,b][j] += 1
-            for w in context: self.associations[w][j] += 1
+        x = self.embedding(x)
 
-    def candidates(self, prompt, prefix, width, weight=2.0):
-        pair = tuple(([BOS,BOS] + prefix)[-2:])
-        counts = self.edges.get(pair, {})
-        if not counts: return {}
-        context = set(words(prompt))
-        scores = Counter()
-        for j,c in counts.items():
-            affinity = sum(self.associations.get(w, {}).get(j,0) for w in context)
-            scores[j] = c * (1 + weight * math.log1p(affinity / c))
-        chosen = scores.most_common(width)
-        total = sum(v for _,v in chosen)
-        return {j:v/total for j,v in chosen}
+        x, _ = self.inference(x)
 
-    @staticmethod
-    def distribution(scores, temperature):
-        if not scores: return {}
-        if temperature == 0: return {max(scores,key=scores.get):1.0}
-        logs = {j:math.log(v) for j,v in scores.items() if v>0}
-        peak = max(logs.values())
-        values = {j:math.exp((v-peak)/temperature) for j,v in logs.items()}
-        total = sum(values.values())
-        return {j:v/total for j,v in values.items()}
+        return self.output(x[:, -1])
 
-    def train_reference(self, filename):
-        self.reference = defaultdict(Counter)
-        for _, text in tqdm(records(filename), desc='Reference probabilities'):
-            seq = [BOS, BOS] + words(text)
-            for a, b, c in zip(seq, seq[1:], seq[2:]):
-                self.reference[a, b][c] += 1
+    def admissible(self, context):
 
-    def modal_probability(self, prompt, prefix):
-        pair = tuple(([BOS, BOS] + prefix)[-2:])
-        counts = self.edges.get(pair, {})
-        observed = getattr(self, 'reference', {}).get(pair, {})
-        ref = {j: observed.get(self.tokens[j][-1], 0) for j in counts}
-        selected = ref if sum(ref.values()) else counts
-        total = sum(selected.values())
-        return {j: c / total for j, c in selected.items()} if total else {}
+        # Prescribed trigram inference rule.
 
-    def align_cache(self, cached, modal, alignment):
-        scores = {j: math.exp((1-alignment)*math.log(max(1e-12,p))
-                             + alignment*math.log(max(1e-12,modal.get(j,0))))
-                  for j,p in cached.items() if p > 0}
-        total = sum(scores.values())
-        return {j:v/total for j,v in scores.items()} if total else {}
+        if len(context) >= 2:
 
-    @staticmethod
-    def array_schedule(K, P, width, cap):
-        return Counter(min(cap, width+k*P+r) for k in range(K) for r in range(P))
+            key = tuple(context[-2:])
 
-    def array_mixture(self, prompt, prefix, K=80, P=40, width=40, cap=256,
-                persistence=1.0, temperature=0.8, alignment=0.75, debug=False):
-        modal = self.modal_probability(prompt, prefix)
-        schedule = self.array_schedule(K,P,width,cap)
-        promise = ReadingPromise(K*P)
-        ranked = list(self.candidates(prompt,prefix,max(schedule)).items())
-        cache = {}
-        for w, repetitions in schedule.items():
-            # Equivalent arrays share a cache; each scheduled read is accounted for.
-            key = min(w, len(ranked))
-            if key not in cache:
-                chosen = ranked[:key]
-                total = sum(v for _,v in chosen)
-                cache[key] = {j:v/total for j,v in chosen} if total else {}
-            aligned = self.align_cache(cache[key],modal,alignment)
-            coverage = (1-alignment) + alignment*sum(modal.get(j,0) for j in aligned)
-            promise.read({j:p*coverage for j,p in aligned.items()},repetitions)
-        scores = promise.resolve(persistence)
-        scores = self.align_cache(scores,modal,alignment)
-        probabilities = self.distribution(scores,temperature)
-        if debug:
-            print(f'Reading: {promise.completed}/{promise.total} | Remaining: {promise.remaining}'
-                  f' | Exhausted: {promise.exhausted} | Cache: {len(cache)}'
-                  f' | Candidates: {len(probabilities)}')
-        return probabilities
+            if key in self.rules:
+                return sorted(self.rules[key])
 
-    def mixture(self, prompt, prefix, depth=4, nodes=512, threshold=0.01,
-                step_cost=0.1, path_weight=1.0, **config):
-        # Exhaust the bounded correlation graph before shortest-path selection.
-        cfg = dict(config, temperature=1.0, debug=False)
-        debug = config.get('debug', False)
-        root = tuple(([BOS, BOS] + prefix)[-2:])
-        graph = {}
-        pending = deque([(root, 0)])
-        seen = {root}
-        goals = set()
-        context = set(words(prompt))
-        truncated = 0
-        while pending:
-            pair, level = pending.popleft()
-            probs = self.array_mixture(prompt, list(pair), **cfg)
-            edges = []
-            for j, prob in probs.items():
-                if prob < threshold and level != 0:
-                    continue
-                word = self.tokens[j][-1]
-                nxt = (pair[-1], word)
-                cost = -math.log(min(1.0, prob)) + step_cost
-                edges.append((nxt, cost, j))
+        # Prescribed unigram backoff rule.
 
-                
-            graph[pair] = edges
-        # Reverse Dijkstra computes minimum remaining cost to any goal.
-        reverse = defaultdict(list)
-        for src, edges in graph.items():
-            for dst, cost, _ in edges:
-                reverse[dst].append((src, cost))
-        dist = {g: 0.0 for g in goals}
-        heap = [(0.0, g) for g in goals]
-        heapq.heapify(heap)
-        while heap:
-            d, v = heapq.heappop(heap)
-            if d != dist[v]:
-                continue
-            for u, cost in reverse[v]:
-                nd = d + cost
-                if nd < dist.get(u, math.inf):
-                    dist[u] = nd
-                    heapq.heappush(heap, (nd, u))
-        routes = [(j, cost + dist[dst]) for dst, cost, j in graph[root] if dst in dist]
-        if routes:
-            best = min(c for _, c in routes)
-            scores = {j: math.exp(-path_weight * (c-best)) for j,c in routes}
-        else:
-            # No reachable target in the bounded graph: use original mixture.
-            scores = {j: math.exp(-cost) for _,cost,j in graph[root]}
-        if debug:
-            print(f'Sense exhaustion: {len(graph)}/{len(seen)} | Pending: {len(pending)}'
-                  f' | Boundary exclusions: {truncated} | Goals: {len(goals)}'
-                  f' | Routes: {len(routes)} | Fallback: {not bool(routes)}')
-        return self.distribution(scores, config.get('temperature', .8))
+        if context:
 
-    def _decode(self, probability, length, rng):
-        prefix = []
+            key = (context[-1],)
+
+            if key in self.rules:
+                return sorted(self.rules[key])
+
+        # No applicable rule: terminate.
+
+        return [self.ids["<eos>"]]
+
+    def distribution(
+        self,
+        context,
+        temperature=1.0,
+        freedom=1.0
+    ):
+
+        device = self.embedding.weight.device
+
+        x = torch.tensor(
+            [context],
+            dtype=torch.long,
+            device=device
+        )
+
+        logits = self(x)[0]
+
+        allowed = self.admissible(context)
+
+        ids = torch.tensor(
+            allowed,
+            device=device
+        )
+
+        logits = logits[ids] / max(
+            temperature, 1e-6
+        )
+
+        p = F.softmax(logits, dim=-1)
+
+        # Uniform probability maximises entropy
+        # within the prescribed inference rules.
+
+        uniform = torch.ones_like(p) / len(allowed)
+
+        freedom = max(
+            0.0, min(1.0, freedom)
+        )
+
+        p = (
+            (1.0 - freedom) * p
+            + freedom * uniform
+        )
+
+        return ids, p
+
+    @torch.no_grad()
+    def generate(
+        self,
+        prompt,
+        length=128,
+        temperature=1.0,
+        freedom=1.0
+    ):
+
+        self.eval()
+
+        context = [
+            self.ids.get(
+                w, self.ids["<unk>"]
+            )
+            for w in prompt.lower().split()
+        ]
+
+        if not context:
+            context = [self.ids["<bos>"]]
+
+        output = []
+
+        entropy_history = []
+        sense_history = []
+
+        original_context = set(context)
+
         for _ in range(length):
-            p = probability(prefix)
-            if not p: break
-            j = rng.choices(list(p),weights=list(p.values()))[0]
-            word = self.tokens[j][-1]
-            prefix.append(word)
-        return ' '.join(prefix)
 
-    def generate(self,prompt,length=128,width=4,temperature=0.8,seed=None):
-        return self._decode(lambda prefix:self.distribution(self.candidates(prompt,prefix,width),temperature),length,random.Random(seed))
+            ids, p = self.distribution(
+                context[-32:],
+                temperature,
+                freedom
+            )
 
-    def generate_overload(self,prompt,length=128,seed=None,**config):
-        return self._decode(lambda prefix:self.mixture(prompt,prefix,**config),length,random.Random(seed))
+            entropy = -(
+                p * p.clamp_min(1e-12).log()
+            ).sum()
 
-    def evaluate(self, data, **config):
-        hits = count = 0
-        loss = 0.0
-        for prompt,answer in data:
-            prefix = []
-            for word in words(answer):
-                p = self.mixture(prompt,prefix,**config)
-                j = self.ids.get(tuple(([BOS,BOS]+prefix)[-2:]+[word]))
-                hits += bool(p) and max(p,key=p.get)==j
-                loss -= math.log(max(1e-12,p.get(j,0)))
-                count += 1
-                prefix.append(word)
-        return {'tokens':count,'contextual_accuracy':hits/max(1,count),'mean_log_loss_clipped':loss/max(1,count)}
+            phi = (
+                entropy.item() / math.log(len(ids))
+                if len(ids) > 1
+                else 0.0
+            )
+
+            # Lexical coherence proxy.
+
+            sense = sum(
+                prob.item()
+                for token, prob in zip(ids, p)
+                if token.item() in original_context
+            )
+
+            index = torch.multinomial(
+                p, 1
+            ).item()
+
+            token = ids[index].item()
+
+            word = self.vocab[token]
+
+            if word == "<eos>":
+                break
+
+            context.append(token)
+
+            # Do not display dataset boundary tokens.
+
+            if word in (
+                "<bos>",
+                "<answer>",
+                "<unk>"
+            ):
+                continue
+
+            output.append(word)
+
+            entropy_history.append(phi)
+            sense_history.append(sense)
+
+        count = max(
+            1, len(entropy_history)
+        )
+
+        return {
+            "text": " ".join(output),
+
+            "inference_freedom":
+                sum(entropy_history) / count,
+
+            "sense_proxy":
+                sum(sense_history) / count
+        }
+
+
+# ============================================================
+# PRETRAINING
+# ============================================================
+
+def pretrain(
+    path,
+    model_path,
+    epochs=3,
+    width=64,
+    beta=0.5,
+    lam=0.2
+):
+
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    print("Device:", device)
+
+    records = list(load_records(path))
+
+    if not records:
+        raise ValueError(
+            "No usable training records"
+        )
+
+    sequences = []
+    vocabulary = set()
+
+    # Parse dataset without learning raw JSON syntax.
+
+    for prompt, answer in tqdm(
+        records,
+        desc="Parsing dataset"
+    ):
+
+        prompt_words = prompt.lower().split()
+
+        answer_words = answer.lower().split()
+
+        sequence = (
+            ["<bos>", "<bos>"]
+            + prompt_words
+            + ["<answer>"]
+            + answer_words
+            + ["<eos>"]
+        )
+
+        sequences.append(sequence)
+
+        vocabulary.update(sequence)
+
+    special = [
+        "<bos>",
+        "<eos>",
+        "<unk>",
+        "<answer>"
+    ]
+
+    vocab = special + sorted(
+        vocabulary - set(special)
+    )
+
+    ids = {
+        w: i
+        for i, w in enumerate(vocab)
+    }
+
+    model = CHILLM(
+        len(vocab), width
+    ).to(device)
+
+    model.vocab = vocab
+    model.ids = ids
+
+    observations = defaultdict(Counter)
+
+    # Construct independent inference rules
+    # for each dataset record.
+
+    for sequence in tqdm(
+        sequences,
+        desc="Building inference rules"
+    ):
+
+        tokens = [
+            ids[w]
+            for w in sequence
+        ]
+
+        for i in range(2, len(tokens)):
+
+            a, b, c = tokens[i-2:i+1]
+
+            model.rules[(a, b)].add(c)
+
+            model.rules[(b,)].add(c)
+
+            observations[(a, b)][c] += 1
+
+    print("Records:", len(records))
+    print("Vocabulary:", len(vocab))
+    print("Inference rules:", len(model.rules))
+    print("Training contexts:", len(observations))
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=0.001
+    )
+
+    # Original training algorithm.
+
+    for epoch in range(epochs):
+
+        model.train()
+
+        progress = tqdm(
+            observations.items(),
+            desc=f"Epoch {epoch + 1}"
+        )
+
+        for context, counts in progress:
+
+            x = torch.tensor(
+                [context],
+                device=device
+            )
+
+            allowed = sorted(counts)
+
+            allowed_ids = torch.tensor(
+                allowed,
+                device=device
+            )
+
+            logits = model(x)[0][allowed_ids]
+
+            logp = F.log_softmax(
+                logits,
+                dim=-1
+            )
+
+            p = logp.exp()
+
+            target = torch.tensor(
+                [
+                    counts[t]
+                    for t in allowed
+                ],
+                dtype=torch.float32,
+                device=device
+            )
+
+            target /= target.sum()
+
+            prediction_loss = -(
+                target * logp
+            ).sum()
+
+            # Normalised hypothetical inference freedom.
+
+            entropy = -(p * logp).sum()
+
+            phi = (
+                entropy / math.log(len(allowed))
+                if len(allowed) > 1
+                else entropy * 0
+            )
+
+            # Differentiable lexical coherence proxy.
+
+            overlap = torch.tensor(
+                [
+                    float(t in context)
+                    for t in allowed
+                ],
+                device=device
+            )
+
+            sense = (p * overlap).sum()
+
+            # Original constrained hypothetical
+            # inference objective.
+
+            loss = (
+                prediction_loss
+                + lam * sense
+                - beta * phi
+            )
+
+            optimizer.zero_grad()
+
+            loss.backward()
+
+            optimizer.step()
+
+            progress.set_postfix(
+                loss=f"{loss.item():.4f}",
+                sense=f"{sense.item():.4f}",
+                freedom=f"{phi.item():.4f}"
+            )
+
+    # Save model.
+
+    torch.save(
+        {
+            "weights": model.state_dict(),
+
+            "vocab": vocab,
+
+            "rules": {
+                k: sorted(v)
+                for k, v in model.rules.items()
+            },
+
+            "width": width
+        },
+        model_path
+    )
+
+    print("Saved:", model_path)
+
+
+# ============================================================
+# LOAD MODEL
+# ============================================================
+
+def load_model(path):
+
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else "cpu"
+    )
+
+    data = torch.load(
+        path,
+        map_location=device,
+        weights_only=True
+    )
+
+    model = CHILLM(
+        len(data["vocab"]),
+        data["width"]
+    ).to(device)
+
+    model.load_state_dict(
+        data["weights"]
+    )
+
+    model.vocab = data["vocab"]
+
+    model.ids = {
+        w: i
+        for i, w in enumerate(model.vocab)
+    }
+
+    model.rules = defaultdict(
+        set,
+        {
+            k: set(v)
+            for k, v in data["rules"].items()
+        }
+    )
+
+    return model
+
+
+# ============================================================
+# COMMAND LINE INTERFACE
+# ============================================================
 
 def main():
-    p=argparse.ArgumentParser()
-    p.add_argument('--train'); p.add_argument('--test'); p.add_argument('--prompt')
-    p.add_argument('--model',default='pae.pkl'); p.add_argument('--baseline',action='store_true')
-    for name,default in [('periods',80),('phases',40),('width',40),('cap',256),('length',512)]: p.add_argument('--'+name,type=int,default=default)
-    p.add_argument('--temperature',type=float,default=.8); p.add_argument('--persistence',type=float,default=1.0); p.add_argument('--seed',type=int)
-    p.add_argument('--reference')
-    p.add_argument('--alignment',type=float,default=.75)
-    p.add_argument('--debug',action='store_true')
-    p.add_argument('--interactive',action='store_true')
-    p.add_argument('--depth',type=int,default=4)
-    p.add_argument('--nodes',type=int,default=512)
-    p.add_argument('--threshold',type=float,default=.01)
-    p.add_argument('--step-cost',type=float,default=.1)
-    p.add_argument('--path-weight',type=float,default=1.)
-    a=p.parse_args()
-    if min(a.depth,a.nodes)<1 or not 0<=a.threshold<=1 or not math.isfinite(a.step_cost) or a.step_cost<=0 or not math.isfinite(a.path_weight) or a.path_weight<=0: p.error('Invalid sense search configuration')
-    if not 0 <= a.alignment <= 1 or not all(map(math.isfinite,[a.temperature,a.persistence])):
-        p.error('Invalid probability configuration')
-    if min(a.periods,a.phases,a.width,a.cap,a.length)<1 or a.temperature<0 or a.persistence<0: p.error('Invalid configuration')
-    if a.train:
-        model=PAE()
-        for prompt,answer in tqdm(records(a.train),desc='Training'): model.train(prompt,answer)
-        if not model.tokens: p.error('No usable training records')
-        with open(a.model,'wb') as f: pickle.dump(model,f)
-        print('Trigrams:',len(model.tokens))
-    else:
-        with open(a.model,'rb') as f: model=pickle.load(f)
-    if a.reference:
-        model.train_reference(a.reference)
-        with open(a.model,'wb') as f: pickle.dump(model,f)
-    config=dict(depth=a.depth,nodes=a.nodes,threshold=a.threshold,step_cost=a.step_cost,path_weight=a.path_weight,alignment=a.alignment,debug=a.debug,K=a.periods,P=a.phases,width=a.width,cap=a.cap,persistence=a.persistence,temperature=a.temperature)
-    if a.test: print(json.dumps(model.evaluate(records(a.test),**config),indent=2))
-    def respond(prompt):
-        return model.generate(prompt,a.length,a.width,a.temperature,a.seed) if a.baseline else model.generate_overload(prompt,a.length,a.seed,**config)
-    if a.prompt is not None:
-        print('Assistant:',respond(a.prompt))
-    if a.interactive:
-        while True:
-            try: prompt = input('User: ').strip()
-            except (EOFError, KeyboardInterrupt): break
-            if prompt.lower() in ('exit','quit'): break
-            if prompt: print('Assistant:',respond(prompt))
 
-if __name__=='__main__': main()
+    parser = argparse.ArgumentParser(
+        description="CHI-LLM"
+    )
+
+    parser.add_argument(
+        "--train"
+    )
+
+    parser.add_argument(
+        "--model",
+        default="chi.pt"
+    )
+
+    parser.add_argument(
+        "--prompt"
+    )
+
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=3
+    )
+
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=64
+    )
+
+    parser.add_argument(
+        "--length",
+        type=int,
+        default=128
+    )
+
+    parser.add_argument(
+        "--freedom",
+        type=float,
+        default=1.0
+    )
+
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=1.0
+    )
+
+    parser.add_argument(
+        "--beta",
+        type=float,
+        default=0.5
+    )
+
+    parser.add_argument(
+        "--lam",
+        type=float,
+        default=0.2
+    )
+
+    args = parser.parse_args()
+
+    if args.train:
+
+        pretrain(
+            args.train,
+            args.model,
+            args.epochs,
+            args.width,
+            args.beta,
+            args.lam
+        )
+
+        return
+
+    model = load_model(args.model)
+
+    def respond(prompt):
+
+        result = model.generate(
+            prompt,
+            args.length,
+            args.temperature,
+            args.freedom
+        )
+
+        print(
+            "\nAssistant:",
+            result["text"]
+        )
+
+        print(
+            "Inference freedom:",
+            f'{result["inference_freedom"]:.6f}'
+        )
+
+        print(
+            "Sense proxy:",
+            f'{result["sense_proxy"]:.6f}'
+        )
+
+    if args.prompt:
+
+        respond(args.prompt)
+
+    else:
+
+        while True:
+
+            prompt = input(
+                "\nYou: "
+            ).strip()
+
+            if prompt.lower() in (
+                "exit", "quit"
+            ):
+                break
+
+            respond(prompt)
+
+
+if __name__ == "__main__":
+    main()
