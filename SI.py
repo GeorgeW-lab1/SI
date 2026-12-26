@@ -13,6 +13,7 @@ import torch.nn.functional as F
 
 from tqdm import tqdm
 
+KB_LEN = 99 # use -1 for unlimited
 
 BOS = "<bos>"
 EOS = "<eos>"
@@ -57,7 +58,7 @@ def load_records(path):
             encoding="utf-8-sig"
         ).splitlines()
 
-    for row in data:
+    for row in data[:KB_LEN]:
 
         if isinstance(row, str):
 
