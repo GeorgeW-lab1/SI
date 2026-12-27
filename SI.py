@@ -1811,7 +1811,7 @@ def main():
     parser.add_argument(
         "--limit",
         type=int,
-        default=299
+        default=99
     )
 
     parser.add_argument(
