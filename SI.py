@@ -898,8 +898,7 @@ def main():
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
-        "--dataset",
-        required=True
+        "--dataset", default="alpaca_gpt4_data.json"
     )
 
     parser.add_argument(
