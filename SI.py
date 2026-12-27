@@ -769,7 +769,7 @@ class NeuralAssociationAStar:
 
         print("\nCONTEXT")
         print(self.reconstruct(path))
-
+        print()
 
 
 # ============================================================
