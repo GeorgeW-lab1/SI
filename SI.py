@@ -855,16 +855,16 @@ def main():
 
     print("\nNEURAL DEGREE ASSOCIATION A*")
 
-    target = input(
-        "Instruction: "
-    ).strip()
-           
     while True:
 
         try:
 
+            target = input(
+                "Input association: "
+            ).strip()
+           
             prompt = input(
-                "\nPrompt: "
+                "\nOutput association: "
             ).strip()
 
             if prompt.lower() in (
