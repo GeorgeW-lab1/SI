@@ -873,7 +873,7 @@ def main():
                 break
 
 
-            model.report(prompt[:len(prompt)//2], prompt[len(prompt)//2:])
+            model.report(prompt[:len(prompt)//3], prompt[len(prompt)//3:])
 
         except ValueError as error:
 
