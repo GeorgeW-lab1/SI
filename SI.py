@@ -153,7 +153,7 @@ class InstructDataset(Dataset):
         # No loss on instruction or separator; answer/EOS only.
         y[:len(prefix) - 1] = -100
         p_mask = torch.zeros_like(x, dtype=torch.bool)
-        p_mask[1:len(prefix) - 1] = True
+        p_mask[1:len(y) - 1] = True
         copy = torch.tensor(causal_labels(seq, self.ngram))
         # Exclude n-grams containing special/unknown tokens from detector loss.
         eligible = torch.tensor([
