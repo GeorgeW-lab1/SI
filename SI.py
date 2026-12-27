@@ -1,5 +1,8 @@
 
 import argparse
+import csv
+import os
+import statistics
 import json
 import math
 import random
@@ -56,7 +59,7 @@ def load_records(path):
             encoding="utf-8-sig"
         ).splitlines()
 
-    for row in data[:299]:
+    for row in data:
 
         if isinstance(row, str):
 
@@ -450,621 +453,513 @@ class CHILLM(nn.Module):
 # PRETRAINING
 # ============================================================
 
-def pretrain(
-    path,
-    model_path,
-    epochs=3,
-    width=64,
-    beta=0.5,
-    lam=0.2,
-    context=32,
-    limit=0
-):
+def verbatim_subset(generated, reference):
+    a, b = words(generated), words(reference)
+    score = total = 0.0
+    for n, weight in ((1, .2), (2, .3), (3, .5)):
+        x = Counter(tuple(a[i:i+n]) for i in range(len(a)-n+1))
+        y = Counter(tuple(b[i:i+n]) for i in range(len(b)-n+1))
+        size = sum(x.values()) + sum(y.values())
+        if size:
+            score += weight * 2 * sum((x & y).values()) / size
+            total += weight
+    return score / total if total else 0.0
 
-    device = cuda_device()
 
-    records = list(load_records(path))
 
-    if limit > 0:
-        records = records[:limit]
+# ============================================================
+# EPOCHAL PERIODIC ARRAY EXPANSION
+# ============================================================
 
-    if not records:
+def ngrams(text, n):
+    w = words(text)
+    return set(zip(*(w[i:] for i in range(n))))
 
-        raise ValueError(
-            "No usable training records"
-        )
 
-    special = [
-        BOS,
-        EOS,
-        UNK,
-        ANSWER
-    ]
+def no_overlap(a, b, n):
+    return not (ngrams(a, n) & ngrams(b, n))
 
-    vocabulary = set()
 
-    # ========================================================
-    # VOCABULARY
-    # ========================================================
+def split_records(records, fraction, seed):
+    # Split normalized prompts, and remove exact response duplicates
+    # from training if their answer appears in validation.
+    unique = {}
+    for p, a in records:
+        if words(p) and words(a):
+            unique[(tuple(words(p)), tuple(words(a)))] = (p, a)
+    rows = list(unique.values())
+    groups = sorted({tuple(words(p)) for p, _ in rows})
+    if len(groups) < 4:
+        raise ValueError("Need at least four distinct nonempty prompts.")
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    count = min(len(groups)-2, max(2, round(len(groups)*fraction)))
+    held = set(groups[:count])
+    val = [(p,a) for p,a in rows if tuple(words(p)) in held]
+    answers = {tuple(words(a)) for _,a in val}
+    train = [(p,a) for p,a in rows if tuple(words(p)) not in held
+             and tuple(words(a)) not in answers]
+    rng.shuffle(train)
+    rng.shuffle(val)
+    return train, val
 
-    for instruction, answer in tqdm(
-        records,
-        desc="Building vocabulary"
-    ):
 
-        vocabulary.update(
-            words(instruction)
-        )
+def schedule(total, epochs, initial, increment):
+    # Disjoint slices. No padding or cycling back to old rows.
+    if initial == 0:
+        if increment:
+            initial = increment
+        else:
+            initial = math.ceil(total / epochs)
+    increment = increment or initial
+    start = 0
+    for e in range(epochs):
+        end = min(total, start + (initial if e == 0 else increment))
+        if end <= start:
+            break
+        yield start, end
+        start = end
 
-        vocabulary.update(
-            words(answer)
-        )
 
-    vocab = special + sorted(
-        vocabulary - set(special)
-    )
-
-    ids = {
-        w: i
-        for i, w in enumerate(vocab)
-    }
-
-    model = CHILLM(
-        len(vocab),
-        width,
-        context
-    ).to(device)
-
+def make_branch(rows, args, device):
+    special = [BOS, EOS, UNK, ANSWER]
+    vocab = special + sorted({w for p,a in rows for w in words(p)+words(a)}
+                             - set(special))
+    model = CHILLM(len(vocab), args.width, args.context).to(device)
     model.vocab = vocab
-    model.ids = ids
+    model.ids = {w:i for i,w in enumerate(vocab)}
+    encoded = []
+    for p,a in rows:
+        seq = [model.ids[BOS], model.ids[ANSWER]] + model.encode(a) + [model.ids[EOS]]
+        encoded.append((model.encode(p), seq))
+        for i in range(2,len(seq)):
+            x,y,z = seq[i-2:i+1]
+            model.rules[(x,y)].add(z)
+            model.rules[(y,)].add(z)
+    return model, encoded
 
-    encoded_records = []
 
-    # ========================================================
-    # INSTRUCTION / RESPONSE TRAINING RECORDS
-    # ========================================================
-
-    for instruction, answer in tqdm(
-        records,
-        desc="Building inference rules"
-    ):
-
-        # Use the instruction directly from the dataset.
-
-        instruction_ids = model.encode(
-            instruction
-        )
-
-        answer_ids = model.encode(
-            answer
-        )
-
-        if not answer_ids:
-            continue
-
-        sequence = (
-            [ids[BOS], ids[ANSWER]]
-            + answer_ids
-            + [ids[EOS]]
-        )
-
-        encoded_records.append(
-            (instruction_ids, sequence)
-        )
-
-        # Retain metadata for older checkpoint
-        # compatibility, but do not use in generation.
-
-        first_token = answer_ids[0]
-
-        for token in set(instruction_ids):
-
-            model.starts[token][first_token] += 1
-
-            model.prompt_frequency[token] += 1
-
-        # Rules are derived exclusively from responses.
-
-        for i in range(2, len(sequence)):
-
-            a, b, c = sequence[i-2:i+1]
-
-            model.rules[(a, b)].add(c)
-
-            model.rules[(b,)].add(c)
-
-    if not encoded_records:
-
-        raise ValueError(
-            "No usable responses"
-        )
-
-    print("\nTraining configuration")
-
-    print("Records:", len(encoded_records))
-    print("Vocabulary:", len(vocab))
-    print("Inference rules:", len(model.rules))
-    print("Width:", width)
-    print("Context:", context)
-    print("Beta:", beta)
-    print("Lambda:", lam)
-
-    print(
-        "Parameters:",
-        sum(
-            p.numel()
-            for p in model.parameters()
-        )
-    )
-
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=0.001
-    )
-
-    candidate_cache = {}
-
-    # ========================================================
-    # CUDA TRAINING
-    # ========================================================
-
-    for epoch in range(epochs):
-
+def train_branch(model, rows, encoded, args, rng):
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    # Caches belong ONLY to this increment.
+    cache = {}
+    losses = []
+    mixed_steps = 0
+    zero_steps = 0
+    for repeat in range(args.passes):
+        order = list(range(len(rows)))
+        rng.shuffle(order)
         model.train()
-
-        random.shuffle(
-            encoded_records
-        )
-
-        progress = tqdm(
-            encoded_records,
-            desc=f"Epoch {epoch + 1}/{epochs}"
-        )
-
-        for instruction_ids, sequence in progress:
-
-            optimizer.zero_grad()
-
-            # Train the neural network to encode
-            # the dataset instruction.
-
-            hidden = model.prompt_state(
-                instruction_ids
-            )
-
-            response_input = torch.tensor(
-                [sequence[:-1]],
-                dtype=torch.long,
-                device=device
-            )
-
-            embedded = model.embedding(
-                response_input
-            )
-
-            states, _ = model.inference(
-                embedded,
-                hidden
-            )
-
-            losses = []
-            senses = []
-            freedoms = []
-
-            # Only response tokens contribute to loss.
-
-            for i in range(2, len(sequence)):
-
-                key = tuple(
-                    sequence[i-2:i]
-                )
-
-                if key not in candidate_cache:
-
-                    allowed = sorted(
-                        model.rules[key]
-                    )
-
-                    allowed_ids = torch.tensor(
-                        allowed,
-                        dtype=torch.long,
-                        device=device
-                    )
-
-                    lookup = {
-                        token: j
-                        for j, token in enumerate(allowed)
-                    }
-
-                    overlap = torch.tensor(
-                        [
-                            float(t in key)
-                            for t in allowed
-                        ],
-                        dtype=torch.float32,
-                        device=device
-                    )
-
-                    candidate_cache[key] = (
-                        allowed,
-                        allowed_ids,
-                        lookup,
-                        overlap
-                    )
-
-                (
-                    allowed,
-                    allowed_ids,
-                    lookup,
-                    overlap
-                ) = candidate_cache[key]
-
-                target_token = sequence[i]
-
-                state = states[0, i-1]
-
-                logits = F.linear(
-                    state,
-                    model.output.weight[allowed_ids],
-                    model.output.bias[allowed_ids]
-                )
-
-                logp = F.log_softmax(
-                    logits,
-                    dim=-1
-                )
-
-                p = logp.exp()
-
-                # Instruction-conditioned prediction.
-
-                prediction_loss = -logp[
-                    lookup[target_token]
-                ]
-
-                # Hypothetical inference freedom.
-
-                entropy = -(
-                    p * logp
-                ).sum()
-
-                phi = (
-                    entropy / math.log(len(allowed))
-                    if len(allowed) > 1
-                    else entropy * 0
-                )
-
-                # Original lexical sense proxy.
-
-                sense = (
-                    p * overlap
-                ).sum()
-
-                # Original CHI objective.
-
-                loss = (
-                    prediction_loss
-                    + lam * sense
-                    - beta * phi
-                )
-
-                losses.append(loss)
-
-                senses.append(
-                    sense.detach()
-                )
-
-                freedoms.append(
-                    phi.detach()
-                )
-
-            if not losses:
-                continue
-
-            total_loss = torch.stack(
-                losses
-            ).mean()
-
-            total_loss.backward()
-
+        progress = tqdm(order, desc=f"Branch pass {repeat+1}/{args.passes}")
+        for idx in progress:
+            p,a = rows[idx]
+            instruction,seq = encoded[idx]
+            x = torch.tensor([seq[:-1]], device=model.device)
+            embedded = model.embedding(x)
+            states,_ = model.inference(embedded, model.prompt_state(instruction))
+            negative = None
+            for _ in range(min(32, len(rows)*2)):
+                j = rng.randrange(len(rows))
+                if (encoded[j][0] != instruction and encoded[j][1] != seq
+                        and no_overlap(rows[j][0],a,args.overlap_n)):
+                    negative = j
+                    break
+            wrong_states = None
+            if negative is not None:
+                wrong_states,_ = model.inference(
+                    embedded, model.prompt_state(encoded[negative][0]))
+            preds, wrongs, senses, freedoms = [], [], [], []
+            for i in range(2,len(seq)):
+                key = tuple(seq[i-2:i])
+                if key not in cache:
+                    allowed = sorted(model.rules[key])
+                    # Singleton rules give no discriminative gradient.
+                    # Add a small set of alternate tokens for training only.
+                    alternatives = sorted(set(model.rules.get((key[-1],), ())) - set(allowed))
+                    if len(alternatives) > args.extra_candidates:
+                        alternatives = rng.sample(alternatives,args.extra_candidates)
+                    allowed = sorted(set(allowed) | set(alternatives))
+                    if len(allowed) < 2 and args.extra_candidates:
+                        pool = [t for t in range(len(model.vocab)) if t not in allowed
+                                and t not in (model.ids[BOS],model.ids[ANSWER],model.ids[UNK])]
+                        allowed += rng.sample(pool,min(args.extra_candidates,len(pool)))
+                    ids = torch.tensor(allowed,device=model.device)
+                    lookup = {t:k for k,t in enumerate(allowed)}
+                    overlap = torch.tensor([float(t in key) for t in allowed],
+                                           device=model.device)
+                    cache[key] = ids,lookup,overlap
+                ids,lookup,overlap = cache[key]
+                target = lookup[seq[i]]
+                w = model.output.weight[ids]
+                b = model.output.bias[ids]
+                logp = F.log_softmax(F.linear(states[0,i-1],w,b),dim=-1)
+                probs = logp.exp()
+                preds.append(-logp[target])
+                senses.append((probs*overlap).sum())
+                entropy = -(probs*logp).sum()
+                freedoms.append(entropy/math.log(len(ids)) if len(ids)>1 else entropy*0)
+                if wrong_states is not None:
+                    wrongs.append(-F.log_softmax(F.linear(wrong_states[0,i-1],w,b),dim=-1)[target])
+            pos = torch.stack(preds).mean()
+            zero = no_overlap(p,a,args.overlap_n)
+            zero_steps += int(zero)
+            emphasis = 1 + args.zero_weight * float(zero)
+            loss = emphasis*pos + args.lam*torch.stack(senses).mean() - args.beta*torch.stack(freedoms).mean()
+            if wrongs:
+                mixed_steps += 1
+                similarity = verbatim_subset(a, rows[negative][1])
+                mix = (1-similarity)*F.relu(args.margin+pos-torch.stack(wrongs).mean())
+                loss = loss + args.mix_weight*mix
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(),1.0)
             optimizer.step()
-
-            mean_sense = torch.stack(
-                senses
-            ).mean()
-
-            mean_freedom = torch.stack(
-                freedoms
-            ).mean()
-
-            progress.set_postfix(
-                loss=f"{total_loss.item():.4f}",
-                sense=f"{mean_sense.item():.4f}",
-                freedom=f"{mean_freedom.item():.4f}"
-            )
-
-    # ========================================================
-    # SAVE MODEL
-    # ========================================================
-
-    torch.save(
-        {
-            "weights": model.state_dict(),
-
-            "vocab": vocab,
-
-            "rules": {
-                k: sorted(v)
-                for k, v in model.rules.items()
-            },
-
-            "starts": {
-                k: dict(v)
-                for k, v in model.starts.items()
-            },
-
-            "prompt_frequency":
-                dict(model.prompt_frequency),
-
-            "width": width,
-
-            "context": context,
-
-            "architecture": "CHI-Instruct",
-
-            "generation": "direct_prompt"
-        },
-        model_path
-    )
-
-    print("\nSaved:", model_path)
+            losses.append(loss.item())
+            if len(losses)%20 == 0:
+                progress.set_postfix(loss=f"{statistics.mean(losses[-20:]):.4f}")
+    return statistics.mean(losses), mixed_steps/len(losses), zero_steps/len(losses)
 
 
-# ============================================================
-# BACKWARD-COMPATIBLE LOADER
-# ============================================================
-
-def load_model(path):
-
-    device = cuda_device()
-
-    data = torch.load(
-        path,
-        map_location=device,
-        weights_only=True
-    )
-
-    model = CHILLM(
-        len(data["vocab"]),
-        data["width"],
-        data.get("context", 32)
-    ).to(device)
-
-    model.load_state_dict(
-        data["weights"]
-    )
-
-    model.vocab = data["vocab"]
-
-    model.ids = {
-        w: i
-        for i, w in enumerate(model.vocab)
-    }
-
-    model.rules = defaultdict(
-        set,
-        {
-            k: set(v)
-            for k, v in data["rules"].items()
-        }
-    )
-
-    model.starts = defaultdict(
-        Counter,
-        {
-            k: Counter(v)
-            for k, v in data.get(
-                "starts", {}
-            ).items()
-        }
-    )
-
-    model.prompt_frequency = Counter(
-        data.get(
-            "prompt_frequency", {}
-        )
-    )
-
-    if ANSWER not in model.ids:
-
-        raise RuntimeError(
-            "Checkpoint lacks <answer>. "
-            "Retrain using CHI-Instruct."
-        )
-
-    if "starts" not in data:
-
-        print(
-            "WARNING: Legacy checkpoint."
-        )
-
-        print(
-            "Missing instruction metadata."
-        )
-
-        print(
-            "Retrain if the checkpoint was not "
-            "trained with instruction conditioning."
-        )
-
+@torch.no_grad()
+def make_bank(model, encoded, args, seed):
+    # Post-training numerical states from THIS branch only.
+    # Uniformly sample prompt records; keep up to bank_steps answer
+    # prefix states per sampled record, including BOS/ANSWER.
     model.eval()
-
-    print("\nLoaded:", path)
-
-    print(
-        "Vocabulary:",
-        len(model.vocab)
-    )
-
-    print(
-        "Inference rules:",
-        len(model.rules)
-    )
-
-    print(
-        "Generation mode: Direct user prompt"
-    )
-
-    return model
+    rng = random.Random(seed)
+    selected = rng.sample(range(len(encoded)),min(args.bank_records,len(encoded)))
+    states = []
+    for i in selected:
+        p,seq = encoded[i]
+        h = model.prompt_state(p)
+        states.append(h[0,0])
+        x = torch.tensor([seq[:-1]],device=model.device)
+        s,_ = model.inference(model.embedding(x),h)
+        slots = list(range(1,len(seq)-1))
+        for j in rng.sample(slots,min(len(slots),args.bank_steps)):
+            states.append(s[0,j])
+    return F.normalize(torch.stack(states).float(),dim=-1)
 
 
-# ============================================================
-# COMMAND LINE INTERFACE
-# ============================================================
+class PAE:
+    def __init__(self, branches, threshold=.9999, unrestricted=False):
+        self.branches = branches
+        self.threshold = threshold
+        self.unrestricted = unrestricted
+
+    @torch.no_grad()
+    def generate(self,prompt,length=128,temperature=.2,freedom=0,greedy=True):
+        # All arrays participate. Their probabilities are mixed on the
+        # common word space, but their own GRU, vocabulary and rules stay distinct.
+        active = []
+        tokens = words(prompt)
+        for model,bank in self.branches:
+            model.eval()
+            p = model.encode(prompt)
+            known = sum(w in model.ids and w not in (UNK,BOS,EOS,ANSWER)
+                        for w in tokens)/max(1,len(tokens))
+            h = model.prompt_state(p)
+            x = torch.tensor([[model.ids[BOS],model.ids[ANSWER]]],device=model.device)
+            s,h_next = model.inference(model.embedding(x),h)
+            # Compare input and pre-decision response states with the branch bank.
+            active.append(dict(model=model,bank=bank,weight=.05+known,
+                               history=[model.ids[BOS],model.ids[ANSWER]],
+                               state=s[0,-1],hidden=h_next,query=h[0,0]))
+        maximum = -1.0
+        output = []
+        contribution = [0.0]*len(active)
+        for step in range(length):
+            mixture = defaultdict(float)
+            total_weight = 0.0
+            for k,branch in enumerate(active):
+                if branch is None:
+                    continue
+                model = branch['model']
+                bank = branch['bank']
+                state = branch['state']
+                # Compare only pre-decision states, never target-fed states.
+                q = torch.stack([branch['query'],state]) if step==0 else state[None,:]
+                sim = (F.normalize(q.float(),dim=-1) @ bank.T).max().item()
+                maximum = max(maximum,sim)
+                if self.unrestricted:
+                    allowed = [i for i in range(len(model.vocab))
+                               if i not in (model.ids[BOS],model.ids[ANSWER],model.ids[UNK])]
+                else:
+                    allowed = [i for i in model.admissible(branch['history'])
+                               if i not in (model.ids[BOS],model.ids[ANSWER],model.ids[UNK])]
+                if not allowed:
+                    continue
+                ids = torch.tensor(allowed,device=model.device)
+                logits = F.linear(state,model.output.weight[ids],model.output.bias[ids])
+                p = F.softmax(logits/max(temperature,1e-6),dim=-1)
+                p = (1-freedom)*p+freedom/len(allowed)
+                weight = branch['weight']
+                total_weight += weight
+                contribution[k] += weight
+                for i,prob in zip(allowed,p.tolist()):
+                    mixture[model.vocab[i]] += prob*weight
+            if not mixture:
+                break
+            options = sorted(mixture)
+            probs = [mixture[w]/total_weight for w in options]
+            if greedy:
+                word = options[max(range(len(options)),key=lambda i:probs[i])]
+            else:
+                word = random.choices(options,weights=probs,k=1)[0]
+            if word == EOS:
+                break
+            output.append(word)
+            # A branch unable to encode this emitted word cannot provide a
+            # faithful representation of the subsequent prefix.
+            for k,branch in enumerate(active):
+                if branch is None:
+                    continue
+                model = branch['model']
+                if word not in model.ids:
+                    active[k] = None
+                    continue
+                token = model.ids[word]
+                branch['history'].append(token)
+                x = torch.tensor([[token]],device=model.device)
+                s,h = model.inference(model.embedding(x),branch['hidden'])
+                branch['state'],branch['hidden'] = s[0,-1],h
+        return dict(text=" ".join(output),max_state_cosine=min(1.0,maximum),
+                    novel_midstates=maximum<self.threshold,
+                    branch_contribution=contribution)
+
+
+def fixed_benchmark(records,args):
+    # Choose fixed swapped prompts and answer foils BEFORE any training.
+    # Both prompt/reference pairs must satisfy the lexical condition.
+    rng = random.Random(args.seed+101)
+    items = []
+    order = list(records)
+    rng.shuffle(order)
+    for p,a in order:
+        if not no_overlap(p,a,args.overlap_n):
+            continue
+        pool = [(q,b) for q,b in records if words(q)!=words(p)
+                and words(b)!=words(a) and no_overlap(q,a,args.overlap_n)]
+        if not pool:
+            continue
+        selected = rng.sample(pool,min(args.negatives,len(pool)))
+        # Unique reference texts, including the true answer exactly once.
+        foils = list(dict.fromkeys(b for _,b in selected))
+        items.append((p,a,selected[0][0],foils))
+        if len(items)>=args.eval_limit:
+            break
+    return items
+
+
+def aggregate(results):
+    count = len(results)
+    def mean(key):
+        return statistics.mean(x[key] for x in results) if count else None
+    correct = mean('correct_hit')
+    mixed = mean('mixed_hit')
+    return dict(samples=count,propensity=correct,mixed_propensity=mixed,
+                delta_propensity=correct-mixed if count else None,
+                rank_accuracy=mean('rank_win'),mean_verbatim=mean('verbatim'),
+                mixing_gap=mean('gap'),mean_max_state_cosine=mean('max_cosine'),
+                chance_rank_baseline=mean('chance'))
+
+
+def evaluate(pae,benchmark,args):
+    results = []
+    for p,a,q,foils in tqdm(benchmark,desc="Fixed non-verbatim benchmark"):
+        g = pae.generate(p,args.length,args.temperature,0)
+        m = pae.generate(q,args.length,args.temperature,0)
+        def score(text):
+            v = verbatim_subset(text,a)
+            wrong = max(verbatim_subset(text,b) for b in foils)
+            return v, v-wrong
+        v,gap = score(g['text'])
+        mv,mgap = score(m['text'])
+        results.append(dict(correct_hit=float(v>=args.score_threshold and gap>0),
+                            mixed_hit=float(mv>=args.score_threshold and mgap>0),
+                            rank_win=float(gap>0),verbatim=v,gap=gap,
+                            max_cosine=max(g['max_state_cosine'],m['max_state_cosine']),
+                            chance=1/(1+len(foils)),
+                            novel=g['novel_midstates'] and m['novel_midstates']))
+    novel = [r for r in results if r['novel']]
+    return dict(input_only=aggregate(results),joint_novel=aggregate(novel),
+                novelty_coverage=len(novel)/len(results) if results else None)
+
+
+def pack_branch(model,bank,size,loss):
+    return dict(weights={k:v.detach().cpu() for k,v in model.state_dict().items()},
+                vocab=model.vocab,width=model.width,context=model.context,
+                rules={k:sorted(v) for k,v in model.rules.items()},
+                bank=bank.detach().cpu(),records=size,loss=loss)
+
+
+def unpack_branch(data,device):
+    model = CHILLM(len(data['vocab']),data['width'],data['context']).to(device)
+    model.load_state_dict(data['weights'])
+    model.vocab = data['vocab']
+    model.ids = {w:i for i,w in enumerate(model.vocab)}
+    model.rules = defaultdict(set,{k:set(v) for k,v in data['rules'].items()})
+    model.eval()
+    return model,data['bank'].to(device)
+
+
+def save_checkpoint(path,data):
+    path = Path(path)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp = path.with_name(path.name+'.tmp')
+    torch.save(data,tmp)
+    os.replace(tmp,path)
+
+
+def flatten(metrics):
+    return {f'{group}_{k}':v for group in ('input_only','joint_novel')
+            for k,v in metrics[group].items()} | {'novelty_coverage':metrics['novelty_coverage']}
+
 
 def main():
-
-    parser = argparse.ArgumentParser(
-        description="CUDA CHI-Instruct"
-    )
-
-    parser.add_argument(
-        "--train"
-    )
-
-    parser.add_argument(
-        "--model",
-        default="chi_instruct.pt"
-    )
-
-    parser.add_argument(
-        "--prompt"
-    )
-
-    parser.add_argument(
-        "--epochs",
-        type=int,
-        default=3
-    )
-
-    parser.add_argument(
-        "--width",
-        type=int,
-        default=64
-    )
-
-    parser.add_argument(
-        "--context",
-        type=int,
-        default=32
-    )
-
-    parser.add_argument(
-        "--length",
-        type=int,
-        default=128
-    )
-
-    parser.add_argument(
-        "--freedom",
-        type=float,
-        default=0.1
-    )
-
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=1.0
-    )
-
-    parser.add_argument(
-        "--beta",
-        type=float,
-        default=0.5
-    )
-
-    parser.add_argument(
-        "--lam",
-        type=float,
-        default=0.2
-    )
-
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=0
-    )
-
-    args = parser.parse_args()
-
+    ap = argparse.ArgumentParser(description="CHI-Instruct: epochal PAE and measured non-verbatim propensity")
+    ap.add_argument('--train')
+    ap.add_argument('--test')
+    ap.add_argument('--prompt')
+    ap.add_argument('--model',default='chi_epochal_pae.pt')
+    ap.add_argument('--csv',default='chi_epochal_pae_metrics.csv')
+    ap.add_argument('--epochs',type=int,default=10)
+    ap.add_argument('--initial',type=int,default=0,help='First increment; 0 chooses automatically')
+    ap.add_argument('--increment',type=int,default=0,help='New records per subsequent epoch')
+    ap.add_argument('--passes',type=int,default=1,help='Training passes within each new branch')
+    ap.add_argument('--width',type=int,default=64)
+    ap.add_argument('--context',type=int,default=32)
+    ap.add_argument('--limit',type=int,default=0)
+    ap.add_argument('--lr',type=float,default=.001)
+    ap.add_argument('--beta',type=float,default=.5)
+    ap.add_argument('--lam',type=float,default=.2)
+    ap.add_argument('--mix-weight',type=float,default=2)
+    ap.add_argument('--margin',type=float,default=.3)
+    ap.add_argument('--zero-weight',type=float,default=1)
+    ap.add_argument('--extra-candidates',type=int,default=8)
+    ap.add_argument('--validation',type=float,default=.1)
+    ap.add_argument('--overlap-n',type=int,default=1,help='1 = no shared words; 2 = no shared bigrams')
+    ap.add_argument('--score-threshold',type=float,default=.2)
+    ap.add_argument('--state-threshold',type=float,default=.9999)
+    ap.add_argument('--bank-records',type=int,default=128)
+    ap.add_argument('--bank-steps',type=int,default=8)
+    ap.add_argument('--eval-limit',type=int,default=128)
+    ap.add_argument('--negatives',type=int,default=4)
+    ap.add_argument('--length',type=int,default=128)
+    ap.add_argument('--temperature',type=float,default=.2)
+    ap.add_argument('--freedom',type=float,default=0)
+    ap.add_argument('--unrestricted',action='store_true',help='Allow full vocabulary at generation instead of CHI rules')
+    ap.add_argument('--sample',action='store_true',help='Sample for interactive generation; evaluation stays greedy')
+    ap.add_argument('--seed',type=int,default=42)
+    ap.add_argument('--device',choices=['auto','cuda','cpu'],default='auto')
+    args = ap.parse_args()
+    for k in ('epochs','passes','width','context','overlap_n','bank_records','bank_steps','eval_limit','negatives','length'):
+        if getattr(args,k)<1:
+            ap.error(k+' must be positive')
+    if min(args.initial,args.increment,args.extra_candidates,args.limit)<0:
+        ap.error('record and candidate counts cannot be negative')
+    if not 0<args.validation<1 or not 0<args.score_threshold<=1 or not 0<args.state_threshold<=1:
+        ap.error('invalid validation or score/state threshold')
+    if args.temperature<=0 or not 0<=args.freedom<=1 or min(args.lr,args.zero_weight,args.mix_weight,args.margin)<0 or args.lr==0:
+        ap.error('invalid optimizer or sampling settings')
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device = cuda_device() if args.device=='cuda' or (args.device=='auto' and torch.cuda.is_available()) else torch.device('cpu')
+    print("Device:",device)
     if args.train:
-
-        pretrain(
-            args.train,
-            args.model,
-            args.epochs,
-            args.width,
-            args.beta,
-            args.lam,
-            args.context,
-            args.limit
-        )
-
+        rows = list(load_records(args.train))
+        if args.limit:
+            rows = rows[:args.limit]
+        train,val = split_records(rows,args.validation,args.seed)
+        benchmark = fixed_benchmark(val,args)
+        if not benchmark:
+            raise ValueError("No eligible validation pairs. Increase dataset/validation or use --overlap-n 2.")
+        slices = list(schedule(len(train),args.epochs,args.initial,args.increment))
+        if not slices:
+            raise ValueError("No training records after leakage-safe split")
+        print(f"Train pool={len(train)} | held-out={len(val)} | fixed benchmark={len(benchmark)}")
+        branches,packed,history = [],[],[]
+        best = -float('inf')
+        csv_path = Path(args.csv)
+        csv_path.parent.mkdir(parents=True,exist_ok=True)
+        with csv_path.open('w',newline='',encoding='utf-8') as f:
+            writer = None
+            for epoch,(start,end) in enumerate(slices,1):
+                shard = train[start:end]
+                print(f"Epoch {epoch}: new={len(shard)} cumulative={end} PAE branches={epoch}")
+                # Independent initialization; no weight cloning or retraining older arrays.
+                torch.manual_seed(args.seed+epoch)
+                model,encoded = make_branch(shard,args,device)
+                loss,mix_coverage,zero_coverage = train_branch(model,shard,encoded,args,random.Random(args.seed+epoch))
+                bank = make_bank(model,encoded,args,args.seed+epoch)
+                branches.append((model,bank))
+                packed.append(pack_branch(model,bank,len(shard),loss))
+                pae = PAE(branches,args.state_threshold,args.unrestricted)
+                metrics = evaluate(pae,benchmark,args)
+                fresh_metrics = metrics if epoch==1 else evaluate(
+                    PAE([(model,bank)],args.state_threshold,args.unrestricted),benchmark,args)
+                row = dict(epoch=epoch,new_records=len(shard),cumulative_records=end,
+                           pae_arrays=len(branches),train_loss=loss,
+                           train_mixing_coverage=mix_coverage,
+                           train_zero_overlap_coverage=zero_coverage,**flatten(metrics))
+                row.update({'new_branch_'+k:v for k,v in flatten(fresh_metrics).items()})
+                history.append(row)
+                if writer is None:
+                    writer = csv.DictWriter(f,fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                f.flush()
+                print(json.dumps(row,indent=2))
+                checkpoint = dict(architecture='CHI-Epochal-PAE',branches=packed,
+                                  epoch=epoch,history=history,settings=vars(args))
+                save_checkpoint(args.model,checkpoint)
+                gap = metrics['joint_novel']['delta_propensity']
+                # Always preserve the latest cumulative ensemble. A separate
+                # best checkpoint is optional evidence of validation performance.
+                if gap is not None and gap>best:
+                    best = gap
+                    path = Path(args.model)
+                    save_checkpoint(path.with_name(path.stem+'.best'+path.suffix),checkpoint)
+        print(f"Finished: {len(branches)} arrays, {slices[-1][1]} unique training records.")
+        if slices[-1][1]<len(train):
+            print(f"Unused training records: {len(train)-slices[-1][1]}; increase --epochs/--increment.")
+        print("Latest ensemble:",args.model,"Metrics:",args.csv)
         return
-
-    model = load_model(
-        args.model
-    )
-
+    data = torch.load(args.model,map_location='cpu',weights_only=True)
+    if data.get('architecture')!='CHI-Epochal-PAE':
+        raise ValueError("Retrain to create an epochal PAE checkpoint.")
+    # Keep the experiment's definition fixed unless explicitly overridden.
+    import sys
+    for k in ('overlap_n','score_threshold','state_threshold','unrestricted','seed','eval_limit','negatives','length','temperature'):
+        flag = '--'+k.replace('_','-')
+        if not any(s==flag or s.startswith(flag+'=') for s in sys.argv[1:]):
+            setattr(args,k,data['settings'].get(k,getattr(args,k)))
+    branches = [unpack_branch(b,device) for b in data['branches']]
+    pae = PAE(branches,args.state_threshold,args.unrestricted)
+    if args.test:
+        benchmark = fixed_benchmark(list(load_records(args.test)),args)
+        if not benchmark:
+            raise ValueError("No eligible benchmark pairs.")
+        print(json.dumps(evaluate(pae,benchmark,args),indent=2))
+        return
     def respond(prompt):
-
-        result = model.generate(
-            prompt,
-            args.length,
-            args.temperature,
-            args.freedom
-        )
-
-        print(
-            "\nAssistant:",
-            result["text"]
-        )
-
-        print(
-            "Inference freedom:",
-            f'{result["inference_freedom"]:.6f}'
-        )
-
-        print(
-            "Sense proxy:",
-            f'{result["sense_proxy"]:.6f}'
-        )
-
-    if args.prompt:
-
+        result = pae.generate(prompt,args.length,args.temperature,args.freedom,not args.sample)
+        print("Assistant:",result['text'])
+        print("Max hidden-state cosine:",result['max_state_cosine'])
+        print("Novel relative to state banks:",result['novel_midstates'])
+    if args.prompt is not None:
         respond(args.prompt)
-
     else:
-
-        print("\nCHI-Instruct ready.")
-        print("Direct prompt generation.")
-        print("Type exit to quit.")
-
         while True:
-
-            prompt = input(
-                "\nYou: "
-            ).strip()
-
-            if prompt.lower() in (
-                "exit",
-                "quit"
-            ):
+            try:
+                p = input("You: ").strip()
+            except (EOFError,KeyboardInterrupt):
                 break
+            if p.lower() in ('exit','quit'):
+                break
+            if p:
+                respond(p)
 
-            if prompt:
-                respond(prompt)
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
