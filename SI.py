@@ -23,8 +23,8 @@ from tqdm import tqdm
 class Neuroscience:
 
     resting_mv: float = -70.0
-    threshold_mv: float = -50.0
-    reset_mv: float = -65.0
+    threshold_mv: float = -52.0
+    reset_mv: float = -59.0
 
     capacitance_pf: float = 500.0
     leak_ns: float = 25.0
@@ -154,7 +154,6 @@ class NeuralAssociationAStar:
     def __init__(self):
 
         self.bio = Neuroscience()
-        self._bio_signature = None
 
         self.word_sets = []
         self.positions = []
@@ -379,7 +378,7 @@ class NeuralAssociationAStar:
         p = self.bio
 
         similarity = max(
-            0.0, math.cos(math.radians(angle))
+            0.0, 1.0 - angle / 180.0
         )
 
         # Synthetic spatial separation.
@@ -555,64 +554,10 @@ class NeuralAssociationAStar:
         ) // 2
 
         print(f"Associative crosslinks: {edges:,}")
-        self._bio_signature = tuple(vars(self.bio).items())
 
     # ========================================================
     # PROMPT TO WORD SET
     # ========================================================
-
-    def refresh_neuroscience(self):
-        signature = tuple(vars(self.bio).items())
-        if signature == self._bio_signature:
-            return
-        self.simulate.cache_clear()
-        for a, row in self.graph.items():
-            for b in row:
-                if a < b:
-                    edge = self.neural_weight(a, b, row[b]["angle"])
-                    self.graph[a][b] = self.graph[b][a] = edge
-        self._bio_signature = signature
-
-    def generate(self, prompt, length=128, temperature=20.0,
-                 target=None, seed=None):
-        if temperature <= 0 or length <= 0:
-            raise ValueError("Temperature and length must be positive")
-        self.refresh_neuroscience()
-        current, _ = self.identify(prompt)
-        rng = np.random.default_rng(seed)
-        path = [current]
-        visited = {current}
-        self.last_trace = []
-        goal = self.identify(target)[0] if target else None
-        while len(words(self.reconstruct(path))) < length:
-            if current == goal:
-                break
-            candidates = []
-            for node, edge in self.graph[current].items():
-                if node in visited:
-                    continue
-                remaining = 0.0
-                if goal is not None:
-                    # A* cost-to-go on the same neural graph.
-                    _, remaining, _ = self.search(node, goal, blocked=visited)
-                    if not math.isfinite(remaining):
-                        continue
-                candidates.append((node, edge, remaining))
-            if not candidates:
-                break
-            logits = np.array([-(edge["cost"] + remaining) / temperature
-                               for _, edge, remaining in candidates])
-            probs = np.exp(logits - logits.max())
-            probs /= probs.sum()
-            i = int(rng.choice(len(candidates), p=probs))
-            node, edge, remaining = candidates[i]
-            self.last_trace.append(dict(edge, source=current, target=node,
-                                        probability=float(probs[i]),
-                                        remaining_cost=remaining))
-            current = node
-            visited.add(node)
-            path.append(node)
-        return " ".join(words(self.reconstruct(path))[:length])
 
     def identify(self, prompt):
 
@@ -648,10 +593,7 @@ class NeuralAssociationAStar:
     # A* ASSOCIATIVE TRAVERSAL
     # ========================================================
 
-    def search(self, start, target, blocked=None):
-
-        self.refresh_neuroscience()
-        blocked = blocked or set()
+    def search(self, start, target):
 
         serial = count()
 
@@ -698,9 +640,6 @@ class NeuralAssociationAStar:
             for neighbour, edge in (
                 self.graph[current].items()
             ):
-
-                if neighbour in blocked:
-                    continue
 
                 tentative = g + edge["cost"]
 
@@ -751,7 +690,6 @@ class NeuralAssociationAStar:
                 "Temperature must be positive"
             )
 
-        self.refresh_neuroscience()
         edges = self.graph[node]
 
         if not edges:
@@ -820,6 +758,14 @@ class NeuralAssociationAStar:
             destination
         )
 
+        print("\nSTART WORD SET")
+        print(self.word_sets[start])
+        print(f"Similarity: {start_score:.6f}")
+
+        print("\nTARGET WORD SET")
+        print(self.word_sets[target])
+        print(f"Similarity: {target_score:.6f}")
+
         path, cost, expanded = self.search(
             start, target
         )
@@ -833,10 +779,114 @@ class NeuralAssociationAStar:
         total_delay = 0.0
         log_efficacy = 0.0
 
+        print("\nNEURAL ASSOCIATIVE PATH")
 
-        print("\nCONTEXT")
+        for step, node in enumerate(path):
+
+            print(
+                f"\n[{step:03d}] "
+                f"{self.word_sets[node]}"
+            )
+
+            if step == 0:
+                continue
+
+            previous = path[step - 1]
+
+            edge = self.graph[previous][node]
+
+            total_angle += edge["angle"]
+            total_delay += edge["delay"]
+
+            log_efficacy += math.log(
+                edge["efficacy"]
+            )
+
+            print(
+                f"  Association : "
+                f"{edge['angle']:.4f} degrees"
+            )
+
+            print(
+                f"  Activation  : "
+                f"{edge['activation']:.6f}"
+            )
+
+            print(
+                f"  Voltage     : "
+                f"{edge['voltage']:.4f} mV"
+            )
+
+            print(
+                f"  Firing rate : "
+                f"{edge['firing_hz']:.2f} Hz"
+            )
+
+            print(
+                f"  NMDA        : "
+                f"{edge['nmda']:.6f}"
+            )
+
+            print(
+                f"  AMPA        : "
+                f"{edge['ampa']:.6f}"
+            )
+
+            print(
+                f"  Efficacy    : "
+                f"{edge['efficacy']:.8f}"
+            )
+
+            print(
+                f"  Neural cost : "
+                f"{edge['cost']:.4f}"
+            )
+
+        print("\nRECONSTRUCTED CONTEXT")
         print(self.reconstruct(path))
 
+        print("\nSUMMARY")
+
+        print(
+            f"Direct angle : "
+            f"{self.association(start, target):.4f}"
+        )
+
+        print(
+            f"Total angle  : {total_angle:.4f}"
+        )
+
+        print(
+            f"Neural cost  : {cost:.4f}"
+        )
+
+        print(
+            f"Delay        : {total_delay:.4f} ms"
+        )
+
+        print(
+            f"Path efficacy: "
+            f"{math.exp(log_efficacy):.8e}"
+        )
+
+        print(
+            f"Expanded     : {expanded}"
+        )
+
+        print(
+            f"Transitions  : {len(path) - 1}"
+        )
+
+        print("\nNEXT ASSOCIATIVE PROBABILITIES")
+
+        for node, probability in (
+            self.probabilities(target)[:5]
+        ):
+
+            print(
+                f"{probability:.6f} | "
+                f"{self.word_sets[node]}"
+            )
 
 
 # ============================================================
@@ -848,20 +898,19 @@ def main():
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
-        "--dataset",
-        required=True
+        "--dataset", default="alpaca_gpt4_data.json"
     )
 
     parser.add_argument(
         "--width",
         type=int,
-        default=32
+        default=16
     )
 
     parser.add_argument(
         "--stride",
         type=int,
-        default=16
+        default=8
     )
 
     parser.add_argument(
@@ -873,21 +922,17 @@ def main():
     parser.add_argument(
         "--neighbours",
         type=int,
-        default=16
+        default=8
     )
 
     parser.add_argument(
         "--threshold",
         type=float,
-        default=95.0
+        default=85.0
     )
 
     parser.add_argument("--prompt")
     parser.add_argument("--target")
-    parser.add_argument("--temperature", type=float, default=20.0)
-    parser.add_argument("--length", type=int, default=128)
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--trace", action="store_true")
 
     args = parser.parse_args()
 
@@ -915,16 +960,13 @@ def main():
         threshold=args.threshold
     )
 
-    def respond(prompt):
-        print(model.generate(prompt, length=args.length,
-                             temperature=args.temperature,
-                             target=args.target, seed=args.seed))
-        if args.trace:
-            for edge in model.last_trace:
-                print(edge)
+    if args.prompt and args.target:
 
-    if args.prompt:
-        respond(args.prompt)
+        model.report(
+            args.prompt,
+            args.target
+        )
+
         return
 
     print("\nNEURAL DEGREE ASSOCIATION A*")
@@ -934,7 +976,7 @@ def main():
         try:
 
             prompt = input(
-                "\nPrompt: "
+                "\nInput association: "
             ).strip()
 
             if prompt.lower() in (
@@ -942,8 +984,11 @@ def main():
             ):
                 break
 
+            target = input(
+                "Target association: "
+            ).strip()
 
-            respond(prompt)
+            model.report(prompt, target)
 
         except ValueError as error:
 
