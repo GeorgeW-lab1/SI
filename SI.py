@@ -816,7 +816,7 @@ def main():
     )
 
     parser.add_argument("--prompt")
-    parser.add_argument("--target")
+    parser.add_argument("--instruction")
 
     args = parser.parse_args()
 
@@ -859,18 +859,18 @@ def main():
 
         try:
 
+            target = input(
+                "Instruction: "
+            ).strip()
+           
             prompt = input(
-                "\nInput association: "
+                "\nPrompt: "
             ).strip()
 
             if prompt.lower() in (
                 "exit", "quit"
             ):
                 break
-
-            target = input(
-                "Target association: "
-            ).strip()
 
             model.report(prompt, target)
 
