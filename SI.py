@@ -758,14 +758,6 @@ class NeuralAssociationAStar:
             destination
         )
 
-        print("\nSTART WORD SET")
-        print(self.word_sets[start])
-        print(f"Similarity: {start_score:.6f}")
-
-        print("\nTARGET WORD SET")
-        print(self.word_sets[target])
-        print(f"Similarity: {target_score:.6f}")
-
         path, cost, expanded = self.search(
             start, target
         )
@@ -775,118 +767,9 @@ class NeuralAssociationAStar:
             print("\nNo associative path found.")
             return
 
-        total_angle = 0.0
-        total_delay = 0.0
-        log_efficacy = 0.0
-
-        print("\nNEURAL ASSOCIATIVE PATH")
-
-        for step, node in enumerate(path):
-
-            print(
-                f"\n[{step:03d}] "
-                f"{self.word_sets[node]}"
-            )
-
-            if step == 0:
-                continue
-
-            previous = path[step - 1]
-
-            edge = self.graph[previous][node]
-
-            total_angle += edge["angle"]
-            total_delay += edge["delay"]
-
-            log_efficacy += math.log(
-                edge["efficacy"]
-            )
-
-            print(
-                f"  Association : "
-                f"{edge['angle']:.4f} degrees"
-            )
-
-            print(
-                f"  Activation  : "
-                f"{edge['activation']:.6f}"
-            )
-
-            print(
-                f"  Voltage     : "
-                f"{edge['voltage']:.4f} mV"
-            )
-
-            print(
-                f"  Firing rate : "
-                f"{edge['firing_hz']:.2f} Hz"
-            )
-
-            print(
-                f"  NMDA        : "
-                f"{edge['nmda']:.6f}"
-            )
-
-            print(
-                f"  AMPA        : "
-                f"{edge['ampa']:.6f}"
-            )
-
-            print(
-                f"  Efficacy    : "
-                f"{edge['efficacy']:.8f}"
-            )
-
-            print(
-                f"  Neural cost : "
-                f"{edge['cost']:.4f}"
-            )
-
-        print("\nRECONSTRUCTED CONTEXT")
+        print("\nCONTEXT")
         print(self.reconstruct(path))
 
-        print("\nSUMMARY")
-
-        print(
-            f"Direct angle : "
-            f"{self.association(start, target):.4f}"
-        )
-
-        print(
-            f"Total angle  : {total_angle:.4f}"
-        )
-
-        print(
-            f"Neural cost  : {cost:.4f}"
-        )
-
-        print(
-            f"Delay        : {total_delay:.4f} ms"
-        )
-
-        print(
-            f"Path efficacy: "
-            f"{math.exp(log_efficacy):.8e}"
-        )
-
-        print(
-            f"Expanded     : {expanded}"
-        )
-
-        print(
-            f"Transitions  : {len(path) - 1}"
-        )
-
-        print("\nNEXT ASSOCIATIVE PROBABILITIES")
-
-        for node, probability in (
-            self.probabilities(target)[:5]
-        ):
-
-            print(
-                f"{probability:.6f} | "
-                f"{self.word_sets[node]}"
-            )
 
 
 # ============================================================
