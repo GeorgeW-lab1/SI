@@ -13,7 +13,6 @@ import torch.nn.functional as F
 
 from tqdm import tqdm
 
-KB_LEN = 99 # use -1 for unlimited
 
 BOS = "<bos>"
 EOS = "<eos>"
@@ -22,7 +21,7 @@ ANSWER = "<answer>"
 
 
 # ============================================================
-# DATASET LOADER
+# DATASET
 # ============================================================
 
 def words(text):
@@ -58,7 +57,7 @@ def load_records(path):
             encoding="utf-8-sig"
         ).splitlines()
 
-    for row in data[:KB_LEN]:
+    for row in data:
 
         if isinstance(row, str):
 
@@ -70,7 +69,7 @@ def load_records(path):
         if not isinstance(row, dict):
             continue
 
-        prompt = (
+        instruction = (
             row.get("instruction")
             or row.get("prompt")
             or row.get("question")
@@ -88,14 +87,17 @@ def load_records(path):
             or ""
         )
 
-        prompt = f"{prompt} {extra}".strip()
+        instruction = (
+            f"{instruction} {extra}".strip()
+        )
 
         if isinstance(answer, str) and answer.strip():
-            yield prompt, answer.strip()
+
+            yield instruction, answer.strip()
 
 
 # ============================================================
-# CUDA DEVICE
+# CUDA
 # ============================================================
 
 def cuda_device():
@@ -130,7 +132,182 @@ def cuda_device():
 
 
 # ============================================================
-# CHI INSTRUCT LANGUAGE MODEL
+# EPISTEMOLOGICAL PROTECTION
+#
+# X = Independent inference
+# Y = Alternative inference
+# Z = External interpreter
+#
+# No explicit interpreter has majority authority.
+# ============================================================
+
+class EpistemicProtection(nn.Module):
+
+    def __init__(
+        self,
+        authority=0.35,
+        sensitivity=4.0,
+        transpose_weight=0.15,
+        epsilon=1e-12
+    ):
+
+        super().__init__()
+
+        self.authority = min(
+            0.49,
+            max(0.0, authority)
+        )
+
+        self.sensitivity = max(
+            0.0, sensitivity
+        )
+
+        self.transpose_weight = max(
+            0.0, transpose_weight
+        )
+
+        self.epsilon = epsilon
+
+    def normalize(self, p):
+
+        p = p.float().clamp_min(0)
+
+        return p / p.sum().clamp_min(
+            self.epsilon
+        )
+
+    def entropy(self, p):
+
+        return -(
+            p * p.clamp_min(
+                self.epsilon
+            ).log()
+        ).sum()
+
+    def divergence(self, p, q):
+
+        p = self.normalize(p)
+        q = self.normalize(q)
+
+        m = 0.5 * (p + q)
+
+        lp = p.clamp_min(self.epsilon).log()
+        lq = q.clamp_min(self.epsilon).log()
+        lm = m.clamp_min(self.epsilon).log()
+
+        return (
+            0.5 * (
+                (p * (lp - lm)).sum()
+                + (q * (lq - lm)).sum()
+            )
+        ).clamp_min(0)
+
+    def forward(
+        self,
+        independent,
+        interpreter=None,
+        transpose=None
+    ):
+
+        x = self.normalize(independent)
+
+        zero = x.new_tensor(0.0)
+
+        dependency = zero
+        authority = zero
+        transpose_error = zero
+
+        if interpreter is None:
+
+            protected = x
+
+        else:
+
+            z = self.normalize(interpreter)
+
+            # Counterfactual disagreement.
+
+            dependency = self.divergence(
+                x, z
+            )
+
+            # Limit interpreter authority.
+
+            authority = (
+                self.authority
+                * torch.exp(
+                    -self.sensitivity
+                    * dependency
+                )
+            )
+
+            # Transposed association consistency.
+
+            if transpose is not None:
+
+                reverse = self.normalize(
+                    transpose
+                )
+
+                transpose_error = (
+                    self.divergence(
+                        z, reverse
+                    )
+                )
+
+                authority = (
+                    authority
+                    * torch.exp(
+                        -self.transpose_weight
+                        * transpose_error
+                    )
+                )
+
+            authority = authority.clamp(
+                0.0, 0.49
+            )
+
+            # Protected mixture.
+
+            protected = (
+                (1.0 - authority) * x
+                + authority * z
+            )
+
+        protected = self.normalize(
+            protected
+        )
+
+        # Actual change caused by the interpreter.
+
+        counterfactual = self.divergence(
+            x, protected
+        )
+
+        # Difference between independent and
+        # protected winning candidates.
+
+        decision_changed = (
+            x.argmax() != protected.argmax()
+        ).float()
+
+        uncertainty = self.entropy(
+            protected
+        )
+
+        return protected, {
+            "dependency": dependency,
+            "authority": authority,
+            "independence": 1.0 - authority,
+            "transpose_error": transpose_error,
+            "counterfactual": counterfactual,
+            "decision_changed": decision_changed,
+            "uncertainty": uncertainty
+        }
+
+
+# ============================================================
+# CHI-INSTRUCT PROTECTED MODEL
 # ============================================================
 
 class CHILLM(nn.Module):
@@ -139,7 +316,10 @@ class CHILLM(nn.Module):
         self,
         vocab_size,
         width=64,
-        context=32
+        context=32,
+        authority=0.35,
+        sensitivity=4.0,
+        transpose_weight=0.15
     ):
 
         super().__init__()
@@ -163,7 +343,26 @@ class CHILLM(nn.Module):
             vocab_size
         )
 
+        self.protection = EpistemicProtection(
+            authority,
+            sensitivity,
+            transpose_weight
+        )
+
+        # Forward association rules.
+
         self.rules = defaultdict(set)
+
+        self.rule_counts = defaultdict(Counter)
+
+        # Reverse association rules.
+
+        self.reverse_rules = defaultdict(Counter)
+
+        self.reverse_totals = Counter()
+
+        # Compatibility metadata.
+        # Never used for instruction retrieval.
 
         self.starts = defaultdict(Counter)
 
@@ -171,6 +370,10 @@ class CHILLM(nn.Module):
 
         self.vocab = []
         self.ids = {}
+
+        self.last_protection = {}
+
+        self.rule_cache = {}
 
     @property
     def device(self):
@@ -192,9 +395,9 @@ class CHILLM(nn.Module):
 
         return self.output(x[:, -1])
 
-    # --------------------------------------------------------
-    # Instruction encoding
-    # --------------------------------------------------------
+    # ========================================================
+    # DIRECT PROMPT CONDITIONING
+    # ========================================================
 
     def prompt_state(self, prompt):
 
@@ -210,15 +413,15 @@ class CHILLM(nn.Module):
             device=self.device
         )
 
-        x = self.embedding(x)
-
-        _, hidden = self.inference(x)
+        _, hidden = self.inference(
+            self.embedding(x)
+        )
 
         return hidden
 
-    # --------------------------------------------------------
-    # Response encoding
-    # --------------------------------------------------------
+    # ========================================================
+    # RESPONSE STATE
+    # ========================================================
 
     def answer_state(self, context, hidden):
 
@@ -228,88 +431,272 @@ class CHILLM(nn.Module):
             device=self.device
         )
 
-        x = self.embedding(x)
-
-        x, _ = self.inference(x, hidden)
+        x, _ = self.inference(
+            self.embedding(x),
+            hidden
+        )
 
         return x[:, -1]
 
-    # --------------------------------------------------------
-    # Candidate-only neural projection
-    # --------------------------------------------------------
+    # ========================================================
+    # STRUCTURAL TOKEN PROTECTION
+    # ========================================================
 
-    def candidate_logits(self, state, allowed):
+    def valid_logits(self, logits):
 
-        ids = torch.tensor(
-            allowed,
-            dtype=torch.long,
-            device=self.device
-        )
+        logits = logits.float().clone()
 
-        weights = self.output.weight[ids]
+        logits[..., self.ids[BOS]] = -torch.inf
+        logits[..., self.ids[ANSWER]] = -torch.inf
+        logits[..., self.ids[UNK]] = -torch.inf
 
-        bias = self.output.bias[ids]
+        return logits
 
-        logits = F.linear(
-            state,
-            weights,
-            bias
-        )[0]
+    # ========================================================
+    # ADMISSIBLE RULES
+    #
+    # Rules provide evidence, not absolute permission.
+    # ========================================================
 
-        return ids, logits
-
-    # --------------------------------------------------------
-    # Prescribed inference rules
-    # --------------------------------------------------------
-
-    def admissible(self, context):
+    def admissible_key(self, context):
 
         if len(context) >= 2:
 
             key = tuple(context[-2:])
 
             if key in self.rules:
-                return sorted(self.rules[key])
+                return key
 
         if context:
 
             key = (context[-1],)
 
             if key in self.rules:
-                return sorted(self.rules[key])
+                return key
 
-        return [self.ids[EOS]]
+        return None
 
-    # --------------------------------------------------------
-    # Instruction-conditioned starting candidates
-    # --------------------------------------------------------
+    def admissible(self, context):
 
-    def instruction_starts(self, prompt):
+        key = self.admissible_key(
+            context
+        )
 
-        scores = Counter()
+        if key is None:
+            return []
 
-        for token in set(prompt):
+        return sorted(self.rules[key])
 
-            if token == self.ids[UNK]:
-                continue
+    # ========================================================
+    # BUILD FORWARD AND REVERSE EVIDENCE
+    # ========================================================
 
-            frequency = self.prompt_frequency[token]
+    def rule_evidence(self, context):
 
-            weight = 1.0 / math.sqrt(
-                max(1, frequency)
+        key = self.admissible_key(
+            context
+        )
+
+        if key is None:
+
+            return None
+
+        if key in self.rule_cache:
+
+            return self.rule_cache[key]
+
+        excluded = {
+            self.ids[BOS],
+            self.ids[ANSWER],
+            self.ids[UNK]
+        }
+
+        allowed = [
+            t for t in sorted(self.rules[key])
+            if t not in excluded
+        ]
+
+        if not allowed:
+
+            return None
+
+        forward_values = [
+            float(
+                self.rule_counts[key].get(t, 1)
+            )
+            for t in allowed
+        ]
+
+        reverse_values = []
+
+        for token in allowed:
+
+            reverse_count = (
+                self.reverse_rules
+                .get(token, {})
+                .get(key, 0)
             )
 
-            for candidate, count in self.starts.get(
-                token, {}
-            ).items():
+            reverse_total = (
+                self.reverse_totals.get(
+                    (token, len(key)),
+                    0
+                )
+            )
 
-                scores[candidate] += count * weight
+            # P(previous context | candidate)
 
-        return scores
+            reverse_probability = (
+                reverse_count / reverse_total
+                if reverse_total > 0
+                else 0.0
+            )
 
-    # --------------------------------------------------------
-    # Hypothetical inference distribution
-    # --------------------------------------------------------
+            reverse_values.append(
+                reverse_probability
+            )
+
+        allowed_ids = torch.tensor(
+            allowed,
+            dtype=torch.long,
+            device=self.device
+        )
+
+        forward = torch.tensor(
+            forward_values,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        forward /= forward.sum()
+
+        reverse = torch.tensor(
+            reverse_values,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        if reverse.sum().item() > 0:
+
+            reverse /= reverse.sum()
+
+        else:
+
+            reverse = None
+
+        evidence = (
+            allowed_ids,
+            forward,
+            reverse
+        )
+
+        self.rule_cache[key] = evidence
+
+        return evidence
+
+    # ========================================================
+    # INDEPENDENT AND INTERPRETED DISTRIBUTIONS
+    # ========================================================
+
+    def protected_distribution(
+        self,
+        logits,
+        context,
+        temperature=1.0,
+        freedom=0.0
+    ):
+
+        logits = self.valid_logits(
+            logits
+        )
+
+        logits = (
+            logits
+            / max(temperature, 1e-6)
+        )
+
+        # X: Independent neural inference.
+
+        independent = F.softmax(
+            logits,
+            dim=-1
+        )
+
+        evidence = self.rule_evidence(
+            context
+        )
+
+        interpreter = None
+        transpose = None
+
+        if evidence is not None:
+
+            allowed, forward, reverse = (
+                evidence
+            )
+
+            # Z: Empirical forward interpreter.
+
+            interpreter = torch.zeros_like(
+                independent
+            )
+
+            interpreter[allowed] = forward
+
+            # Transposed conditional distribution.
+
+            if reverse is not None:
+
+                transpose = torch.zeros_like(
+                    independent
+                )
+
+                transpose[allowed] = reverse
+
+        protected, diagnostics = (
+            self.protection(
+                independent,
+                interpreter,
+                transpose
+            )
+        )
+
+        # Inference freedom is applied only to
+        # valid vocabulary tokens.
+
+        freedom = max(
+            0.0,
+            min(1.0, freedom)
+        )
+
+        if freedom > 0:
+
+            valid = torch.isfinite(
+                logits
+            ).float()
+
+            uniform = valid / valid.sum()
+
+            protected = (
+                (1.0 - freedom) * protected
+                + freedom * uniform
+            )
+
+        protected = (
+            self.protection.normalize(
+                protected
+            )
+        )
+
+        return (
+            independent,
+            protected,
+            diagnostics
+        )
+
+    # ========================================================
+    # GENERATION DISTRIBUTION
+    # ========================================================
 
     def distribution(
         self,
@@ -317,168 +704,289 @@ class CHILLM(nn.Module):
         context,
         hidden,
         temperature=1.0,
-        freedom=1.0,
+        freedom=0.1,
         first=False
     ):
 
-        allowed = self.admissible(context)
-
-        scores = Counter()
-
-        if first:
-
-            scores = self.instruction_starts(prompt)
-
-            matched = [
-                token
-                for token in allowed
-                if token in scores
-            ]
-
-            if matched:
-                allowed = matched
-
         state = self.answer_state(
-            context[-self.context:],
+            context,
             hidden
         )
 
-        ids, logits = self.candidate_logits(
-            state,
-            allowed
-        )
+        logits = self.output(state)[0]
 
-        if first and scores:
-
-            prior = torch.tensor(
-                [
-                    math.log1p(scores.get(t, 0))
-                    for t in allowed
-                ],
-                dtype=torch.float32,
-                device=self.device
+        independent, protected, diagnostics = (
+            self.protected_distribution(
+                logits,
+                context,
+                temperature,
+                freedom
             )
-
-            logits = logits + prior
-
-        logits = logits / max(
-            temperature, 1e-6
         )
 
-        p = F.softmax(
-            logits,
-            dim=-1
+        self.last_protection = {
+            k: v.detach().item()
+            for k, v in diagnostics.items()
+        }
+
+        ids = torch.arange(
+            len(self.vocab),
+            device=self.device
         )
 
-        uniform = torch.ones_like(p) / len(allowed)
+        return ids, protected
 
-        freedom = max(
-            0.0,
-            min(1.0, freedom)
-        )
-
-        p = (
-            (1.0 - freedom) * p
-            + freedom * uniform
-        )
-
-        return ids, p
-
-    # --------------------------------------------------------
-    # Generate instruction response
-    # --------------------------------------------------------
+    # ========================================================
+    # GENERATE DIRECTLY FROM ACTUAL USER PROMPT
+    # ========================================================
 
     @torch.no_grad()
     def generate(
         self,
         prompt,
         length=128,
-        temperature=1.0,
-        freedom=1.0
+        temperature=0.7,
+        freedom=0.02,
+        top_p=0.95,
+        debug=False
     ):
 
         self.eval()
 
-        prompt_ids = self.encode(prompt)
+        prompt_ids = self.encode(
+            prompt
+        )
 
-        hidden = self.prompt_state(prompt_ids)
+        hidden = self.prompt_state(
+            prompt_ids
+        )
 
         context = [
             self.ids[BOS],
             self.ids[ANSWER]
         ]
 
-        original_context = set(prompt_ids)
+        # Consume the response prefix once.
+
+        prefix = torch.tensor(
+            [context],
+            dtype=torch.long,
+            device=self.device
+        )
+
+        states, hidden = self.inference(
+            self.embedding(prefix),
+            hidden
+        )
+
+        state = states[:, -1]
+
+        original_context = sorted(
+            set(prompt_ids)
+            - {
+                self.ids[BOS],
+                self.ids[EOS],
+                self.ids[UNK],
+                self.ids[ANSWER]
+            }
+        )
+
+        prompt_tensor = torch.tensor(
+            original_context,
+            dtype=torch.long,
+            device=self.device
+        )
 
         output = []
 
         entropy_history = []
         sense_history = []
 
+        protection_history = defaultdict(list)
+
+        top_p = max(
+            1e-6,
+            min(1.0, top_p)
+        )
+
         for step in range(length):
 
-            ids, p = self.distribution(
-                prompt_ids,
-                context,
-                hidden,
-                temperature,
-                freedom,
-                first=(step == 0)
+            logits = self.output(state)[0]
+
+            independent, p, diagnostics = (
+                self.protected_distribution(
+                    logits,
+                    context,
+                    temperature,
+                    freedom
+                )
             )
 
-            entropy = -(
-                p * p.clamp_min(1e-12).log()
-            ).sum()
+            # Measure entropy before nucleus filtering.
+
+            entropy = (
+                self.protection.entropy(p)
+            )
+
+            valid_count = max(
+                2,
+                len(self.vocab) - 3
+            )
 
             phi = (
-                entropy.item() / math.log(len(ids))
-                if len(ids) > 1
-                else 0.0
+                entropy.item()
+                / math.log(valid_count)
             )
 
-            sense = sum(
-                probability.item()
-                for token, probability in zip(ids, p)
-                if token.item() in original_context
-            )
+            if prompt_tensor.numel() > 0:
 
-            index = torch.multinomial(
-                p,
-                1
-            ).item()
+                sense = p[
+                    prompt_tensor
+                ].sum().item()
 
-            token = ids[index].item()
+            else:
+
+                sense = 0.0
+
+            # Nucleus sampling.
+
+            if top_p < 1.0:
+
+                sorted_p, sorted_ids = (
+                    torch.sort(
+                        p,
+                        descending=True
+                    )
+                )
+
+                cumulative = torch.cumsum(
+                    sorted_p,
+                    dim=0
+                )
+
+                remove = (
+                    cumulative - sorted_p
+                ) >= top_p
+
+                sorted_p = (
+                    sorted_p.masked_fill(
+                        remove,
+                        0.0
+                    )
+                )
+
+                sorted_p /= sorted_p.sum()
+
+                selected = torch.multinomial(
+                    sorted_p,
+                    1
+                )
+
+                token = sorted_ids[
+                    selected
+                ].item()
+
+            else:
+
+                token = torch.multinomial(
+                    p,
+                    1
+                ).item()
 
             word = self.vocab[token]
 
+            # Record epistemological diagnostics.
+
+            self.last_protection = {
+                k: v.detach().item()
+                for k, v in diagnostics.items()
+            }
+
+            for key, value in (
+                self.last_protection.items()
+            ):
+
+                protection_history[key].append(
+                    value
+                )
+
+            entropy_history.append(phi)
+            sense_history.append(sense)
+
+            if debug:
+
+                x_word = self.vocab[
+                    independent.argmax().item()
+                ]
+
+                z_word = self.vocab[
+                    p.argmax().item()
+                ]
+
+                print(
+                    f"\nStep={step + 1:03d}"
+                    f" X={x_word!r}"
+                    f" Protected={z_word!r}"
+                    f" Selected={word!r}"
+                    f" Authority="
+                    f"{self.last_protection['authority']:.6f}"
+                    f" Dependency="
+                    f"{self.last_protection['dependency']:.6f}"
+                    f" Transpose="
+                    f"{self.last_protection['transpose_error']:.6f}"
+                )
+
             if word == EOS:
+
                 break
 
             context.append(token)
 
-            if word in (BOS, ANSWER, UNK):
-                continue
+            if word not in (
+                BOS, ANSWER, UNK
+            ):
 
-            output.append(word)
+                output.append(word)
 
-            entropy_history.append(phi)
+            # Incremental GRU inference.
+            # Avoid replaying the entire response.
 
-            sense_history.append(sense)
+            x = torch.tensor(
+                [[token]],
+                dtype=torch.long,
+                device=self.device
+            )
 
-        count = max(
-            1,
-            len(entropy_history)
-        )
+            states, hidden = self.inference(
+                self.embedding(x),
+                hidden
+            )
 
-        return {
+            state = states[:, -1]
+
+        def mean(values):
+
+            return (
+                sum(values) / max(1, len(values))
+            )
+
+        result = {
             "text": " ".join(output),
 
             "inference_freedom":
-                sum(entropy_history) / count,
+                mean(entropy_history),
 
             "sense_proxy":
-                sum(sense_history) / count
+                mean(sense_history)
         }
+
+        for key, values in (
+            protection_history.items()
+        ):
+
+            result[key] = mean(values)
+
+        return result
 
 
 # ============================================================
@@ -493,15 +1001,26 @@ def pretrain(
     beta=0.5,
     lam=0.2,
     context=32,
-    limit=0
+    limit=99,
+    authority=0.35,
+    sensitivity=4.0,
+    transpose_weight=0.15,
+    protection_weight=0.25,
+    chunk_size=128,
+    learning_rate=0.001
 ):
 
     device = cuda_device()
 
-    records = list(load_records(path))
+    records = []
 
-    if limit > 0:
-        records = records[:limit]
+    for record in load_records(path):
+
+        records.append(record)
+
+        if limit > 0 and len(records) >= limit:
+
+            break
 
     if not records:
 
@@ -518,18 +1037,22 @@ def pretrain(
 
     vocabulary = set()
 
-    # --------------------------------------------------------
-    # Build vocabulary
-    # --------------------------------------------------------
+    # ========================================================
+    # VOCABULARY
+    # ========================================================
 
-    for prompt, answer in tqdm(
+    for instruction, answer in tqdm(
         records,
         desc="Building vocabulary"
     ):
 
-        vocabulary.update(words(prompt))
+        vocabulary.update(
+            words(instruction)
+        )
 
-        vocabulary.update(words(answer))
+        vocabulary.update(
+            words(answer)
+        )
 
     vocab = special + sorted(
         vocabulary - set(special)
@@ -543,29 +1066,36 @@ def pretrain(
     model = CHILLM(
         len(vocab),
         width,
-        context
+        context,
+        authority,
+        sensitivity,
+        transpose_weight
     ).to(device)
 
     model.vocab = vocab
-
     model.ids = ids
 
     encoded_records = []
 
-    # --------------------------------------------------------
-    # Build instruction and response rules
-    # --------------------------------------------------------
+    # ========================================================
+    # BUILD FORWARD AND TRANSPOSED RELATIONS
+    # ========================================================
 
-    for prompt, answer in tqdm(
+    for instruction, answer in tqdm(
         records,
-        desc="Building instruction rules"
+        desc="Building protected associations"
     ):
 
-        prompt_ids = model.encode(prompt)
+        instruction_ids = model.encode(
+            instruction
+        )
 
-        answer_ids = model.encode(answer)
+        answer_ids = model.encode(
+            answer
+        )
 
         if not answer_ids:
+
             continue
 
         sequence = (
@@ -575,24 +1105,47 @@ def pretrain(
         )
 
         encoded_records.append(
-            (prompt_ids, sequence)
+            (instruction_ids, sequence)
         )
+
+        # Retained compatibility metadata.
 
         first_token = answer_ids[0]
 
-        for token in set(prompt_ids):
+        for token in set(instruction_ids):
 
-            model.starts[token][first_token] += 1
+            model.starts[token][
+                first_token
+            ] += 1
 
-            model.prompt_frequency[token] += 1
+            model.prompt_frequency[
+                token
+            ] += 1
 
         for i in range(2, len(sequence)):
 
             a, b, c = sequence[i-2:i+1]
 
-            model.rules[(a, b)].add(c)
+            for key in (
+                (a, b),
+                (b,)
+            ):
 
-            model.rules[(b,)].add(c)
+                # Forward relation:
+                # R: context -> candidate
+
+                model.rules[key].add(c)
+
+                model.rule_counts[key][c] += 1
+
+                # Transposed relation:
+                # R^T: candidate -> context
+
+                model.reverse_rules[c][key] += 1
+
+                model.reverse_totals[
+                    (c, len(key))
+                ] += 1
 
     if not encoded_records:
 
@@ -603,23 +1156,23 @@ def pretrain(
     print("\nTraining configuration")
 
     print("Records:", len(encoded_records))
-
     print("Vocabulary:", len(vocab))
-
-    print("Inference rules:", len(model.rules))
+    print("Forward rules:", len(model.rules))
+    print("Reverse rules:", len(model.reverse_rules))
+    print("Width:", width)
+    print("Context:", context)
+    print("Beta:", beta)
+    print("Lambda:", lam)
 
     print(
-        "Instruction associations:",
-        len(model.starts)
+        "Maximum interpreter authority:",
+        model.protection.authority
     )
 
-    print("Width:", width)
-
-    print("Context:", context)
-
-    print("Beta:", beta)
-
-    print("Lambda:", lam)
+    print(
+        "Protection sensitivity:",
+        sensitivity
+    )
 
     print(
         "Parameters:",
@@ -631,32 +1184,40 @@ def pretrain(
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=0.001
+        lr=learning_rate
     )
 
-    candidate_cache = {}
+    chunk_size = max(
+        1, chunk_size
+    )
 
-    # --------------------------------------------------------
-    # CUDA training
-    # --------------------------------------------------------
+    # ========================================================
+    # CUDA TRAINING
+    # ========================================================
 
     for epoch in range(epochs):
 
         model.train()
 
-        random.shuffle(encoded_records)
+        random.shuffle(
+            encoded_records
+        )
 
         progress = tqdm(
             encoded_records,
             desc=f"Epoch {epoch + 1}/{epochs}"
         )
 
-        for prompt_ids, sequence in progress:
+        for instruction_ids, sequence in progress:
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(
+                set_to_none=True
+            )
+
+            # Dataset instruction conditioning.
 
             hidden = model.prompt_state(
-                prompt_ids
+                instruction_ids
             )
 
             response_input = torch.tensor(
@@ -665,144 +1226,287 @@ def pretrain(
                 device=device
             )
 
-            embedded = model.embedding(
-                response_input
-            )
-
             states, _ = model.inference(
-                embedded,
+                model.embedding(
+                    response_input
+                ),
                 hidden
             )
 
-            losses = []
+            # Position i-1 predicts token i.
 
-            senses = []
+            states = states[0, 1:]
 
-            freedoms = []
+            targets = torch.tensor(
+                sequence[2:],
+                dtype=torch.long,
+                device=device
+            )
 
-            # Train exclusively on response tokens.
+            token_count = targets.numel()
 
-            for i in range(2, len(sequence)):
+            if token_count == 0:
 
-                key = tuple(sequence[i-2:i])
-
-                if key not in candidate_cache:
-
-                    allowed = sorted(
-                        model.rules[key]
-                    )
-
-                    allowed_ids = torch.tensor(
-                        allowed,
-                        dtype=torch.long,
-                        device=device
-                    )
-
-                    lookup = {
-                        token: j
-                        for j, token in enumerate(allowed)
-                    }
-
-                    overlap = torch.tensor(
-                        [
-                            float(t in key)
-                            for t in allowed
-                        ],
-                        dtype=torch.float32,
-                        device=device
-                    )
-
-                    candidate_cache[key] = (
-                        allowed,
-                        allowed_ids,
-                        lookup,
-                        overlap
-                    )
-
-                (
-                    allowed,
-                    allowed_ids,
-                    lookup,
-                    overlap
-                ) = candidate_cache[key]
-
-                target_token = sequence[i]
-
-                state = states[0, i-1]
-
-                logits = F.linear(
-                    state,
-                    model.output.weight[allowed_ids],
-                    model.output.bias[allowed_ids]
-                )
-
-                logp = F.log_softmax(
-                    logits,
-                    dim=-1
-                )
-
-                p = logp.exp()
-
-                prediction_loss = -logp[
-                    lookup[target_token]
-                ]
-
-                # Hypothetical inference freedom.
-
-                entropy = -(p * logp).sum()
-
-                phi = (
-                    entropy / math.log(len(allowed))
-                    if len(allowed) > 1
-                    else entropy * 0
-                )
-
-                # Lexical sense proxy.
-
-                sense = (p * overlap).sum()
-
-                # Original CHI mathematical objective.
-
-                loss = (
-                    prediction_loss
-                    + lam * sense
-                    - beta * phi
-                )
-
-                losses.append(loss)
-
-                senses.append(sense.detach())
-
-                freedoms.append(phi.detach())
-
-            if not losses:
                 continue
 
-            total_loss = torch.stack(
-                losses
-            ).mean()
+            metrics = defaultdict(float)
 
-            total_loss.backward()
+            # Chunk output projection to limit VRAM.
+
+            for start in range(
+                0,
+                token_count,
+                chunk_size
+            ):
+
+                end = min(
+                    start + chunk_size,
+                    token_count
+                )
+
+                chunk_states = states[
+                    start:end
+                ]
+
+                chunk_targets = targets[
+                    start:end
+                ]
+
+                chunk_logits = (
+                    model.valid_logits(
+                        model.output(
+                            chunk_states
+                        )
+                    )
+                )
+
+                # Independent full-vocabulary loss.
+                # No interpreter is required.
+
+                independent_loss = (
+                    F.cross_entropy(
+                        chunk_logits,
+                        chunk_targets,
+                        reduction="sum"
+                    )
+                )
+
+                protected_losses = []
+                senses = []
+                freedoms = []
+                dependencies = []
+                authorities = []
+                transposes = []
+
+                for local_i in range(
+                    end - start
+                ):
+
+                    global_i = (
+                        start + local_i + 2
+                    )
+
+                    key = tuple(
+                        sequence[
+                            global_i-2:global_i
+                        ]
+                    )
+
+                    target_token = (
+                        sequence[global_i]
+                    )
+
+                    logits = chunk_logits[
+                        local_i
+                    ]
+
+                    independent, protected, diag = (
+                        model.protected_distribution(
+                            logits,
+                            key,
+                            temperature=1.0,
+                            freedom=0.0
+                        )
+                    )
+
+                    # Protected prediction loss.
+
+                    protected_loss = -(
+                        protected[target_token]
+                        .clamp_min(1e-12)
+                        .log()
+                    )
+
+                    # Original lexical repetition
+                    # sense proxy.
+
+                    overlap = [
+                        t for t in set(key)
+                        if t not in (
+                            ids[BOS],
+                            ids[ANSWER],
+                            ids[UNK]
+                        )
+                    ]
+
+                    if overlap:
+
+                        sense = independent[
+                            overlap
+                        ].sum()
+
+                    else:
+
+                        sense = (
+                            independent.new_tensor(
+                                0.0
+                            )
+                        )
+
+                    # Freedom is normalized over
+                    # observed admissible candidates.
+
+                    evidence = (
+                        model.rule_evidence(key)
+                    )
+
+                    if evidence is not None:
+
+                        allowed = evidence[0]
+
+                        local_p = F.softmax(
+                            logits[allowed],
+                            dim=-1
+                        )
+
+                        local_entropy = (
+                            model.protection.entropy(
+                                local_p
+                            )
+                        )
+
+                        phi = (
+                            local_entropy
+                            / math.log(
+                                len(allowed)
+                            )
+                            if len(allowed) > 1
+                            else local_entropy * 0
+                        )
+
+                    else:
+
+                        phi = (
+                            independent.new_tensor(
+                                0.0
+                            )
+                        )
+
+                    protected_losses.append(
+                        protected_loss
+                    )
+
+                    senses.append(sense)
+                    freedoms.append(phi)
+
+                    dependencies.append(
+                        diag["dependency"].detach()
+                    )
+
+                    authorities.append(
+                        diag["authority"].detach()
+                    )
+
+                    transposes.append(
+                        diag["transpose_error"].detach()
+                    )
+
+                protected_sum = torch.stack(
+                    protected_losses
+                ).sum()
+
+                sense_sum = torch.stack(
+                    senses
+                ).sum()
+
+                freedom_sum = torch.stack(
+                    freedoms
+                ).sum()
+
+                # ============================================
+                # PROTECTED CHI OBJECTIVE
+                #
+                # L = independent prediction
+                #   + protected prediction
+                #   + lexical repetition penalty
+                #   - inference freedom
+                # ============================================
+
+                loss = (
+                    independent_loss
+                    + protection_weight
+                    * protected_sum
+                    + lam * sense_sum
+                    - beta * freedom_sum
+                ) / token_count
+
+                loss.backward(
+                    retain_graph=(
+                        end < token_count
+                    )
+                )
+
+                metrics["loss"] += (
+                    loss.detach().item()
+                )
+
+                metrics["sense"] += (
+                    sense_sum.detach().item()
+                    / token_count
+                )
+
+                metrics["freedom"] += (
+                    freedom_sum.detach().item()
+                    / token_count
+                )
+
+                metrics["dependency"] += (
+                    torch.stack(dependencies)
+                    .sum().item()
+                    / token_count
+                )
+
+                metrics["authority"] += (
+                    torch.stack(authorities)
+                    .sum().item()
+                    / token_count
+                )
+
+                metrics["transpose"] += (
+                    torch.stack(transposes)
+                    .sum().item()
+                    / token_count
+                )
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                1.0
+            )
 
             optimizer.step()
 
-            mean_sense = torch.stack(
-                senses
-            ).mean()
-
-            mean_freedom = torch.stack(
-                freedoms
-            ).mean()
-
             progress.set_postfix(
-                loss=f"{total_loss.item():.4f}",
-                sense=f"{mean_sense.item():.4f}",
-                freedom=f"{mean_freedom.item():.4f}"
+                loss=f"{metrics['loss']:.4f}",
+                sense=f"{metrics['sense']:.4f}",
+                freedom=f"{metrics['freedom']:.4f}",
+                dependency=f"{metrics['dependency']:.4f}",
+                authority=f"{metrics['authority']:.4f}",
+                transpose=f"{metrics['transpose']:.4f}"
             )
 
-    # --------------------------------------------------------
-    # Save complete instruction checkpoint
-    # --------------------------------------------------------
+    # ========================================================
+    # SAVE PROTECTED MODEL
+    # ========================================================
 
     torch.save(
         {
@@ -815,6 +1519,19 @@ def pretrain(
                 for k, v in model.rules.items()
             },
 
+            "rule_counts": {
+                k: dict(v)
+                for k, v in model.rule_counts.items()
+            },
+
+            "reverse_rules": {
+                k: dict(v)
+                for k, v in model.reverse_rules.items()
+            },
+
+            "reverse_totals":
+                dict(model.reverse_totals),
+
             "starts": {
                 k: dict(v)
                 for k, v in model.starts.items()
@@ -825,7 +1542,25 @@ def pretrain(
 
             "width": width,
 
-            "context": context
+            "context": context,
+
+            "authority":
+                model.protection.authority,
+
+            "sensitivity":
+                model.protection.sensitivity,
+
+            "transpose_weight":
+                model.protection.transpose_weight,
+
+            "architecture":
+                "CHI-Instruct-Protected",
+
+            "generation":
+                "direct_prompt",
+
+            "full_vocabulary_training":
+                True
         },
         model_path
     )
@@ -834,23 +1569,48 @@ def pretrain(
 
 
 # ============================================================
-# BACKWARD-COMPATIBLE MODEL LOADER
+# BACKWARD-COMPATIBLE LOADER
 # ============================================================
 
-def load_model(path):
+def load_model(
+    path,
+    authority=None,
+    sensitivity=None,
+    transpose_weight=None
+):
 
     device = cuda_device()
 
     data = torch.load(
         path,
-        map_location=device,
+        map_location="cpu",
         weights_only=True
     )
+
+    if ANSWER not in data["vocab"]:
+
+        raise RuntimeError(
+            "Checkpoint lacks <answer>. "
+            "Retrain using CHI-Protected."
+        )
 
     model = CHILLM(
         len(data["vocab"]),
         data["width"],
-        data.get("context", 32)
+        data.get("context", 32),
+
+        data.get("authority", 0.35)
+        if authority is None
+        else authority,
+
+        data.get("sensitivity", 4.0)
+        if sensitivity is None
+        else sensitivity,
+
+        data.get("transpose_weight", 0.15)
+        if transpose_weight is None
+        else transpose_weight
+
     ).to(device)
 
     model.load_state_dict(
@@ -868,13 +1628,35 @@ def load_model(path):
         set,
         {
             k: set(v)
-            for k, v in data["rules"].items()
+            for k, v in data.get(
+                "rules", {}
+            ).items()
         }
     )
 
-    # --------------------------------------------------------
-    # FIX: Prevent KeyError for older checkpoints.
-    # --------------------------------------------------------
+    model.rule_counts = defaultdict(
+        Counter,
+        {
+            k: Counter(v)
+            for k, v in data.get(
+                "rule_counts", {}
+            ).items()
+        }
+    )
+
+    model.reverse_rules = defaultdict(
+        Counter,
+        {
+            k: Counter(v)
+            for k, v in data.get(
+                "reverse_rules", {}
+            ).items()
+        }
+    )
+
+    model.reverse_totals = Counter(
+        data.get("reverse_totals", {})
+    )
 
     model.starts = defaultdict(
         Counter,
@@ -892,65 +1674,85 @@ def load_model(path):
         )
     )
 
-    if "starts" not in data:
+    if not data.get(
+        "full_vocabulary_training", False
+    ):
 
         print(
-            "\nWARNING: Legacy checkpoint detected."
+            "\nWARNING: Legacy checkpoint."
         )
 
         print(
-            "Instruction associations are missing."
+            "The independent output distribution "
+            "was not trained with full-vocabulary loss."
         )
 
         print(
-            "Retrain for proper instruction conditioning."
+            "Retraining is strongly recommended."
         )
 
-    if ANSWER not in model.ids:
+    if not model.reverse_rules:
 
-        raise RuntimeError(
-            "Checkpoint lacks the <answer> token. "
-            "Retrain using CHI-Instruct."
+        print(
+            "WARNING: No empirical reverse associations."
+        )
+
+        print(
+            "Transpose verification will be unavailable."
         )
 
     model.eval()
 
     print("\nLoaded:", path)
 
-    print("Vocabulary:", len(model.vocab))
-
-    print("Inference rules:", len(model.rules))
+    print(
+        "Vocabulary:",
+        len(model.vocab)
+    )
 
     print(
-        "Instruction associations:",
-        len(model.starts)
+        "Forward rules:",
+        len(model.rules)
+    )
+
+    print(
+        "Reverse rules:",
+        len(model.reverse_rules)
+    )
+
+    print(
+        "Maximum interpreter authority:",
+        model.protection.authority
+    )
+
+    print(
+        "Generation: Protected direct prompt"
     )
 
     return model
 
 
 # ============================================================
-# COMMAND LINE INTERFACE
+# COMMAND LINE
 # ============================================================
 
 def main():
 
     parser = argparse.ArgumentParser(
-        description="CUDA CHI-Instruct"
+        description=(
+            "CUDA CHI-Instruct "
+            "with Epistemological Protection"
+        )
     )
 
-    parser.add_argument(
-        "--train"
-    )
+    parser.add_argument("--train")
 
     parser.add_argument(
         "--model",
-        default="chi_instruct.pt"
+        default="chi_protected.pt"
     )
 
-    parser.add_argument(
-        "--prompt"
-    )
+    parser.add_argument("--prompt")
 
     parser.add_argument(
         "--epochs",
@@ -979,13 +1781,19 @@ def main():
     parser.add_argument(
         "--freedom",
         type=float,
-        default=1.0
+        default=0.02
     )
 
     parser.add_argument(
         "--temperature",
         type=float,
-        default=1.0
+        default=0.7
+    )
+
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=0.95
     )
 
     parser.add_argument(
@@ -1003,7 +1811,48 @@ def main():
     parser.add_argument(
         "--limit",
         type=int,
-        default=0
+        default=299
+    )
+
+    parser.add_argument(
+        "--authority",
+        type=float,
+        default=None
+    )
+
+    parser.add_argument(
+        "--sensitivity",
+        type=float,
+        default=None
+    )
+
+    parser.add_argument(
+        "--transpose-weight",
+        type=float,
+        default=None
+    )
+
+    parser.add_argument(
+        "--protection-weight",
+        type=float,
+        default=0.25
+    )
+
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=128
+    )
+
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=0.001
+    )
+
+    parser.add_argument(
+        "--debug",
+        action="store_true"
     )
 
     args = parser.parse_args()
@@ -1011,27 +1860,60 @@ def main():
     if args.train:
 
         pretrain(
-            args.train,
-            args.model,
-            args.epochs,
-            args.width,
-            args.beta,
-            args.lam,
-            args.context,
-            args.limit
+            path=args.train,
+            model_path=args.model,
+            epochs=args.epochs,
+            width=args.width,
+            beta=args.beta,
+            lam=args.lam,
+            context=args.context,
+            limit=args.limit,
+
+            authority=(
+                0.35
+                if args.authority is None
+                else args.authority
+            ),
+
+            sensitivity=(
+                4.0
+                if args.sensitivity is None
+                else args.sensitivity
+            ),
+
+            transpose_weight=(
+                0.15
+                if args.transpose_weight is None
+                else args.transpose_weight
+            ),
+
+            protection_weight=(
+                args.protection_weight
+            ),
+
+            chunk_size=args.chunk_size,
+
+            learning_rate=args.lr
         )
 
         return
 
-    model = load_model(args.model)
+    model = load_model(
+        args.model,
+        args.authority,
+        args.sensitivity,
+        args.transpose_weight
+    )
 
     def respond(prompt):
 
         result = model.generate(
             prompt,
-            args.length,
-            args.temperature,
-            args.freedom
+            length=args.length,
+            temperature=args.temperature,
+            freedom=args.freedom,
+            top_p=args.top_p,
+            debug=args.debug
         )
 
         print(
@@ -1040,14 +1922,58 @@ def main():
         )
 
         print(
-            "Inference freedom:",
-            f'{result["inference_freedom"]:.6f}'
+            "\nEPISTEMOLOGICAL DIAGNOSTICS"
         )
 
-        print(
-            "Sense proxy:",
-            f'{result["sense_proxy"]:.6f}'
-        )
+        print("-" * 48)
+
+        diagnostics = [
+            (
+                "Inference freedom",
+                "inference_freedom"
+            ),
+            (
+                "Sense proxy",
+                "sense_proxy"
+            ),
+            (
+                "Interpreter dependency",
+                "dependency"
+            ),
+            (
+                "Interpreter authority",
+                "authority"
+            ),
+            (
+                "Independent influence",
+                "independence"
+            ),
+            (
+                "Transpose disagreement",
+                "transpose_error"
+            ),
+            (
+                "Counterfactual divergence",
+                "counterfactual"
+            ),
+            (
+                "Decision change rate",
+                "decision_changed"
+            ),
+            (
+                "Uncertainty",
+                "uncertainty"
+            )
+        ]
+
+        for label, key in diagnostics:
+
+            print(
+                f"{label:30s}: "
+                f"{result.get(key, 0.0):.6f}"
+            )
+
+        print("-" * 48)
 
     if args.prompt:
 
@@ -1055,23 +1981,40 @@ def main():
 
     else:
 
-        print("\nCHI-Instruct ready.")
+        print(
+            "\nCHI-Instruct Protected ready."
+        )
 
-        print("Type exit to quit.")
+        print(
+            "Direct prompt generation."
+        )
+
+        print(
+            "Bounded interpreter authority."
+        )
+
+        print(
+            "Type exit to quit."
+        )
 
         while True:
 
-            prompt = input("\nYou: ").strip()
+            prompt = input(
+                "\nYou: "
+            ).strip()
 
             if prompt.lower() in (
                 "exit",
                 "quit"
             ):
+
                 break
 
             if prompt:
+
                 respond(prompt)
 
 
 if __name__ == "__main__":
+
     main()
