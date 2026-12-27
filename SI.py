@@ -816,7 +816,7 @@ def main():
     )
 
     parser.add_argument("--prompt")
-    parser.add_argument("--instruction")
+    parser.add_argument("--association")
 
     args = parser.parse_args()
 
