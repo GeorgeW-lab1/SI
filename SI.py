@@ -1,4 +1,4 @@
-import random, json, os, re
+import random, json, os, re, math
 from collections import defaultdict, Counter
 
 # ---------- gate-level core ----------
@@ -40,6 +40,32 @@ class StepCounter:
     def tick(self):
         self.c.clock()
         return self.q1.q * 2 + self.q0.q
+
+# ---------- curved-bit activation ----------
+class CurvedBit:
+    def __init__(self, phase=0.0):
+        self.phase = phase
+
+    def out(self):
+        return (1.0 - math.cos(self.phase)) / 2.0
+
+    @staticmethod
+    def AND(a, b): return a * b
+    @staticmethod
+    def OR(a, b): return a + b - a * b
+    @staticmethod
+    def NOT(a): return 1.0 - a
+    @staticmethod
+    def XOR(a, b): return a + b - 2.0 * a * b
+
+
+def curved_signature(text):
+    bits = [(ord(ch) >> k) & 1 for ch in text for k in range(21)]
+    if not bits:
+        return 0.0
+    # Smooth transitions between successive encoded bits.
+    return sum(CurvedBit(math.pi * (a + b) / 2).out()
+               for a, b in zip(bits, bits[1:] + bits[:1])) / len(bits)
 
 # ---------- chat template ----------
 PAD, USER, ASSIST, END = "\x02", "\x04", "\x05", "\x03"
@@ -88,7 +114,8 @@ def load_pairs(jsonl="instruct.jsonl", alpaca="alpaca_gpt4_data.json", limit=500
 
 # ---------- instruct language model ----------
 class InstructLM:
-    def __init__(self, order=5):
+    def __init__(self, order=5, curvature=1.0):
+        self.curvature = curvature
         self.n = order
         self.table = defaultdict(Counter)
         self.pairs = []          # (prompt, response, prompt_wordset)
@@ -115,7 +142,7 @@ class InstructLM:
             if s > score: best, score = (p, r), s
         return best if score > 0.15 else None
 
-    def _sample(self, ctx, temp):
+    def _sample(self, ctx, temp, phase=0):
         counts = self.table.get(ctx)
         while not counts and len(ctx) > 1:
             ctx = ctx[1:]
@@ -123,7 +150,17 @@ class InstructLM:
         if not counts:
             counts = random.choice(list(self.table.values()))
         chars = list(counts)
-        weights = [c ** (1.0 / temp) for c in counts.values()]
+        activation = CurvedBit(phase * math.pi / 2).out()
+        context_bit = curved_signature(ctx)
+        logits = []
+        for ch in chars:
+            candidate = curved_signature(ch)
+            agreement = CurvedBit.NOT(CurvedBit.XOR(context_bit, candidate))
+            gate = CurvedBit.OR(CurvedBit.AND(activation, agreement),
+                                CurvedBit.AND(1.0 - activation, 1.0 - agreement))
+            logits.append((math.log(counts[ch]) + self.curvature * gate) / max(temp, 1e-6))
+        peak = max(logits)
+        weights = [math.exp(v - peak) for v in logits]
         return random.choices(chars, weights)[0]
 
     def chat(self, prompt, max_chars=600, temp=0.7, seed_words=3):
@@ -135,8 +172,8 @@ class InstructLM:
         reply = seed
         for _ in range(max_chars):
             phase = clock.tick()
-            t = temp * (1.25 if phase == 3 else 1.0)
-            ch = self._sample(out[-self.n:], t)
+            t = temp * (1.0 + 0.25 * CurvedBit(phase * math.pi / 2).out())
+            ch = self._sample(out[-self.n:], t, phase)
             if ch in (END, USER, ASSIST):
                 break
             out += ch
