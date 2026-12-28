@@ -260,7 +260,7 @@ if __name__ == '__main__':
     parser.add_argument('--order',type=int,default=5)
     parser.add_argument('--curvature',type=float,default=1.0)
     parser.add_argument('--temperature',type=float,default=.7)
-    parser.add_argument('--max-tokens',type=int,default=128)
+    parser.add_argument('--max-tokens',type=int,default=512)
     parser.add_argument('--seed-words',type=int,default=3)
     args = parser.parse_args()
     if args.vocab < 256 or args.order < 1 or args.temperature <= 0:
