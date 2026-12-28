@@ -34,49 +34,131 @@ def words(s):
     return set(re.findall(r"[a-z0-9']+", s.lower()))
 
 
-def pairs_from_file(path, limit):
-    def records():
+def _text(value):
+    if isinstance(value, str):
+        return norm(value)
+    if isinstance(value, list):
+        # Support text content blocks in message-style datasets.
+        return norm(" ".join(
+            str(block.get("text", "")) for block in value
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ))
+    return ""
+
+
+def _rows(value):
+    if isinstance(value, list):
+        yield from value
+    elif isinstance(value, dict):
+        for key in ("data", "train", "records", "examples", "items"):
+            if isinstance(value.get(key), list):
+                yield from value[key]
+                return
+        yield value
+    else:
+        raise ValueError("Expected a JSON array or object of training records.")
+
+
+def _records(path):
+    if str(path).lower().endswith(".jsonl"):
         with open(path, encoding="utf-8-sig") as f:
-            first = f.read(1)
-            while first and first.isspace():
-                first = f.read(1)
+            for line in f:
+                if line.strip():
+                    yield from _rows(json.loads(line))
+        return
+    with open(path, encoding="utf-8-sig") as f:
+        try:
+            value = json.load(f)
+        except json.JSONDecodeError:
+            # Also accept JSON Lines stored under a .json extension.
             f.seek(0)
-            if first == "[":
-                yield from json.load(f)
-            else:
-                for line in f:
-                    if line.strip():
-                        yield json.loads(line)
-    count = 0
-    for row in records():
-        if not isinstance(row, dict):
+            for line in f:
+                if line.strip():
+                    yield from _rows(json.loads(line))
+            return
+    yield from _rows(value)
+
+
+def _row_pairs(row):
+    if not isinstance(row, dict):
+        return
+
+    # Alpaca, WizardLM instruction/output, and prompt/response records.
+    prompt = next((_text(row.get(k)) for k in ("instruction", "prompt", "question")
+                   if _text(row.get(k))), "")
+    response = next((_text(row.get(k)) for k in ("output", "response", "answer", "completion")
+                     if _text(row.get(k))), "")
+    if prompt and response:
+        extra = _text(row.get("input"))
+        yield norm(prompt + " " + extra), response
+        return
+
+    # ShareGPT/WizardLM conversations and OpenAI-style messages.
+    messages = row.get("conversations") or row.get("messages") or row.get("conversation")
+    if not isinstance(messages, list):
+        return
+
+    pending = []
+    for turn in messages:
+        if not isinstance(turn, dict):
             continue
-        p = row.get("instruction") or row.get("prompt") or ""
-        r = row.get("output") or row.get("response") or row.get("answer") or ""
-        if not p or not r:
+        role = str(turn.get("from") or turn.get("role") or turn.get("speaker") or "").lower()
+        body = _text(turn.get("value")) or _text(turn.get("content")) or _text(turn.get("text"))
+        if not body:
             continue
-        yield norm(str(p) + " " + str(row.get("input") or "")), norm(r)
-        count += 1
-        if count >= limit:
+        if role in ("human", "user", "instruction", "prompter"):
+            pending.append(body)
+        elif role in ("gpt", "assistant", "bot", "model") and pending:
+            yield norm(" ".join(pending)), body
+            pending.clear()
+
+
+def resolve_dataset(dataset):
+    # Relative paths work both from the terminal directory and the script directory.
+    paths = [os.path.abspath(os.path.expanduser(dataset))]
+    if not os.path.isabs(dataset):
+        paths.append(os.path.abspath(os.path.join(os.path.dirname(__file__), dataset)))
+    for path in dict.fromkeys(paths):
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError(
+        "Dataset not found. Checked:\n  " + "\n  ".join(dict.fromkeys(paths))
+        + "\nPass the full file path with --dataset."
+    )
+
+
+def load_pairs(dataset, limit, demo=False):
+    if demo:
+        print("Explicit demo mode: six built-in instruction pairs.")
+        return list(SEED_PAIRS)
+
+    path = resolve_dataset(dataset)
+    print("Dataset:", path)
+    pairs = []
+    scanned = skipped = 0
+    example_keys = []
+    for row in _records(path):
+        scanned += 1
+        if not example_keys and isinstance(row, dict):
+            example_keys = sorted(map(str, row.keys()))
+        found = list(_row_pairs(row))
+        if not found:
+            skipped += 1
+        for p, r in found:
+            pairs.append((p, r))
+            if len(pairs) >= limit:
+                break
+        if len(pairs) >= limit:
             break
 
-
-def load_pairs(dataset, limit):
-    pairs = list(SEED_PAIRS)
-    remaining = limit
-    seen = set()
-    for path in ("instruct.jsonl", dataset):
-        if not path or not os.path.isfile(path):
-            continue
-        key = os.path.abspath(path)
-        if key in seen or remaining <= 0:
-            continue
-        seen.add(key)
-        new = list(pairs_from_file(path, remaining))
-        remaining -= len(new)
-        pairs.extend(new)
-    if len(pairs) == len(SEED_PAIRS):
-        print("No usable external records. Using six built-in demo pairs.")
+    if not pairs:
+        raise ValueError(
+            f"No usable instruction pairs in {path}. Scanned {scanned:,} records. "
+            f"Example keys: {example_keys}. Expected instruction/output, "
+            "prompt/response, or conversations/messages."
+        )
+    print(f"Dataset loader: {len(pairs):,} pairs from {scanned:,} records "
+          f"({skipped:,} unrecognized or empty records).")
     return pairs
 
 
@@ -503,6 +585,8 @@ def main():
     p.add_argument("--device", default="cuda", help="cuda, cuda:0, or cpu for diagnostics")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--prompt", help="Generate once and exit")
+    p.add_argument("--demo", action="store_true", help="Use built-in demo pairs only")
+    p.add_argument("--inspect-dataset", action="store_true", help="Check dataset loading without training")
     p.add_argument("--self-test", action="store_true", help="Test small BPE, gates and context model")
     args = p.parse_args()
     if (args.vocab < 256 or args.vocab > 1000000 or args.order < 1 or
@@ -510,6 +594,13 @@ def main():
         args.seed_words < 0 or not math.isfinite(args.curvature) or
         not math.isfinite(args.temperature)):
         p.error("Invalid vocabulary, order, temperature, curvature or token/record limit.")
+    if args.inspect_dataset:
+        try:
+            pairs = load_pairs(args.dataset, args.limit, args.demo)
+        except (OSError, ValueError, UnicodeError) as e:
+            p.error(str(e))
+        print(f"Dataset check passed: {len(pairs):,} instruction pairs.")
+        return
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -525,7 +616,10 @@ def main():
     if args.self_test:
         self_test(device)
         return
-    pairs = load_pairs(args.dataset, args.limit)
+    try:
+        pairs = load_pairs(args.dataset, args.limit, args.demo)
+    except (OSError, ValueError, UnicodeError) as e:
+        p.error(str(e))
     print(f"Loaded {len(pairs):,} instruction pairs.")
     try:
         with torch.no_grad():
