@@ -1,4 +1,5 @@
-import random, json, os, re, math
+import random, json, os, re, math, argparse
+from functools import lru_cache
 from collections import defaultdict, Counter
 
 # ---------- gate-level core ----------
@@ -112,82 +113,170 @@ def load_pairs(jsonl="instruct.jsonl", alpaca="alpaca_gpt4_data.json", limit=500
         pairs += load_alpaca(alpaca, limit)
     return pairs
 
-# ---------- instruct language model ----------
-class InstructLM:
-    def __init__(self, order=5, curvature=1.0):
-        self.curvature = curvature
-        self.n = order
-        self.table = defaultdict(Counter)
-        self.pairs = []          # (prompt, response, prompt_wordset)
+# ---------- byte pair encoding ----------
+class BPE:
+    def __init__(self):
+        self.tokens = {i: bytes([i]) for i in range(256)}
+        self.merges = {}
 
-    def _train_text(self, text, weight=1):
-        padded = PAD * self.n + text + END
-        for i in range(len(padded) - self.n):
-            self.table[padded[i:i+self.n]][padded[i+self.n]] += weight
+    @staticmethod
+    def pieces(text):
+        return re.findall(r"\s+|[^\s]+", text)
+
+    @staticmethod
+    def merge(seq, pair, token):
+        out = []
+        i = 0
+        while i < len(seq):
+            if i+1 < len(seq) and (seq[i], seq[i+1]) == pair:
+                out.append(token)
+                i += 2
+            else:
+                out.append(seq[i])
+                i += 1
+        return tuple(out)
+
+    def fit(self, texts, vocab=1024):
+        freq = Counter(tuple(s.encode('utf-8')) for t in texts for s in self.pieces(t))
+        while len(self.tokens) < vocab:
+            counts = Counter()
+            for seq, n in freq.items():
+                for pair in zip(seq, seq[1:]):
+                    counts[pair] += n
+            if not counts:
+                break
+            pair, n = counts.most_common(1)[0]
+            if n < 2:
+                break
+            token = len(self.tokens)
+            self.tokens[token] = self.tokens[pair[0]] + self.tokens[pair[1]]
+            self.merges[pair] = token
+            updated = Counter()
+            for seq, n in freq.items():
+                updated[self.merge(seq, pair, token)] += n
+            freq = updated
+        self.encode_piece.cache_clear()
+
+    @lru_cache(maxsize=65536)
+    def encode_piece(self, piece):
+        seq = tuple(piece.encode('utf-8'))
+        while len(seq) > 1:
+            pair = min(zip(seq, seq[1:]), key=lambda p: self.merges.get(p, float('inf')))
+            if pair not in self.merges:
+                break
+            seq = self.merge(seq, pair, self.merges[pair])
+        return seq
+
+    def encode(self, text):
+        return [i for piece in self.pieces(text) for i in self.encode_piece(piece)]
+
+    def decode(self, ids):
+        return b''.join(self.tokens[i] for i in ids if i >= 0).decode('utf-8', errors='replace')
+
+PAD_ID, USER_ID, ASSIST_ID, END_ID = -1, -2, -3, -4
+
+class InstructLM:
+    def __init__(self, tokenizer, order=5, curvature=1.0):
+        self.bpe = tokenizer
+        self.n = order
+        self.curvature = curvature
+        self.table = defaultdict(Counter)
+        self.pairs = []
+        self.width = max(9, max(tokenizer.tokens).bit_length()+1)
+
+    @lru_cache(maxsize=65536)
+    def bits(self, token):
+        value = token if token >= 0 else (1 << (self.width-1)) + (-token-1)
+        bits = [(value >> k) & 1 for k in range(self.width)]
+        return tuple(CurvedBit(math.pi*(a+b)/2).out() for a,b in zip(bits,bits[1:]+bits[:1]))
+
+    def _train(self, ids, weight):
+        history = [PAD_ID]*self.n
+        for token in ids+[END_ID]:
+            for k in range(self.n+1):
+                self.table[tuple(history[-k:]) if k else ()][token] += weight
+            history.append(token)
 
     def pretrain(self, raw_text):
-        self._train_text(norm(raw_text), weight=1)
+        self._train(self.bpe.encode(norm(raw_text)), 1)
 
     def finetune(self, pairs, weight=3):
-        for p, r in pairs:
-            p, r = norm(p), norm(r)
-            self.pairs.append((p, r, words(p)))
-            self._train_text(USER + p + ASSIST + r, weight)
+        for p,r in pairs:
+            p,r = norm(p), norm(r)
+            self.pairs.append((p,r,words(p)))
+            self._train([USER_ID]+self.bpe.encode(p)+[ASSIST_ID]+self.bpe.encode(r),weight)
 
     def _retrieve(self, prompt):
         pw = words(prompt)
-        best, score = None, 0.0
-        for p, r, qw in self.pairs:
-            s = len(pw & qw) / (len(pw | qw) or 1)
-            if s > score: best, score = (p, r), s
-        return best if score > 0.15 else None
+        best, score = None, .15
+        for p,r,qw in self.pairs:
+            s = len(pw & qw)/max(1,len(pw | qw))
+            if s > score:
+                best,score = r,s
+        return best
 
-    def _sample(self, ctx, temp, phase=0):
-        counts = self.table.get(ctx)
-        while not counts and len(ctx) > 1:
-            ctx = ctx[1:]
-            counts = next((c for k, c in self.table.items() if k.endswith(ctx)), None)
+    def _sample(self, ctx, temp, phase):
+        counts = None
+        for k in range(min(self.n,len(ctx)), -1,-1):
+            row = self.table.get(tuple(ctx[-k:]) if k else (), {})
+            counts = {i:c for i,c in row.items() if i >= 0 or i == END_ID}
+            if counts:
+                break
         if not counts:
-            counts = random.choice(list(self.table.values()))
-        chars = list(counts)
-        activation = CurvedBit(phase * math.pi / 2).out()
-        context_bit = curved_signature(ctx)
+            return END_ID
+        vectors = [self.bits(i) for i in ctx] or [self.bits(PAD_ID)]
+        context = [sum(col)/len(vectors) for col in zip(*vectors)]
+        activation = CurvedBit(phase*math.pi/2).out()
         logits = []
-        for ch in chars:
-            candidate = curved_signature(ch)
-            agreement = CurvedBit.NOT(CurvedBit.XOR(context_bit, candidate))
-            gate = CurvedBit.OR(CurvedBit.AND(activation, agreement),
-                                CurvedBit.AND(1.0 - activation, 1.0 - agreement))
-            logits.append((math.log(counts[ch]) + self.curvature * gate) / max(temp, 1e-6))
+        for token,c in counts.items():
+            agreement = sum(CurvedBit.NOT(CurvedBit.XOR(a,b)) for a,b in zip(context,self.bits(token)))/self.width
+            gate = CurvedBit.OR(CurvedBit.AND(activation,agreement),CurvedBit.AND(1-activation,1-agreement))
+            logits.append((math.log(c)+self.curvature*gate)/max(temp,1e-6))
         peak = max(logits)
-        weights = [math.exp(v - peak) for v in logits]
-        return random.choices(chars, weights)[0]
+        return random.choices(list(counts),[math.exp(x-peak) for x in logits])[0]
 
-    def chat(self, prompt, max_chars=600, temp=0.7, seed_words=3):
+    def chat(self,prompt,max_tokens=128,temp=.7,seed_words=3):
         prompt = norm(prompt)
         hit = self._retrieve(prompt)
-        seed = " ".join(hit[1].split()[:seed_words]) + " " if hit else ""
-        out = PAD * self.n + USER + prompt + ASSIST + seed
+        seed = self.bpe.encode(' '.join(hit.split()[:seed_words])) if hit and seed_words else []
+        reply = seed[:max_tokens]
+        ctx = [PAD_ID]*self.n+[USER_ID]+self.bpe.encode(prompt)+[ASSIST_ID]+reply
         clock = StepCounter()
-        reply = seed
-        for _ in range(max_chars):
+        for _ in range(max_tokens-len(reply)):
             phase = clock.tick()
-            t = temp * (1.0 + 0.25 * CurvedBit(phase * math.pi / 2).out())
-            ch = self._sample(out[-self.n:], t, phase)
-            if ch in (END, USER, ASSIST):
+            t = temp*(1+.25*CurvedBit(phase*math.pi/2).out())
+            token = self._sample(ctx[-self.n:],t,phase)
+            if token == END_ID:
                 break
-            out += ch
-            reply += ch
-        return reply.strip()
+            reply.append(token)
+            ctx.append(token)
+        return self.bpe.decode(reply).strip()
 
-if __name__ == "__main__":
-    lm = InstructLM(order=5)
-    if os.path.exists("alpaca_gpt4_data.json"):
-        lm.pretrain(open("alpaca_gpt4_data.json", encoding="utf-8").read())
-    lm.finetune(load_pairs(), weight=3)
-    print(f"Ready. {len(lm.pairs)} instruction pairs. Empty line to quit.")
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset',default='alpaca_gpt4_data.json')
+    parser.add_argument('--vocab',type=int,default=1024)
+    parser.add_argument('--limit',type=int,default=10000)
+    parser.add_argument('--order',type=int,default=5)
+    parser.add_argument('--curvature',type=float,default=1.0)
+    parser.add_argument('--temperature',type=float,default=.7)
+    parser.add_argument('--max-tokens',type=int,default=128)
+    parser.add_argument('--seed-words',type=int,default=3)
+    args = parser.parse_args()
+    if args.vocab < 256 or args.order < 1 or args.temperature <= 0:
+        parser.error('vocab >= 256, order >= 1 and temperature > 0 required')
+    pairs = load_pairs(alpaca=args.dataset,limit=args.limit)
+    bpe = BPE()
+    print('Training BPE...')
+    bpe.fit((norm(t) for pair in pairs for t in pair),args.vocab)
+    lm = InstructLM(bpe,args.order,args.curvature)
+    lm.finetune(pairs)
+    print(f'Ready: {len(bpe.tokens)} BPE tokens, {len(pairs)} instruction pairs')
     while True:
-        u = input("USER: ").strip()
+        try:
+            u = input('USER: ').strip()
+        except (EOFError,KeyboardInterrupt):
+            break
         if not u:
             break
-        print("ASSISTANT:", lm.chat(u))
+        print('ASSISTANT:',lm.chat(u,args.max_tokens,args.temperature,args.seed_words))
