@@ -475,35 +475,6 @@ class SparseContexts:
         return cols[lo:hi], logs[lo:hi]
 
 
-class MarkovianReason:
-    """Constant-size device memory; confidence is not factual verification."""
-    def __init__(self, device, retention=0.9, threshold=0.6):
-        self.device = device
-        self.retention = retention
-        self.threshold = threshold
-        self.reset()
-
-    def reset(self):
-        self.memory = torch.zeros((), device=self.device)
-        self.events = 0
-        self.verification = None
-
-    def observe(self, probability):
-        self.memory.mul_(self.retention).add_(probability, alpha=1-self.retention)
-        self.events += 1
-        # New generated material has not been independently verified.
-        self.verification = None
-
-    def report(self):
-        m = float(self.memory.item())
-        accepted = m >= self.threshold
-        status = ('persistent confidence; unverified' if accepted else
-                  'below acceptance threshold')
-        if self.verification is not None:
-            status += '; external report: ' + ('supported' if self.verification else 'rejected')
-        return f'MMR | memory={m:.6f} | accepted={int(accepted)} | events={self.events} | {status}'
-
-
 class InstructLM:
     def __init__(self, bpe, order=5, curvature=1.7):
         self.bpe = bpe
@@ -518,7 +489,6 @@ class InstructLM:
         bits = ((values[:, None] >> shifts) & 1).float()
         self.bits = CurvedBit.out((bits + bits.roll(-1, dims=1)) * (math.pi / 2))
         self.table = SparseContexts(bpe, order)
-        self.reason = MarkovianReason(self.device)
 
     def finetune(self, pairs):
         self.table.fit(pairs)
@@ -538,13 +508,11 @@ class InstructLM:
         logits = (log_counts + self.curvature * gate) / t
         probs = torch.softmax(logits, dim=0)
         selected = torch.multinomial(probs, 1)
-        self.reason.observe(probs[selected].squeeze(0))
         return candidates[selected]
 
     @torch.no_grad()
     def chat(self, prompt, max_tokens=512, temp=0.7, seed_words=3):
         b = self.bpe
-        self.reason.verification = None
         prompt = norm(prompt)
         hit = self.index.retrieve(prompt) if seed_words else None
         seed = b.encode(" ".join(hit.split()[:seed_words])) if hit else tensor([], self.device)
@@ -601,12 +569,6 @@ def self_test(device):
         want = {t: n for (c, t), n in expected.items() if c == context}
         assert actual == want, (context, actual, want)
     print("Sample:", model.chat("hello", max_tokens=32))
-    reason = MarkovianReason(device, 0.9, 0.6)
-    for _ in range(20):
-        reason.observe(torch.tensor(0.8, device=device))
-    assert abs(reason.memory.item() - 0.8*(1-0.9**20)) < 1e-6
-    reason.reset()
-    assert reason.memory.item() == 0
     print("Self-test passed on", device)
 
 
@@ -626,11 +588,7 @@ def main():
     p.add_argument("--demo", action="store_true", help="Use built-in demo pairs only")
     p.add_argument("--inspect-dataset", action="store_true", help="Check dataset loading without training")
     p.add_argument("--self-test", action="store_true", help="Test small BPE, gates and context model")
-    p.add_argument("--retention", type=float, default=0.9)
-    p.add_argument("--threshold", type=float, default=0.6)
     args = p.parse_args()
-    if not (0 <= args.retention < 1 and 0 < args.threshold <= 1):
-        p.error("Require 0 <= retention < 1 and 0 < threshold <= 1")
     if (args.vocab < 256 or args.vocab > 1000000 or args.order < 1 or
         args.temperature <= 0 or args.max_tokens < 1 or args.limit < 1 or
         args.seed_words < 0 or not math.isfinite(args.curvature) or
@@ -669,7 +627,6 @@ def main():
             bpe.fit(t for pair in pairs for t in pair)
             model = InstructLM(bpe, args.order, args.curvature)
             model.finetune(pairs)
-            model.reason = MarkovianReason(device, args.retention, args.threshold)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
             print(f"GPU peak allocation: {torch.cuda.max_memory_allocated(device)/2**30:.2f} GiB")
@@ -678,7 +635,6 @@ def main():
             t0 = time.perf_counter()
             result = model.chat(prompt, args.max_tokens, args.temperature, args.seed_words)
             print("ASSISTANT:", result)
-            print(model.reason.report())
             print(f"Generation time: {time.perf_counter()-t0:.3f}s")
         if args.prompt is not None:
             answer(args.prompt)
@@ -690,17 +646,6 @@ def main():
                 break
             if not prompt:
                 break
-            if prompt == "/reason":
-                print(model.reason.report())
-                continue
-            if prompt == "/resetreason":
-                model.reason.reset()
-                print(model.reason.report())
-                continue
-            if prompt in ("/verify 0", "/verify 1"):
-                model.reason.verification = prompt.endswith("1")
-                print(model.reason.report())
-                continue
             answer(prompt)
     except torch.cuda.OutOfMemoryError:
         raise SystemExit("CUDA memory exhausted. Reduce --limit, --order or --vocab and retry.")
