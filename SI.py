@@ -1,655 +1,736 @@
-"""CUDA-first curved-bit BPE instruct model.
-
-Requires a CUDA-enabled PyTorch build and an NVIDIA CUDA-capable GPU.
-File I/O, Unicode splitting and chat control are host operations.
-BPE merge counting/application, corpus expansion, n-gram counts,
-prompt matching, gates, activations and multinomial sampling use tensors.
-Use --device cpu only for diagnostics; CUDA is required by default.
+#!/usr/bin/env python3
+"""Generative Processual Predication (GPP) — original experimental text solver.
+Python 3.10+. Standard library only. Not a fact checker or general reasoning oracle.
+Train an SQLite corpus model, then use retrieval, interpolated n-grams, bounded
+arithmetic, and score-monotonic whole-answer revision.
 """
+from __future__ import annotations
 import argparse
+import ast
+from collections import Counter
+from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 import math
-import os
+import operator
+from pathlib import Path
+import random
 import re
+import sqlite3
+import sys
+import tempfile
 import time
-from array import array
 
-import torch
-
-SEED_PAIRS = [
-    ("hello", "Hello! How can I help you today?"),
-    ("hi", "Hi there! What would you like to talk about?"),
-    ("who are you", "I am a tiny language model built on a simulated logic-gate counter."),
-    ("what can you do", "I can chat in a limited way, using patterns learned from my training text."),
-    ("tell me a story", "Once upon a time, a small circuit learned to count, and it never stopped."),
-    ("thanks", "You're welcome!"),
-]
+BOS, EOS = "<BOS>", "<EOS>"
+TOKEN = re.compile(r"[\w]+(?:['’][\w]+)*|[^\w\s]", re.UNICODE)
+WORDS = re.compile(r"[^\W_]+", re.UNICODE)
+STOP = set("a an the and or of in to is are was were be been it this that these those for on at with from by as what which who why how can could should would do does did you your i me my we our please explain about".split())
 
 
-def norm(s):
-    return " ".join(str(s).split())
+def tokens(s):
+    return [x.lower() for x in TOKEN.findall(s)]
 
+def terms(s):
+    return {x.lower() for x in WORDS.findall(s) if x.lower() not in STOP and len(x) > 1}
 
-def words(s):
-    return set(re.findall(r"[a-z0-9']+", s.lower()))
+def sentences(s):
+    s = re.sub(r"\s+", " ", s).strip()
+    return [x.strip() for x in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", s) if x.strip()]
 
+def render(ts):
+    s = " ".join(ts).strip()
+    s = re.sub(r"\s+([.,;:!?%\)\]])", r"\1", s)
+    s = re.sub(r"([\(\[])\s+", r"\1", s)
+    s = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m[1]+m[2].upper(), s)
+    return s
 
-def _text(value):
+def text_value(value):
     if isinstance(value, str):
-        return norm(value)
+        return value.strip()
     if isinstance(value, list):
-        # Support text content blocks in message-style datasets.
-        return norm(" ".join(
-            str(block.get("text", "")) for block in value
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
-        ))
+        return " ".join(text_value(v) for v in value if isinstance(v, (str, dict)))
+    if isinstance(value, dict):
+        return text_value(value.get("text", value.get("content", value.get("value", ""))))
     return ""
 
+def pairs(obj):
+    """Extract Alpaca, ShareGPT, WizardLM, chat messages, or plain text."""
+    if isinstance(obj, str):
+        if obj.strip():
+            yield "", obj.strip()
+        return
+    if isinstance(obj, list):
+        for x in obj:
+            yield from pairs(x)
+        return
+    if not isinstance(obj, dict):
+        return
+    for key in ("conversation", "conversations", "messages", "dialogue"):
+        conv = obj.get(key)
+        if isinstance(conv, list):
+            history = []
+            for j, turn in enumerate(conv):
+                if isinstance(turn, str):
+                    role, content = ("user" if j % 2 == 0 else "assistant"), turn
+                elif isinstance(turn, dict):
+                    role = str(turn.get("role", turn.get("from", turn.get("speaker", "")))).lower()
+                    content = text_value(turn.get("content", turn.get("value", turn.get("text", ""))))
+                    if not role:
+                        role = "user" if j % 2 == 0 else "assistant"
+                else:
+                    continue
+                if not content:
+                    continue
+                if role in ("human", "user", "instruction", "prompter"):
+                    history.append(content)
+                elif role in ("assistant", "gpt", "bot", "model", "chatgpt"):
+                    if history:
+                        yield "\n".join(history[-3:]), content
+                    history.append(content)
+            return
+    q = text_value(obj.get("instruction") or obj.get("prompt") or obj.get("question"))
+    inp = text_value(obj.get("input"))
+    a = text_value(obj.get("output") or obj.get("response") or obj.get("answer") or obj.get("completion"))
+    if a:
+        yield "\n".join(x for x in (q, inp) if x), a
+        return
+    for key in ("data", "records", "examples", "train"):
+        if isinstance(obj.get(key), list):
+            yield from pairs(obj[key])
+            return
+    a = text_value(obj.get("text"))
+    if a:
+        yield "", a
 
-def _rows(value):
-    if isinstance(value, list):
-        yield from value
-    elif isinstance(value, dict):
-        for key in ("data", "train", "records", "examples", "items"):
-            if isinstance(value.get(key), list):
-                yield from value[key]
+def stream_array(f):
+    """Incrementally parse a top-level JSON array, one record at a time."""
+    dec = json.JSONDecoder()
+    buf, pos, eof = "", 0, False
+    def refill():
+        nonlocal buf, pos, eof
+        buf = buf[pos:]
+        pos = 0
+        block = f.read(65536)
+        eof = not block
+        buf += block
+    def space():
+        nonlocal pos
+        while True:
+            while pos < len(buf) and buf[pos].isspace():
+                pos += 1
+            if pos < len(buf) or eof:
                 return
-        yield value
-    else:
-        raise ValueError("Expected a JSON array or object of training records.")
-
-
-def _records(path):
-    if str(path).lower().endswith(".jsonl"):
-        with open(path, encoding="utf-8-sig") as f:
-            for line in f:
-                if line.strip():
-                    yield from _rows(json.loads(line))
+            refill()
+    refill()
+    space()
+    if pos >= len(buf) or buf[pos] != "[":
+        raise ValueError("Expected a JSON array")
+    pos += 1
+    space()
+    if pos < len(buf) and buf[pos] == "]":
         return
-    with open(path, encoding="utf-8-sig") as f:
-        try:
-            value = json.load(f)
-        except json.JSONDecodeError:
-            # Also accept JSON Lines stored under a .json extension.
-            f.seek(0)
-            for line in f:
-                if line.strip():
-                    yield from _rows(json.loads(line))
-            return
-    yield from _rows(value)
-
-
-def _row_pairs(row):
-    if not isinstance(row, dict):
-        return
-
-    # Alpaca, WizardLM instruction/output, and prompt/response records.
-    prompt = next((_text(row.get(k)) for k in ("instruction", "prompt", "question")
-                   if _text(row.get(k))), "")
-    response = next((_text(row.get(k)) for k in ("output", "response", "answer", "completion")
-                     if _text(row.get(k))), "")
-    if prompt and response:
-        extra = _text(row.get("input"))
-        yield norm(prompt + " " + extra), response
-        return
-
-    # ShareGPT/WizardLM conversations and OpenAI-style messages.
-    messages = row.get("conversations") or row.get("messages") or row.get("conversation")
-    if not isinstance(messages, list):
-        return
-
-    pending = []
-    for turn in messages:
-        if not isinstance(turn, dict):
-            continue
-        role = str(turn.get("from") or turn.get("role") or turn.get("speaker") or "").lower()
-        body = _text(turn.get("value")) or _text(turn.get("content")) or _text(turn.get("text"))
-        if not body:
-            continue
-        if role in ("human", "user", "instruction", "prompter"):
-            pending.append(body)
-        elif role in ("gpt", "assistant", "bot", "model") and pending:
-            yield norm(" ".join(pending)), body
-            pending.clear()
-
-
-def resolve_dataset(dataset):
-    # Relative paths work both from the terminal directory and the script directory.
-    paths = [os.path.abspath(os.path.expanduser(dataset))]
-    if not os.path.isabs(dataset):
-        paths.append(os.path.abspath(os.path.join(os.path.dirname(__file__), dataset)))
-    for path in dict.fromkeys(paths):
-        if os.path.isfile(path):
-            return path
-    raise FileNotFoundError(
-        "Dataset not found. Checked:\n  " + "\n  ".join(dict.fromkeys(paths))
-        + "\nPass the full file path with --dataset."
-    )
-
-
-def load_pairs(dataset, limit, demo=False):
-    if demo:
-        print("Explicit demo mode: six built-in instruction pairs.")
-        return list(SEED_PAIRS)
-
-    path = resolve_dataset(dataset)
-    print("Dataset:", path)
-    pairs = []
-    scanned = skipped = 0
-    example_keys = []
-    for row in _records(path):
-        scanned += 1
-        if not example_keys and isinstance(row, dict):
-            example_keys = sorted(map(str, row.keys()))
-        found = list(_row_pairs(row))
-        if not found:
-            skipped += 1
-        for p, r in found:
-            pairs.append((p, r))
-            if len(pairs) >= limit:
-                break
-        if len(pairs) >= limit:
-            break
-
-    if not pairs:
-        raise ValueError(
-            f"No usable instruction pairs in {path}. Scanned {scanned:,} records. "
-            f"Example keys: {example_keys}. Expected instruction/output, "
-            "prompt/response, or conversations/messages."
-        )
-    print(f"Dataset loader: {len(pairs):,} pairs from {scanned:,} records "
-          f"({skipped:,} unrecognized or empty records).")
-    return pairs
-
-
-def tensor(data, device):
-    if isinstance(data, array):
-        if not len(data):
-            return torch.empty(0, dtype=torch.long, device=device)
-        return torch.frombuffer(data, dtype=torch.int64).to(device=device, copy=True)
-    return torch.as_tensor(data, dtype=torch.long, device=device)
-
-
-class CurvedBit:
-    @staticmethod
-    def out(phase):
-        return (1 - torch.cos(phase)) * 0.5
-
-    @staticmethod
-    def AND(a, b):
-        return a * b
-
-    @staticmethod
-    def OR(a, b):
-        return a + b - a * b
-
-    @staticmethod
-    def NOT(a):
-        return 1 - a
-
-    @staticmethod
-    def XOR(a, b):
-        return a + b - 2 * a * b
-
-
-class StepCounter:
-    """Two-bit synchronous ripple-carry counter, held on the device."""
-    def __init__(self, device):
-        self.q = torch.zeros(2, device=device, dtype=torch.float32)
-
-    def tick(self):
-        q0, q1 = self.q.unbind()
-        one = torch.ones_like(q0)
-        self.q = torch.stack((CurvedBit.XOR(q0, one),
-                              CurvedBit.XOR(q1, CurvedBit.AND(q0, one))))
-        return self.q[0] + 2 * self.q[1]
-
-
-def merge_mask(ids, groups, candidates, replacements):
-    """Merge non-overlapping adjacent pairs, independently per group.
-
-    candidates[i] marks the edge i -> i+1. Consecutive marked edges
-    can overlap (e.g. a a a); keep the first, third, fifth, ...
-    """
-    if ids.numel() < 2:
-        return ids, groups
-    pos = torch.arange(candidates.numel(), device=ids.device)
-    last_false = torch.cummax(
-        torch.where(candidates, -torch.ones_like(pos), pos), dim=0
-    ).values
-    chosen = candidates & (((pos - last_false) % 2) == 1)
-    new = ids.clone()
-    new[:-1] = torch.where(chosen, replacements, ids[:-1])
-    keep = torch.ones_like(ids, dtype=torch.bool)
-    keep[1:] = ~chosen
-    return new[keep], groups[keep]
-
-
-class CudaBPE:
-    def __init__(self, device, target_vocab):
-        self.device = device
-        self.base = target_vocab
-        self.tokens = [bytes([i]) for i in range(256)]
-        self.merges = []
-        self.piece_to_id = {}
-        self.piece_ids = None
-        self.piece_offsets = None
-
-    @staticmethod
-    def pieces(text):
-        return re.findall(r"\s+|[^\s]+", text)
-
-    def _flatten(self, pieces):
-        # Bytes and Unicode preprocessing necessarily start on the host.
-        raw = [p.encode("utf-8") for p in pieces]
-        lengths = tensor([len(p) for p in raw], self.device)
-        raw_bytes = bytearray(b"".join(raw))
-        ids = (torch.frombuffer(raw_bytes, dtype=torch.uint8)
-               .to(device=self.device, dtype=torch.long)
-               if raw_bytes else torch.empty(0, dtype=torch.long, device=self.device))
-        groups = torch.repeat_interleave(
-            torch.arange(len(raw), device=self.device), lengths,
-            output_size=ids.numel()
-        )
-        return ids, groups
-
-    def fit(self, texts, min_frequency=2):
-        # Deduplicate text pieces on the host; count all occurrences on CUDA.
-        occurrences = array("q")
-        for text in texts:
-            for piece in self.pieces(text):
-                occurrences.append(self.piece_to_id.setdefault(piece, len(self.piece_to_id)))
-        pieces = list(self.piece_to_id)
-        weights = torch.bincount(tensor(occurrences, self.device), minlength=len(pieces))
-        del occurrences
-        ids, groups = self._flatten(pieces)
-        print(f"BPE: {len(pieces):,} distinct pieces; {ids.numel():,} bytes")
-        while len(self.tokens) < self.base and ids.numel() > 1:
-            valid = groups[:-1] == groups[1:]
-            keys = (ids[:-1] * self.base + ids[1:])[valid]
-            if not keys.numel():
-                break
-            uniq, inv = torch.unique(keys, sorted=True, return_inverse=True)
-            counts = torch.zeros_like(uniq)
-            counts.scatter_add_(0, inv, weights[groups[:-1][valid]])
-            best = counts.argmax()
-            key, count = torch.stack((uniq[best], counts[best])).tolist()
-            if count < min_frequency:
-                break
-            a, b = divmod(key, self.base)
-            new_id = len(self.tokens)
-            self.tokens.append(self.tokens[a] + self.tokens[b])
-            self.merges.append((a, b, new_id))
-            chosen = valid & (ids[:-1] == a) & (ids[1:] == b)
-            ids, groups = merge_mask(
-                ids, groups, chosen, torch.full_like(ids[:-1], new_id)
-            )
-            if new_id % 250 == 0:
-                print(f"  vocabulary {new_id + 1:,}/{self.base:,}", flush=True)
-
-        self.vocab = len(self.tokens)
-        self.PAD, self.USER, self.ASSIST, self.END = range(self.vocab, self.vocab + 4)
-        self.size = self.vocab + 4
-
-        # Store the final learned encoding of every training piece on-device.
-        lengths = torch.bincount(groups, minlength=len(pieces))
-        lengths = torch.cat((lengths, torch.ones(4, dtype=torch.long, device=self.device)))
-        self.piece_offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=self.device),
-                                       lengths.cumsum(0)))
-        self.piece_ids = torch.cat((ids, tensor(range(self.vocab, self.size), self.device)))
-        self.special_pieces = list(range(len(pieces), len(pieces) + 4))
-
-        # Sparse merge lookup table for new prompts. Lowest merge ID = highest priority.
-        if self.merges:
-            m = tensor(self.merges, self.device)
-            keys = m[:, 0] * self.base + m[:, 1]
-            self.merge_keys, perm = keys.sort()
-            self.merge_ids = m[:, 2][perm]
-        else:
-            self.merge_keys = torch.empty(0, dtype=torch.long, device=self.device)
-            self.merge_ids = self.merge_keys
-        print(f"BPE ready: {self.vocab:,} learned/base tokens + 4 control tokens.")
-
-    def expand(self, piece_indices):
-        """GPU CSR gather: convert training piece identifiers into BPE IDs."""
-        p = tensor(piece_indices, self.device)
-        if not p.numel():
-            return p
-        starts = self.piece_offsets[p]
-        lens = self.piece_offsets[p + 1] - starts
-        ends = lens.cumsum(0)
-        total = int(ends[-1].item())
-        row = torch.repeat_interleave(
-            torch.arange(p.numel(), device=self.device), lens, output_size=total
-        )
-        within = torch.arange(total, device=self.device) - (ends - lens)[row]
-        return self.piece_ids[starts[row] + within]
-
-    def encode(self, text):
-        """Apply learned BPE merges on-device, including unseen Unicode text."""
-        pieces = self.pieces(text)
-        if not pieces:
-            return torch.empty(0, dtype=torch.long, device=self.device)
-        if all(p in self.piece_to_id for p in pieces):
-            return self.expand([self.piece_to_id[p] for p in pieces])
-        ids, groups = self._flatten(pieces)
-        if not self.merge_keys.numel():
-            return ids
-        sentinel = self.base
-        while ids.numel() > 1:
-            keys = ids[:-1] * self.base + ids[1:]
-            idx = torch.searchsorted(self.merge_keys, keys)
-            safe = idx.clamp(max=self.merge_keys.numel() - 1)
-            valid = ((idx < self.merge_keys.numel()) &
-                     (self.merge_keys[safe] == keys) &
-                     (groups[:-1] == groups[1:]))
-            ranks = torch.where(valid, self.merge_ids[safe], sentinel)
-            if not bool(valid.any().item()):
-                break
-            best = torch.full((len(pieces),), sentinel, device=self.device, dtype=torch.long)
-            best.scatter_reduce_(0, groups[:-1], ranks, reduce="amin", include_self=True)
-            chosen = valid & (ranks == best[groups[:-1]])
-            ids, groups = merge_mask(ids, groups, chosen, ranks)
-        return ids
-
-    def decode(self, ids):
-        return b"".join(self.tokens[i] for i in ids.tolist()
-                        if 0 <= i < self.vocab).decode("utf-8", errors="replace")
-
-
-class SparsePromptIndex:
-    """Original word-set Jaccard retrieval with GPU scoring."""
-    def __init__(self, pairs, device):
-        self.device = device
-        self.word_ids = {}
-        flat, lengths = array("q"), array("q")
-        self.answers = []
-        for p, r in pairs:
-            pw = words(p)
-            for w in pw:
-                flat.append(self.word_ids.setdefault(w, len(self.word_ids)))
-            lengths.append(len(pw))
-            self.answers.append(r)
-        self.terms = tensor(flat, device)
-        self.lengths = tensor(lengths, device)
-        self.rows = torch.repeat_interleave(
-            torch.arange(len(pairs), device=device), self.lengths,
-            output_size=len(flat)
-        )
-
-    def retrieve(self, prompt):
-        pw = words(prompt)
-        if not pw:
-            return None
-        ids = [self.word_ids[w] for w in pw if w in self.word_ids]
-        if not ids:
-            return None
-        mask = torch.zeros(len(self.word_ids), dtype=torch.bool, device=self.device)
-        mask[tensor(ids, self.device)] = True
-        matches = torch.zeros_like(self.lengths)
-        matches.scatter_add_(0, self.rows, mask[self.terms].long())
-        scores = matches.float() / (self.lengths + len(pw) - matches).clamp_min(1)
-        best = scores.argmax()
-        if float(scores[best].item()) <= 0.15:
-            return None
-        return self.answers[int(best.item())]
-
-
-class SparseContexts:
-    """Exact suffix trie and compact count tables; no context hashes.
-
-    At order k an edge (suffix_row, older_token) uniquely identifies
-    a k-token context. Edges and count keys are sorted CUDA int64s.
-    Memory grows with observed contexts, not vocab**order.
-    """
-    def __init__(self, tokenizer, order):
-        self.bpe, self.order = tokenizer, order
-        self.device, self.size = tokenizer.device, tokenizer.size
-        self.edges, self.rows = [], []
-
-    def fit(self, pairs):
-        b = self.bpe
-        pp, pu, pa, pe = b.special_pieces
-        # Only piece identifiers are assembled in Python; token expansion is GPU.
-        pieces = array("q")
-        for prompt, answer in pairs:
-            pieces.extend([pp] * self.order + [pu])
-            pieces.extend(b.piece_to_id[p] for p in b.pieces(prompt))
-            pieces.append(pa)
-            pieces.extend(b.piece_to_id[p] for p in b.pieces(answer))
-            pieces.append(pe)
-        stream = b.expand(pieces)
-        del pieces
-        positions = (stream != b.PAD).nonzero(as_tuple=True)[0]
-        targets = stream[positions]
-        row = torch.zeros_like(targets)
-        nrows = 1
-        allow = (targets < b.vocab) | (targets == b.END)
-        print(f"Training: {targets.numel():,} token events")
-        for k in range(self.order + 1):
-            if k:
-                # Add the next older token to the exact suffix identifier.
-                older = stream[positions - k]
-                if nrows > (2**63 - 1) // self.size:
-                    raise OverflowError("Context keys exceed 64-bit range.")
-                keys = row * self.size + older
-                edges, row = torch.unique(keys, sorted=True, return_inverse=True)
-                self.edges.append(edges)
-                nrows = edges.numel()
-                del keys, older
-            if nrows > (2**63 - 1) // self.size:
-                raise OverflowError("Count keys exceed 64-bit range.")
-            keys = row[allow] * self.size + targets[allow]
-            unique, counts = torch.unique(keys, sorted=True, return_counts=True)
-            row_ids = torch.div(unique, self.size, rounding_mode="floor")
-            cols = unique.remainder(self.size)
-            lengths = torch.bincount(row_ids, minlength=nrows)
-            offsets = torch.cat((torch.zeros(1, dtype=torch.long, device=self.device),
-                                 lengths.cumsum(0)))
-            # The original instruction weight is 3 for every training event.
-            self.rows.append((offsets, cols, (counts.float() * 3).log()))
-            print(f"  order {k}: {nrows:,} contexts; {cols.numel():,} transitions", flush=True)
-            del keys, unique, counts, row_ids, lengths
-
-    def candidates(self, ctx):
-        row = torch.zeros((), dtype=torch.long, device=self.device)
-        best = self._row(0, row)
-        for k, edges in enumerate(self.edges, 1):
-            if k > ctx.numel() or not edges.numel():
-                break
-            key = row * self.size + ctx[-k]
-            idx = torch.searchsorted(edges, key)
-            safe = idx.clamp(max=edges.numel() - 1)
-            if not bool(((idx < edges.numel()) & (edges[safe] == key)).item()):
-                break
-            row = idx
-            candidate = self._row(k, row)
-            if candidate[0].numel():
-                best = candidate
-        return best
-
-    def _row(self, order, row):
-        offsets, cols, logs = self.rows[order]
-        # Sparse tensor slicing requires host-side scalar bounds in PyTorch.
-        lo, hi = offsets[row + torch.arange(2, device=self.device)].tolist()
-        return cols[lo:hi], logs[lo:hi]
-
-
-class InstructLM:
-    def __init__(self, bpe, order=5, curvature=1.7):
-        self.bpe = bpe
-        self.n = order
-        self.curvature = curvature
-        self.device = bpe.device
-        # Keep the original special-token high-bit convention.
-        width = max(9, (bpe.vocab - 1).bit_length() + 1)
-        ids = torch.arange(bpe.size, device=self.device, dtype=torch.long)
-        values = torch.where(ids < bpe.vocab, ids, (1 << (width - 1)) + ids - bpe.vocab)
-        shifts = torch.arange(width, device=self.device)
-        bits = ((values[:, None] >> shifts) & 1).float()
-        self.bits = CurvedBit.out((bits + bits.roll(-1, dims=1)) * (math.pi / 2))
-        self.table = SparseContexts(bpe, order)
-
-    def finetune(self, pairs):
-        self.table.fit(pairs)
-        self.index = SparsePromptIndex(pairs, self.device)
-
-    def _sample(self, ctx, temp, phase):
-        candidates, log_counts = self.table.candidates(ctx)
-        if not candidates.numel():
-            return torch.full((1,), self.bpe.END, dtype=torch.long, device=self.device)
-        context = self.bits[ctx].mean(dim=0)
-        candidate_bits = self.bits[candidates]
-        activation = CurvedBit.out(phase * (math.pi / 2))
-        agree = CurvedBit.NOT(CurvedBit.XOR(context, candidate_bits)).mean(dim=1)
-        gate = CurvedBit.OR(CurvedBit.AND(activation, agree),
-                            CurvedBit.AND(1 - activation, 1 - agree))
-        t = temp * (1 + 0.25 * activation)
-        logits = (log_counts + self.curvature * gate) / t
-        probs = torch.softmax(logits, dim=0)
-        selected = torch.multinomial(probs, 1)
-        return candidates[selected]
-
-    @torch.no_grad()
-    def chat(self, prompt, max_tokens=512, temp=0.7, seed_words=3):
-        b = self.bpe
-        prompt = norm(prompt)
-        hit = self.index.retrieve(prompt) if seed_words else None
-        seed = b.encode(" ".join(hit.split()[:seed_words])) if hit else tensor([], self.device)
-        seed = seed[:max_tokens]
-        reply = torch.empty(max_tokens, dtype=torch.long, device=self.device)
-        length = seed.numel()
-        reply[:length] = seed
-        ctx = torch.cat((torch.full((self.n,), b.PAD, device=self.device, dtype=torch.long),
-                         tensor([b.USER], self.device), b.encode(prompt),
-                         tensor([b.ASSIST], self.device), seed))[-self.n:]
-        clock = StepCounter(self.device)
-        while length < max_tokens:
-            phase = clock.tick()
-            token = self._sample(ctx, temp, phase)
-            if int(token.item()) == b.END:
-                break
-            reply[length:length+1] = token
-            length += 1
-            ctx = torch.cat((ctx[1:], token))
-        return b.decode(reply[:length])
-
-
-@torch.no_grad()
-def self_test(device):
-    # Repeated equal-symbol merges must not overlap or cross piece boundaries.
-    ids = tensor([97, 97, 97, 97, 97, 97, 97], device)
-    groups = tensor([0, 0, 0, 0, 0, 1, 1], device)
-    valid = groups[:-1] == groups[1:]
-    merged, g = merge_mask(ids, groups, valid, torch.full_like(ids[:-1], 256))
-    assert merged.tolist() == [256, 256, 97, 256]
-    assert g.tolist() == [0, 0, 0, 1]
-    clock = StepCounter(device)
-    assert [int(clock.tick().item()) for _ in range(4)] == [1, 2, 3, 0]
-    bpe = CudaBPE(device, 320)
-    bpe.fit(t for pair in SEED_PAIRS for t in pair)
-    for sample in ("hello", "hello café 🌍", "aaaaaa", "  X\nY"):
-        assert bpe.decode(bpe.encode(sample)) == sample
-    model = InstructLM(bpe, 5, 1.7)
-    model.finetune(SEED_PAIRS)
-    assert model.bits.device == device or model.bits.device.type == device.type
-    assert model.index.retrieve("hello") == SEED_PAIRS[0][1]
-    # Verify exact order-five counts against a separate host reference.
-    from collections import Counter
-    expected = Counter()
-    for prompt, answer in SEED_PAIRS:
-        ids = ([bpe.PAD] * 5 + [bpe.USER] + bpe.encode(prompt).tolist()
-               + [bpe.ASSIST] + bpe.encode(answer).tolist() + [bpe.END])
-        for i in range(5, len(ids)):
-            if ids[i] < bpe.vocab or ids[i] == bpe.END:
-                expected[(tuple(ids[i-5:i]), ids[i])] += 3
-    for context, _ in expected:
-        cols, logs = model.table.candidates(tensor(context, device))
-        actual = dict(zip(cols.tolist(), logs.exp().round().long().tolist()))
-        want = {t: n for (c, t), n in expected.items() if c == context}
-        assert actual == want, (context, actual, want)
-    print("Sample:", model.chat("hello", max_tokens=32))
-    print("Self-test passed on", device)
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dataset", default="alpaca_gpt4_data.json")
-    p.add_argument("--vocab", type=int, default=18000)
-    p.add_argument("--limit", type=int, default=1000000)
-    p.add_argument("--order", type=int, default=5)
-    p.add_argument("--curvature", type=float, default=1.7)
-    p.add_argument("--temperature", type=float, default=.7)
-    p.add_argument("--max-tokens", type=int, default=512)
-    p.add_argument("--seed-words", type=int, default=3)
-    p.add_argument("--device", default="cuda", help="cuda, cuda:0, or cpu for diagnostics")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--prompt", help="Generate once and exit")
-    p.add_argument("--demo", action="store_true", help="Use built-in demo pairs only")
-    p.add_argument("--inspect-dataset", action="store_true", help="Check dataset loading without training")
-    p.add_argument("--self-test", action="store_true", help="Test small BPE, gates and context model")
-    args = p.parse_args()
-    if (args.vocab < 256 or args.vocab > 1000000 or args.order < 1 or
-        args.temperature <= 0 or args.max_tokens < 1 or args.limit < 1 or
-        args.seed_words < 0 or not math.isfinite(args.curvature) or
-        not math.isfinite(args.temperature)):
-        p.error("Invalid vocabulary, order, temperature, curvature or token/record limit.")
-    if args.inspect_dataset:
-        try:
-            pairs = load_pairs(args.dataset, args.limit, args.demo)
-        except (OSError, ValueError, UnicodeError) as e:
-            p.error(str(e))
-        print(f"Dataset check passed: {len(pairs):,} instruction pairs.")
-        return
-    device = torch.device(args.device)
-    if device.type == "cuda":
-        if not torch.cuda.is_available():
-            p.error("CUDA is not available. Install a CUDA-enabled PyTorch build and NVIDIA driver.")
-        print("CUDA:", torch.cuda.get_device_name(device))
-        torch.cuda.reset_peak_memory_stats(device)
-    elif device.type == "cpu":
-        print("CPU diagnostic mode (not CUDA).")
-    else:
-        p.error("Choose cuda or cpu.")
-    torch.manual_seed(args.seed)
-    start = time.perf_counter()
-    if args.self_test:
-        self_test(device)
-        return
-    try:
-        pairs = load_pairs(args.dataset, args.limit, args.demo)
-    except (OSError, ValueError, UnicodeError) as e:
-        p.error(str(e))
-    print(f"Loaded {len(pairs):,} instruction pairs.")
-    try:
-        with torch.no_grad():
-            bpe = CudaBPE(device, args.vocab)
-            bpe.fit(t for pair in pairs for t in pair)
-            model = InstructLM(bpe, args.order, args.curvature)
-            model.finetune(pairs)
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-            print(f"GPU peak allocation: {torch.cuda.max_memory_allocated(device)/2**30:.2f} GiB")
-        print(f"Ready in {time.perf_counter()-start:.2f}s.")
-        def answer(prompt):
-            t0 = time.perf_counter()
-            result = model.chat(prompt, args.max_tokens, args.temperature, args.seed_words)
-            print("ASSISTANT:", result)
-            print(f"Generation time: {time.perf_counter()-t0:.3f}s")
-        if args.prompt is not None:
-            answer(args.prompt)
-            return
+    while True:
+        space()
         while True:
             try:
-                prompt = input("USER: ").strip()
-            except (EOFError, KeyboardInterrupt):
+                value, end = dec.raw_decode(buf, pos)
+                pos = end
                 break
-            if not prompt:
-                break
-            answer(prompt)
-    except torch.cuda.OutOfMemoryError:
-        raise SystemExit("CUDA memory exhausted. Reduce --limit, --order or --vocab and retry.")
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                refill()
+        yield value
+        space()
+        if pos >= len(buf):
+            raise ValueError("Unterminated JSON array")
+        char = buf[pos]
+        pos += 1
+        if char == "]":
+            return
+        if char != ",":
+            raise ValueError("Expected comma in JSON array")
+
+def raw_records(path):
+    """Read JSON arrays incrementally, JSONL line by line, or plain text."""
+    with open(path, encoding="utf-8-sig") as f:
+        ext = Path(path).suffix.lower()
+        if ext in (".jsonl", ".ndjson"):
+            for number, line in enumerate(f, 1):
+                if line.strip():
+                    try:
+                        yield json.loads(line)
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"Malformed JSONL line {number}: {e}") from e
+        elif ext == ".json":
+            first = next((c for c in iter(lambda: f.read(1), "") if not c.isspace()), "")
+            f.seek(0)
+            if first == "[":
+                yield from stream_array(f)
+            else:
+                yield json.load(f)
+        else:
+            for line in f:
+                if line.strip():
+                    yield line.strip()
 
 
-if __name__ == "__main__":
+def records(path):
+    """Compatibility loader for WizardLM, ShareGPT and other formats."""
+    for obj in raw_records(path):
+        yield from pairs(obj)
+
+
+def alpaca_pairs(obj):
+    """Accept Alpaca instruction/input/output records, including wrapped lists."""
+    if isinstance(obj, list):
+        for entry in obj:
+            yield from alpaca_pairs(entry)
+        return
+    if not isinstance(obj, dict):
+        return
+    if "instruction" in obj and "output" in obj:
+        instruction = text_value(obj["instruction"])
+        context = text_value(obj.get("input", ""))
+        answer = text_value(obj["output"])
+        if instruction and answer:
+            prompt = instruction
+            if context:
+                prompt += "\n" + context
+            yield prompt, answer
+        return
+    for key in ("data", "records", "examples", "train"):
+        if isinstance(obj.get(key), list):
+            yield from alpaca_pairs(obj[key])
+            return
+
+
+def load_alpaca(path="alpaca_data.json"):
+    """Stream local Alpaca pairs, never substitute demonstration data."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Alpaca dataset not found: {path}. "
+            "Place alpaca_data.json in the current directory or supply --data PATH."
+        )
+    if path.suffix.lower() not in (".json", ".jsonl", ".ndjson"):
+        raise ValueError("Alpaca dataset must be JSON, JSONL or NDJSON.")
+    loaded = 0
+    for obj in raw_records(path):
+        for prompt, answer in alpaca_pairs(obj):
+            loaded += 1
+            yield prompt, answer
+    if not loaded:
+        raise ValueError(
+            "No usable Alpaca instruction/output pairs found. "
+            "For a different dataset structure, try --format auto."
+        )
+
+def overlap(a, b):
+    return len(a & b) / max(1, len(a | b))
+
+@dataclass(frozen=True)
+class Source:
+    id: int
+    question: str
+    answer: str
+
+@dataclass
+class Candidate:
+    text: str
+    origin: str
+    source_ids: tuple[int, ...] = ()
+
+@dataclass
+class Evaluation:
+    candidate: Candidate
+    total: float
+    metrics: dict = field(default_factory=dict)
+
+class Corpus:
+    def __init__(self, db):
+        self.db = sqlite3.connect(db)
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA cache_size=-32768")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gram(n INTEGER, ctx TEXT, tok TEXT, c INTEGER,
+            PRIMARY KEY(n,ctx,tok)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS doc(id INTEGER PRIMARY KEY, question TEXT, answer TEXT);
+        CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(question, answer);
+        """)
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    @property
+    def order(self):
+        row = self.db.execute("SELECT v FROM meta WHERE k='order'").fetchone()
+        return int(row[0]) if row else 0
+
+    def train(self, data, order=5, limit=0, batch_limit=150000):
+        if not 1 <= order <= 10:
+            raise ValueError("Order must be 1–10")
+        if self.order or self.db.execute("SELECT 1 FROM doc LIMIT 1").fetchone():
+            raise ValueError("Database already contains a model; choose a new database filename.")
+        cache = Counter()
+        docs = []
+        count = 0
+        start = time.monotonic()
+        def flush():
+            self.db.executemany(
+                "INSERT INTO gram VALUES(?,?,?,?) ON CONFLICT(n,ctx,tok) DO UPDATE SET c=c+excluded.c",
+                ((n, ctx, t, c) for (n, ctx, t), c in cache.items()))
+            self.db.executemany("INSERT INTO doc VALUES(?,?,?)", docs)
+            self.db.executemany("INSERT INTO search(rowid,question,answer) VALUES(?,?,?)", docs)
+            cache.clear()
+            docs.clear()
+        try:
+            self.db.execute("BEGIN")
+            for q, a in data:
+                if not a.strip():
+                    continue
+                count += 1
+                docs.append((count, q, a))
+                # Every answer has an explicit beginning and end; no cross-record leakage.
+                seq = [BOS]*(order-1) + tokens(a) + [EOS]
+                for i in range(order-1, len(seq)):
+                    for n in range(1, order+1):
+                        ctx = " ".join(seq[i-n+1:i]) if n > 1 else ""
+                        cache[(n, ctx, seq[i])] += 1
+                if len(cache) >= batch_limit or len(docs) >= 500:
+                    flush()
+                if count % 1000 == 0:
+                    print(f"Indexed {count:,} records | {count/max(.001,time.monotonic()-start):.1f}/s", file=sys.stderr)
+                if limit and count >= limit:
+                    break
+            if not count:
+                raise ValueError("No usable records. Check dataset format.")
+            flush()
+            self.db.execute("INSERT INTO meta VALUES('order',?)", (str(order),))
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.stats.cache_clear()
+        self.count.cache_clear()
+        return count
+
+    @lru_cache(maxsize=16000)
+    def stats(self, n, ctx):
+        total, distinct = self.db.execute(
+            "SELECT COALESCE(SUM(c),0),COUNT(*) FROM gram WHERE n=? AND ctx=?", (n, ctx)).fetchone()
+        top = self.db.execute(
+            "SELECT tok,c FROM gram WHERE n=? AND ctx=? ORDER BY c DESC,tok LIMIT 48", (n,ctx)).fetchall()
+        return total, distinct, dict(top)
+
+    @lru_cache(maxsize=50000)
+    def count(self, n, ctx, t):
+        row = self.db.execute("SELECT c FROM gram WHERE n=? AND ctx=? AND tok=?", (n,ctx,t)).fetchone()
+        return row[0] if row else 0
+
+    def levels(self, hist):
+        entries = []
+        for n in range(1, min(self.order, len(hist)+1)+1):
+            ctx = " ".join(hist[-(n-1):]) if n > 1 else ""
+            total, distinct, top = self.stats(n, ctx)
+            if total:
+                # Reliability discounts sparse contexts; higher orders are otherwise favored.
+                weight = n*n * total/(total+4*distinct)
+                entries.append((n,ctx,total,weight,top))
+        return entries
+
+    def probability(self, hist, t, levels=None):
+        ls = self.levels(hist) if levels is None else levels
+        den = sum(x[3] for x in ls)
+        if not den:
+            return 1e-12
+        p = sum(w * (top[t] if t in top else self.count(n,ctx,t))/total
+                for n,ctx,total,w,top in ls)/den
+        return max(p, 1e-12)
+
+    def likelihood(self, answer):
+        ts = tokens(answer)
+        if not ts:
+            return 0.0
+        hist = [BOS]*(self.order-1)
+        loss = 0.0
+        # Bounded evaluation for very long retrieved documents.
+        for t in ts[:350]:
+            loss -= math.log(self.probability(hist,t))
+            hist.append(t)
+        return math.exp(-loss/min(len(ts),350))
+
+    def retrieve(self, problem, k=7):
+        words = sorted(terms(problem), key=lambda x: (-len(x),x))[:32]
+        if not words:
+            return []
+        query = " OR ".join('"'+w.replace('"','""')+'"' for w in words)
+        rows = self.db.execute("""
+            SELECT d.id,d.question,d.answer FROM search JOIN doc d ON search.rowid=d.id
+            WHERE search MATCH ? ORDER BY bm25(search, 2.0, 1.0) LIMIT ?
+        """, (query,k)).fetchall()
+        return [Source(*r) for r in rows]
+
+    def generate(self, problem, rng, length=100, temperature=.8, prefix=""):
+        hint = terms(problem)
+        hist = [BOS]*(self.order-1) + tokens(prefix)
+        out = tokens(prefix)
+        for _ in range(max(0,length-len(out))):
+            ls = self.levels(hist)
+            choices = set().union(*(set(x[4]) for x in ls)) if ls else set()
+            choices.discard(BOS)
+            if len(out) < 10:
+                choices.discard(EOS)
+            if not choices:
+                break
+            ranked = []
+            for t in sorted(choices):
+                p = self.probability(hist,t,ls)
+                # Relevance bonus, not a claim of truth.
+                if t in hint:
+                    p *= 1.65
+                if t not in (EOS,".",",",";",":") and out[-12:].count(t) >= 3:
+                    p *= .12
+                if len(out)>=3 and t == out[-1] == out[-2]:
+                    p *= .02
+                ranked.append((t,p))
+            ranked.sort(key=lambda x: (-x[1],x[0]))
+            pool = ranked[:24]
+            t = rng.choices([x[0] for x in pool],
+                            weights=[x[1]**(1/max(.1,temperature)) for x in pool])[0]
+            if t == EOS:
+                break
+            out.append(t)
+            hist.append(t)
+        result = render(out)
+        if result and result[-1] not in ".!?":
+            # Prefer a naturally closed sentence instead of fabricating a conclusion.
+            j=max(result.rfind("."),result.rfind("!"),result.rfind("?"))
+            if j >= 20:
+                result=result[:j+1]
+        return result
+
+# Restricted arithmetic parser, no eval or arbitrary code execution.
+OPS = {ast.Add:operator.add,ast.Sub:operator.sub,ast.Mult:operator.mul,
+       ast.Div:operator.truediv,ast.FloorDiv:operator.floordiv,
+       ast.Mod:operator.mod,ast.Pow:operator.pow}
+def arithmetic(problem):
+    s = problem.strip().rstrip("?").strip()
+    s = re.sub(r"^(?:calculate|compute|evaluate|what is|solve)\s+", "", s, flags=re.I)
+    s = s.replace("×","*").replace("÷","/").replace("^","**")
+    if not re.fullmatch(r"[\d\s+*/%().\-]+",s) or len(s)>150:
+        return None
+    try:
+        tree = ast.parse(s,mode="eval")
+        if sum(1 for _ in ast.walk(tree))>80:
+            return None
+        def visit(n):
+            if isinstance(n,ast.Constant) and type(n.value) in (int,float):
+                r=n.value
+            elif isinstance(n,ast.UnaryOp) and type(n.op) in (ast.UAdd,ast.USub):
+                r=visit(n.operand)*(1 if isinstance(n.op,ast.UAdd) else -1)
+            elif isinstance(n,ast.BinOp) and type(n.op) in OPS:
+                a,b=visit(n.left),visit(n.right)
+                if isinstance(n.op,ast.Pow) and abs(b)>100:
+                    raise ValueError("Exponent too large")
+                r=OPS[type(n.op)](a,b)
+            else:
+                raise ValueError("Unsupported expression")
+            if type(r) not in (int,float) or abs(r)>1e100 or not math.isfinite(r):
+                raise ValueError("Result outside numeric bounds")
+            return r
+        value=visit(tree.body)
+        return f"{s} = {value}"
+    except (SyntaxError, ValueError, ArithmeticError, TypeError):
+        return None
+
+class Solver:
+    def __init__(self, corpus, seed=42, width=8, revisions=5, max_tokens=140, temperature=.8):
+        self.corpus=corpus
+        self.rng=random.Random(seed)
+        self.width=max(2,width)
+        self.revisions=max(0,revisions)
+        self.max_tokens=max(20,max_tokens)
+        self.temperature=temperature
+
+    def source_units(self, sources):
+        units=[]
+        for d in sources:
+            for s in sentences(d.answer)[:30]:
+                if 5<=len(tokens(s))<=100:
+                    units.append((s,d.id,terms(s)))
+        return units
+
+    def evaluate(self, candidate, problem, units, sources):
+        a=candidate.text
+        ss=sentences(a)
+        q=terms(problem)
+        at=terms(a)
+        cover=len(q&at)/max(1,len(q))
+        support=[]
+        for s in ss:
+            st=terms(s)
+            support.append(max((len(st&u)/max(1,len(st)) for _,_,u in units),default=0))
+        ground=sum(support)/max(1,len(support))
+        affinity={d.id: len(q&terms(d.question))/max(1,len(q)) for d in sources}
+        relevant_support=[]
+        for s in ss:
+            st=terms(s)
+            relevant_support.append(max((len(st&u)/max(1,len(st)) * affinity.get(sid,0)
+                                         for _,sid,u in units),default=0))
+        relevance=sum(relevant_support)/max(1,len(relevant_support))
+        repeat=0.0
+        for i,s in enumerate(ss):
+            repeat+=max((overlap(terms(s),terms(other)) for other in ss[:i]),default=0)
+        repeat/=max(1,len(ss)-1)
+        transition=sum(min(1., 3*overlap(terms(x),terms(y))) for x,y in zip(ss,ss[1:]))/max(1,len(ss)-1) if len(ss)>1 else .5
+        end=float(bool(a and a[-1] in ".!?"))
+        n=len(tokens(a))
+        length=min(1,n/25)*min(1,self.max_tokens/max(1,n))
+        # Surface-level consistency: overlap of positive/negative statements, not logical entailment.
+        neg={"not","never","no","cannot","n't"}
+        conflict=0.0
+        for i,s in enumerate(ss):
+            for y in ss[:i]:
+                sx,sy=set(tokens(s)),set(tokens(y))
+                if bool(sx&neg)!=bool(sy&neg) and overlap(sx-neg,sy-neg)>.70:
+                    conflict+=1
+        conflict=min(1,conflict/max(1,len(ss)))
+        likelihood=self.corpus.likelihood(a)
+        metrics={"exterior_probability":likelihood,"topic_coverage":cover,
+                 "lexical_support":ground,"source_question_relevance":relevance,"transition":transition,
+                 "completion":end,"length_fit":length,
+                 "redundancy":repeat,"possible_conflict":conflict}
+        total=.10*likelihood+.23*cover+.20*ground+.25*relevance+.07*transition+.05*end+.10*length-.20*repeat-.30*conflict
+        return Evaluation(candidate,total,metrics)
+
+    def revise(self, current, problem, units, sources):
+        a=current.text
+        ss=sentences(a)
+        missing=terms(problem)-terms(a)
+        ranked=sorted(units,key=lambda u:(len(u[2]&missing),len(u[2]&terms(problem)),overlap(u[2],terms(a))),reverse=True)
+        # Add a relevant, nonduplicate sentence; or replace one weak sentence.
+        for s,sid,st in ranked[:self.width]:
+            if not st or max((overlap(st,terms(x)) for x in ss),default=0)>.78:
+                continue
+            if not (st&terms(problem) or st&terms(a)):
+                continue
+            ids=tuple(sorted(set(current.source_ids+(sid,))))
+            if len(tokens(a+" "+s))<=self.max_tokens:
+                yield Candidate(a+" "+s,"evidence-merge",ids)
+                # Insert where neighboring sentences share the most vocabulary.
+                if len(ss)>1:
+                    j=max(range(len(ss)+1),key=lambda i:
+                          (overlap(st,terms(ss[i-1])) if i else 0)+
+                          (overlap(st,terms(ss[i])) if i<len(ss) else 0))
+                    yield Candidate(" ".join(ss[:j]+[s]+ss[j:]),"evidence-insert",ids)
+            if len(ss)>1:
+                weakest=min(range(len(ss)),key=lambda i:len(terms(ss[i])&terms(problem)))
+                revised=" ".join(ss[:weakest]+[s]+ss[weakest+1:])
+                if len(tokens(revised))<=self.max_tokens:
+                    yield Candidate(revised,"sentence-replacement",ids)
+        if len(ss)>1:
+            for i in range(len(ss)):
+                yield Candidate(" ".join(ss[:i]+ss[i+1:]),"deductive-pruning",current.source_ids)
+        # Whole-solution regeneration, including a continuation from the existing first sentence.
+        for i in range(2):
+            prefix=ss[0] if i and ss and len(tokens(ss[0]))<self.max_tokens//2 else ""
+            generated=self.corpus.generate(problem,self.rng,self.max_tokens,self.temperature,prefix)
+            if generated:
+                yield Candidate(generated,"generative-revision",current.source_ids if prefix else ())
+
+    def solve(self, problem):
+        math_result=arithmetic(problem)
+        if math_result:
+            return {"answer": math_result,"method":"bounded-arithmetic","trace":[],"metrics":{},"sources":[],"status":"computed"}
+        sources=self.corpus.retrieve(problem)
+        units=self.source_units(sources)
+        q=terms(problem)
+        candidates=[]
+        for d in sources:
+            keep=[]
+            for s in sentences(d.answer):
+                if len(tokens(" ".join(keep+[s])))>self.max_tokens: break
+                keep.append(s)
+            if keep:
+                candidates.append(Candidate(" ".join(keep),"retrieval",(d.id,)))
+        for _ in range(self.width):
+            a=self.corpus.generate(problem,self.rng,self.max_tokens,self.temperature)
+            if a:
+                candidates.append(Candidate(a,"ngram-generation"))
+        if not candidates:
+            return {"answer":"No candidate could be constructed.","method":"abstain","trace":[],"metrics":{},"sources":[],"status":"insufficient"}
+        # Without useful corpus overlap, avoid presenting random text as an answer.
+        if not sources or not any(terms(d.question+" "+d.answer)&q for d in sources):
+            return {"answer":"The indexed dataset does not contain enough relevant context to answer this reliably.","method":"abstain","trace":[],"metrics":{},"sources":[],"status":"insufficient"}
+        seen=set()
+        def rank(cands):
+            results=[]
+            for c in cands:
+                key=c.text.casefold()
+                if key in seen or not c.text.strip(): continue
+                seen.add(key)
+                results.append(self.evaluate(c,problem,units,sources))
+            return sorted(results,key=lambda r:r.total,reverse=True)[:self.width]
+        beam=rank(candidates)
+        best=beam[0]
+        trace=[{"round":0,"score":round(best.total,6),"method":best.candidate.origin,"delta":0.0}]
+        for step in range(1,self.revisions+1):
+            new=rank(c for parent in beam[:min(3,len(beam))]
+                     for c in self.revise(parent.candidate,problem,units,sources))
+            if not new:
+                break
+            merged=sorted(beam+new,key=lambda r:r.total,reverse=True)[:self.width]
+            gain=merged[0].total-best.total
+            beam=merged
+            if gain<=1e-6:
+                trace.append({"round":step,"score":round(best.total,6),"method":"converged","delta":0.0})
+                break
+            best=beam[0]
+            trace.append({"round":step,"score":round(best.total,6),"method":best.candidate.origin,"delta":round(gain,6)})
+        # Evidence references are actual retrieved text, not verification of its truth.
+        matches=[]
+        for s in sentences(best.candidate.text):
+            st=terms(s)
+            if not st: continue
+            score,sid,excerpt=max(((len(st&u)/len(st),i,p) for p,i,u in units),default=(0,0,""))
+            if score>=.65:
+                matches.append({"sentence":s,"source_id":sid,"excerpt":excerpt,"lexical_overlap":round(score,3)})
+        status="dataset-supported draft" if best.metrics["lexical_support"]>=.8 else "partly supported draft"
+        if best.metrics["possible_conflict"]>0:
+            status="unresolved possible conflict"
+        return {"answer":best.candidate.text,"method":best.candidate.origin,
+                "score":round(best.total,6),"metrics":{k:round(v,6) for k,v in best.metrics.items()},
+                "trace":trace,"sources":matches,"status":status,
+                "note":"Corpus overlap is not independent fact-checking; coherence and conflict scores are heuristics."}
+
+def display(result, trace=False, show_sources=False, as_json=False):
+    if as_json:
+        print(json.dumps(result,ensure_ascii=False,indent=2))
+        return
+    print("\n"+result["answer"])
+    print(f"\n[{result['status']}] {result['method']}")
+    if "score" in result: print(f"Objective: {result['score']:.4f}")
+    if trace:
+        for r in result["trace"]:
+            print(f"  Round {r['round']:02d} | objective {r['score']:.6f} | change {r['delta']:+.6f} | {r['method']}")
+        for k,v in result["metrics"].items(): print(f"  {k}: {v:.4f}")
+    if show_sources:
+        for row in result["sources"]:
+            print(f"  Record #{row['source_id']} | overlap={row['lexical_overlap']:.3f}: {row['excerpt']}")
+    if result.get("note"): print(result["note"])
+    print()
+
+def selftest():
+    # Synthetic test fixtures are never used for normal model training.
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        data = [
+            {"instruction": "How can generative revision reduce fragmentation?",
+             "input": "", "output": "Start with a complete candidate answer. Detect redundant sentences and retrieve supporting passages. Recheck the whole answer after each revision."},
+            {"instruction": "Summarize the notes.", "input": "Solar energy and storage",
+             "output": "Solar panels generate electricity from sunlight. Batteries store electricity for later use."},
+            {"instruction": "Explain interpolation.", "input": "",
+             "output": "Interpolation combines several estimates into a weighted result."},
+            {"instruction": "", "input": "", "output": "Invalid record"},
+        ]
+        dataset = p / "alpaca_data.json"
+        dataset.write_text(json.dumps(data), encoding="utf-8")
+        parsed = list(load_alpaca(dataset))
+        assert len(parsed) == 3
+        assert parsed[1][0] == "Summarize the notes.\nSolar energy and storage"
+        jsonl = p / "alpaca_data.jsonl"
+        jsonl.write_text("\n".join(json.dumps(row) for row in data), encoding="utf-8")
+        assert list(load_alpaca(jsonl)) == parsed
+        wrapped = p / "wrapped.json"
+        wrapped.write_text(json.dumps({"train": data}), encoding="utf-8")
+        assert list(load_alpaca(wrapped)) == parsed
+        try:
+            list(load_alpaca(p / "missing.json"))
+            raise AssertionError("Missing file should fail")
+        except FileNotFoundError:
+            pass
+        invalid = p / "invalid.json"
+        invalid.write_text('[{"question":"wrong schema"}]', encoding="utf-8")
+        try:
+            list(load_alpaca(invalid))
+            raise AssertionError("Invalid format should fail")
+        except ValueError:
+            pass
+        db = Corpus(p / "test.sqlite")
+        assert db.train(load_alpaca(dataset), order=5) == 3
+        assert db.order == 5
+        assert db.retrieve("generative revision reduce fragmentation")
+        assert arithmetic("Calculate (12 + 4) * 3") == "(12 + 4) * 3 = 48"
+        assert arithmetic("2 ** 9999") is None
+        assert arithmetic("__import__('os')") is None
+        solver = Solver(db, seed=42, width=4, revisions=3, max_tokens=90)
+        result = solver.solve("How can generative revision reduce fragmentation?")
+        assert result["answer"] and result["trace"]
+        assert all(b["score"] >= a["score"] for a, b in zip(result["trace"], result["trace"][1:]))
+        assert solver.solve("zzyzxquux")["status"] == "insufficient"
+        db.close()
+        display(result, True, True)
+        print("SELF-TEST PASSED: Alpaca JSON/JSONL, wrapped data, input preservation, missing/invalid data errors, retrieval, arithmetic, revision, abstention.")
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    sub=ap.add_subparsers(dest="command",required=True)
+    tr=sub.add_parser("train")
+    tr.add_argument("--db",default="gpp_alpaca.sqlite")
+    tr.add_argument("--data", default="alpaca_data.json", help="Local dataset path (default: alpaca_data.json).")
+    tr.add_argument("--format", choices=("alpaca", "auto"), default="alpaca", help="Alpaca instruction/input/output by default; auto enables older supported schemas.")
+    tr.add_argument("--order",type=int,default=5)
+    tr.add_argument("--limit",type=int,default=0,help="Limit training records; zero means all.")
+    for mode in ("chat","solve"):
+        p=sub.add_parser(mode)
+        p.add_argument("--db",default="gpp_alpaca.sqlite")
+        p.add_argument("--width",type=int,default=8)
+        p.add_argument("--revisions",type=int,default=5)
+        p.add_argument("--max-tokens",type=int,default=140)
+        p.add_argument("--temperature",type=float,default=.8)
+        p.add_argument("--seed",type=int,default=42)
+        p.add_argument("--trace",action="store_true")
+        p.add_argument("--sources",action="store_true")
+        p.add_argument("--json",action="store_true")
+        if mode=="solve": p.add_argument("problem")
+    sub.add_parser("selftest")
+    a=ap.parse_args()
+    if a.command=="selftest":
+        selftest(); return
+    if a.command=="train":
+        if a.limit<0: ap.error("--limit must be nonnegative")
+        if not Path(a.data).is_file():
+            ap.error(f"Dataset not found: {a.data}. Supply --data PATH.")
+        db=Corpus(a.db)
+        try:
+            loader = load_alpaca if a.format == "alpaca" else records
+            print(f"Loading {a.format} dataset: {a.data}", flush=True)
+            count=db.train(loader(a.data),a.order,a.limit)
+            print(f"Trained {count:,} records | orders 1–{a.order} | {a.db}")
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        finally: db.close()
+        return
+    if not Path(a.db).is_file(): ap.error("Database missing. Run train first.")
+    if not (2<=a.width<=64 and 0<=a.revisions<=50 and 20<=a.max_tokens<=1024 and .1<=a.temperature<=5):
+        ap.error("Use width 2–64, revisions 0–50, max-tokens 20–1024 and temperature 0.1–5.")
+    db=Corpus(a.db)
+    try:
+        if not db.order: ap.error("Empty model. Run train first.")
+        solver=Solver(db,a.seed,a.width,a.revisions,a.max_tokens,a.temperature)
+        if a.command=="solve":
+            display(solver.solve(a.problem),a.trace,a.sources,a.json)
+        else:
+            print(f"GPP | n-gram orders 1–{db.order} | /exit to quit")
+            while True:
+                try: question=input("YOU: ").strip()
+                except (EOFError,KeyboardInterrupt): print(); break
+                if question.lower() in ("/exit","/quit"): break
+                if question: display(solver.solve(question),a.trace,a.sources,a.json)
+    finally: db.close()
+
+if __name__=="__main__":
     main()
