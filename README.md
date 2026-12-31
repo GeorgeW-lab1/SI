@@ -252,16 +252,24 @@ Or directly:
 
     python review_neural.py generate "the spatial structure" --model review_trigram.npz --temperature 0
 
-Each sampled token shifts the next three-index input window. The function
-stops on EOS or the new-token limit. Temperature 0 selects the greedy
-highest-scoring token; top-k 0 allows the full vocabulary.
+Each sampled token shifts the next three-index input window. By default EOS
+ends the current sentence, adds a display period if needed, resets the trigram
+window to sentence-start context, and continues until the total new-token
+budget is consumed. It does not terminate generation after the first sentence.
+Temperature 0 selects the greedy highest-scoring token; top-k 0 allows the
+full vocabulary. Use --sentences 5 to limit generation to at most five
+completed sentences (subject to --tokens), or --single-sentence to restore
+the previous single-sentence behaviour. The token budget counts model-emitted
+tokens, not inserted display punctuation or EOS. Existing NPZ files work
+unchanged; no retraining is required. A sentence reset does not carry
+long-range semantic context across boundaries, so repetition is possible.
 
 ### Demonstration and tests
 
 The included example_review.jsonl is a synthetic fixture, NOT your actual
 review data. example_review_trigram.npz is trained only on that fixture:
 
-    python synthreason.py neural-generate "the spatial structure" --model example_review_trigram.npz --temperature 0 --tokens 8
+    python synthreason.py neural-generate "the spatial structure" --model example_review_trigram.npz --temperature 0 --tokens 8 --single-sentence
 
 The observed demo output was "the spatial structure reveals the property".
 The demo is tiny and shows memorisation of its observed sentence patterns;
@@ -272,3 +280,248 @@ validation metrics. Your own model must be trained on your review.jsonl.
 Run all tests (NumPy required for neural tests):
 
     python -m unittest -v test_word_reasoning test_set_discovery test_spatial_reasoning test_review_neural
+
+For multi-sentence output from the existing example model:
+
+    python synthreason.py neural-generate "the spatial structure" --model example_review_trigram.npz --tokens 50 --sentences 5 --temperature 0.8
+
+The demo generated five completed sentences; the small example corpus naturally
+produces repeated or similar sentences. The actual output from your own
+checkpoint will depend on its training corpus and decoding parameters.
+
+## Personal predictive typing (rather than generating dataset text)
+
+To predict what **you** will type next, open the local typing editor:
+
+    python synthreason.py neural-word-type
+
+This uses a separate personal model, personal_typing.npz. It starts with no
+personal examples and does NOT train on review.jsonl automatically. Click
+Learn dataset to select review.jsonl or another JSONL sentence dataset (or TXT)
+and train on it explicitly. Enter text in the editor; click Learn & clear (Ctrl+Enter) to train on that confirmed
+submission. On later drafts, suggestions are updated as you type. Press Tab
+to accept the best suggestion or click a suggestion button. You can also
+ignore suggestions and type your own continuation; only your explicitly
+submitted text updates the weights and personal counts. The editor suggests
+at the end of the draft to avoid replacing text beyond the cursor.
+
+Each prediction uses the last three completed tokens, their exact trigram
+index, and an unfinished-word prefix filter. A small neural network learns
+your observed continuation targets through online backpropagation. New user
+words and trigram IDs are appended without changing previous IDs. Exact
+personal trigram support and shorter-context backoff are combined with the
+neural scores. Suggestions are limited to words observed in your personal
+submissions or explicitly imported datasets. Prediction never trains on unaccepted
+suggestions or feeds predicted words back as if they were user input.
+
+Optional: initialise the neural weights from a previous review checkpoint:
+
+    python synthreason.py neural-word-type --base-model review_trigram.npz --model personal_typing.npz
+
+The review checkpoint is not overwritten; the personal model still requires
+explicit dataset training or personal examples before suggesting words. Omit --base-model on later launches
+after the personal checkpoint exists.
+
+### Terminal prediction (no GUI)
+
+    python synthreason.py neural-word-predict "I will type " --learn "I will type tomorrow." --learn "I will type later."
+
+    python synthreason.py neural-word-predict "I will type to"
+
+    python synthreason.py neural-word-predict "I will type" --next-word
+
+A trailing space means the final word is complete. If the last word is
+unfinished, candidate suggestions must start with that prefix. --next-word
+treats the final token as complete without requiring a trailing space.
+
+Scores are ranking weights, not calibrated forecasts. At cold start there is
+no personal or imported dataset evidence, so suggestions will be empty. Predictions can only
+estimate likely next words from previously confirmed text; the model cannot
+know future typing.
+
+The GUI uses Tkinter and needs a desktop display (available in typical
+Windows Python installations). No global keylogger, clipboard monitoring,
+network service, or automatic capture of other applications is used.
+Personal checkpoints are saved locally on explicit submissions or completed dataset imports and encode
+learned vocabulary and contextual counts, which may contain sensitive
+patterns. Do not submit secrets or passwords. Delete personal_typing.npz
+to reset the personal model. The original neural-train/neural-generate
+commands remain available for review-corpus text generation.
+
+Run all tests:
+
+    python -m unittest -v test_typing_predictor test_review_neural test_word_reasoning test_set_discovery test_spatial_reasoning
+
+### Train a dataset using the editor
+
+    python synthreason.py neural-word-type
+
+1. Select the number of **Epochs** (default 4).
+2. Click **Learn dataset…** and select review.jsonl, dataset.jsonl, or a TXT document.
+3. A background training job reports progress, epoch, number of examples and
+   cross-entropy loss. Use Cancel training to abandon the import.
+4. Start typing; dataset-backed suggestions appear from your actual typed context.
+5. Use Learn & clear to learn your own confirmed text, as before.
+
+JSONL imports read the sentence field only and skip duplicate tokenised
+sentences within each import. TXT files are split into sentence contexts.
+Training expands the existing word and trigram indexes, performs neural
+backpropagation, and records separate dataset continuation counts. The
+same personal checkpoint persists both sources. Personal evidence takes
+priority when it matches the typed context at least as specifically as
+dataset evidence; otherwise the more specific dataset context can lead.
+Training a dataset again deliberately adds more training and evidence.
+The file-picker button trains a private copy of the current model and
+only replaces the active model and checkpoint on success. A failed/cancelled
+import leaves the previous model unchanged. The editor is disabled during
+training, while the progress and cancellation controls remain responsive.
+
+Optionally preselect a dataset path and epochs for the editor's file picker:
+
+    python synthreason.py neural-word-type --dataset spatial_dataset/review.jsonl --dataset-epochs 20
+
+Or train and predict from a terminal without opening the editor:
+
+    python synthreason.py neural-word-predict "the spatial structure " --dataset spatial_dataset/review.jsonl --dataset-epochs 20
+
+Only the terminal neural-word-predict command imports the specified dataset
+immediately; neural-word-type requires clicking Learn dataset and choosing the file.
+
+## Whole-input prediction — current default
+
+The new neural-type and neural-predict commands predict the **next complete
+user input from the previous submitted input**, not future tokens from a
+partially typed sentence. They do not run an autoregressive generation loop.
+
+    python synthreason.py neural-type
+
+1. Click Learn dataset to select review.jsonl or another ordered input dataset.
+2. Type a complete input and click Submit actual input (Ctrl+Enter).
+3. The top candidate next complete inputs are displayed separately, before
+   you begin the next draft.
+4. Type your actual next input, or select Use selected prediction to copy a
+   candidate into the draft. It is not learned until you explicitly submit.
+5. Submit again to learn the observed previous-input -> actual-input pair.
+6. New session clears the previous-input context without deleting training.
+
+The dataset button has epoch controls, background progress and cancellation.
+The model saves locally to personal_inputs.npz. The previous word-level
+personal_typing.npz and review_trigram.npz checkpoints have different output
+dimensions and cannot initialise this whole-input classifier: import the
+dataset again. Legacy word prediction remains available as neural-word-type
+and neural-word-predict.
+
+### Training data
+
+Recommended JSONL format records the actual ordered input pairs:
+
+    {"previous_input":"explain spatial reasoning","next_input":"Show me the full mathematical model."}
+    {"previous_input":"train a neural network","next_input":"Generate a complete dataset."}
+
+Alternatively, ordered JSONL rows containing input or sentence fields, or a
+TXT with one complete input per line, create transitions between consecutively
+observed rows within each source/session. Repeated review rows for the same
+sentence are collapsed, and source/session boundaries are not crossed.
+Review sentence adjacency is only a proxy for user input transitions;
+sentence-index gaps are counted in the report, not manufactured as missing
+messages. Explicit prior/next user input pairs are better training evidence.
+
+### Neural architecture
+
+The entire previously submitted input is tokenized and bounded with START
+and END markers. All ordered word trigrams and their relative positional
+bins are hashed into 8192 stable feature-index buckets. Hash collisions are
+possible. Trainable trigram embeddings are mean pooled, passed through a tanh
+hidden representation with width 48 and a softmax over complete input IDs.
+Mini-batch cross-entropy backpropagation learns input-to-input transitions;
+no part of the target input enters the features.
+
+At inference, exact previously observed input contexts take precedence.
+If no exact context matches, similar whole-input contexts are retrieved by
+exact trigram-set Jaccard similarity (minimum 0.15, up to 24 matches; bounded
+retrieval is approximate). Only output IDs observed after those matched
+contexts are eligible. Separate personal and dataset transition support is
+combined with the neural output ranking; personal support takes priority
+when available. Scores are ranking weights, not probabilities of a user's
+future behaviour. The system abstains when no comparable context exists.
+
+Outputs are complete messages previously observed in training, not newly
+invented text. The model cannot know what someone will type with certainty,
+or predict an exact novel full message absent from the candidate set.
+Default output class capacity is 10000; set --max-outputs to increase it.
+Memory and compute grow with the number of distinct full inputs.
+
+### Terminal usage
+
+    python synthreason.py neural-predict "explain spatial reasoning" --dataset example_input_pairs.jsonl --dataset-epochs 20
+
+The example dataset is synthetic, for testing only. Or learn from your own
+chronologically submitted inputs:
+
+    python synthreason.py neural-predict --learn "explain spatial reasoning" --learn "Show me the full code."
+
+    python synthreason.py neural-predict "explain spatial reasoning"
+
+The above prediction does not learn or change the previous submitted input.
+To submit a further actual input, use --learn. To clear a new session's
+context, use --reset-context. The initial submission alone cannot form a
+personal transition. No global keyboard monitoring is used; the model stores
+complete observed messages locally, so do not train on secrets or passwords.
+
+Run all tests:
+
+    python -m unittest -v test_input_predictor test_typing_predictor test_review_neural test_word_reasoning test_set_discovery test_spatial_reasoning
+
+### Dataset insights in whole-input prediction
+
+The current whole-input model additionally learns dataset-specific insights,
+rather than relying on exact trigram transitions alone. Use the same
+Learn dataset button and select your review.jsonl, dataset.jsonl or ordered
+input-pair file.
+
+The feature vector contains original whole-input trigram and positional IDs
+plus additional hashed channels for observed content concepts, repeated
+context associations, spatial category positions, relative role offsets,
+accepted deduced properties and structural analog witnesses. These features
+are used in neural training and prediction.
+
+Associations are counted across distinct observed predecessor inputs within
+four-token neighbourhoods and require at least two distinct contexts.
+Review annotations supply observed spatial structure; accepted
+spatial-deduction properties and their witness words are imported only from
+inferred rows. Witness words represent structural analogies, not established
+synonyms. Unresolved review candidate categories remain labelled hypotheses
+and do not become accepted property features. Target-only messages are
+excluded from the insight feature corpus.
+
+For a different previous input, the retrieval layer combines concept-set
+Jaccard overlap, expanded association overlap, category/relative-position
+geometry, corroborated deduced properties and structural witness matches.
+The insight score is capped at one:
+
+    I = min(1, .50*concept + .25*association + .15*geometry
+                 + .10*property_support + .10*structural_witness_match)
+
+A match requires a shared concept, association bridge or structural witness
+plus minimum insight score 0.10, or an original trigram match >= 0.15.
+The resulting context score blends the stronger and weaker of the trigram
+and insight similarities. Exact input transitions still take priority, as
+does personal feedback among matched transitions. Candidate output remains
+one complete observed next input, not a generated sequence of future tokens.
+
+The editor displays the dataset insights for its selected predicted input.
+Terminal JSON exposes matched context scores, shared concepts, association
+bridges, shared spatial relations, supported deduced properties,
+structural analog matches and separate review hypotheses. These are
+heuristic, corpus-dependent findings, not proof of facts or intentions.
+
+Existing whole-input personal_inputs.npz checkpoints are readable; their
+prior-context concept associations can be reconstructed, but imported
+structured insight annotations are only available after re-importing the
+original dataset. Re-import trains the new insight feature channels and
+adds further transition evidence; to avoid increasing prior counts, train
+a separate new model with --model insights_inputs.npz.
+
+Test all:
+
+    python -m unittest -v test_input_insights test_input_predictor test_typing_predictor test_review_neural test_word_reasoning test_set_discovery test_spatial_reasoning

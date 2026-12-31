@@ -162,7 +162,7 @@ class TrigramNetwork:
         return float(loss)
 
 
-def train_model(sentences,*,epochs=2,batch_size=128,dim=48,hidden=128,
+def train_model(sentences,*,epochs=30,batch_size=128,dim=48,hidden=128,
                 lr=0.15,max_vocab=20000,max_trigrams=100000,seed=42,
                 trigram_dropout=0.15,progress=True):
     if epochs<1 or batch_size<1 or not math.isfinite(lr) or lr<=0:
@@ -201,25 +201,35 @@ def detokenize(words):
 
 
 def generate(model,tokenizer,prompt="",max_new_tokens=60,temperature=0.8,top_k=20,
-             seed=42,min_new_tokens=0):
-    """Autoregressively shift the three-index window and predict the next token."""
-    if max_new_tokens<0 or min_new_tokens<0 or min_new_tokens>max_new_tokens or top_k<0 or not math.isfinite(temperature) or temperature<0:
+             seed=42,min_new_tokens=0,*,single_sentence=False,max_sentences=0):
+    """Generate multiple sentences by default, resetting on EOS.
+
+    The token budget counts model-emitted content tokens, not EOS or display
+    punctuation inserted at a boundary. A new sentence never inherits an
+    out-of-distribution trigram spanning the preceding sentence's EOS.
+    """
+    if max_new_tokens<0 or min_new_tokens<0 or min_new_tokens>max_new_tokens or top_k<0 or max_sentences<0 or not math.isfinite(temperature) or temperature<0:
         raise ValueError("Invalid generation parameters")
+    if single_sentence:
+        max_sentences=1
     rng=np.random.default_rng(seed)
     words=tokenize(prompt)
     # Maintain only the causal trigram; output accumulation is independent.
     indexes=tokenizer.encode(words)[-3:]
-    output=[]
-    for n in range(max_new_tokens):
+    output=list(words)
+    emitted=completed=0
+    has_content=bool(words)
+    new_sentence=False
+    while emitted<max_new_tokens:
         triple,tri=tokenizer.feature(indexes)
         logits=model.forward(np.asarray([triple],np.int32),np.asarray([tri],np.int32))[0][0].astype(np.float64)
         logits[tokenizer.bos]=logits[tokenizer.unk]=-np.inf
-        if n<min_new_tokens:
+        # No empty-sentence loop at BOS, even if the model favours EOS.
+        if not has_content or emitted<min_new_tokens:
             logits[tokenizer.eos]=-np.inf
         if temperature==0:
             next_id=int(np.argmax(logits))
         else:
-            # Subtract maximum before division to guard against tiny temperatures.
             logits=(logits-np.max(logits))/max(temperature,1e-8)
             if 0<top_k<len(logits):
                 keep=np.argpartition(logits,-top_k)[-top_k:]
@@ -229,10 +239,27 @@ def generate(model,tokenizer,prompt="",max_new_tokens=60,temperature=0.8,top_k=2
             prob/=prob.sum()
             next_id=int(rng.choice(len(prob),p=prob))
         if next_id==tokenizer.eos:
-            break
-        output.append(tokenizer.vocab[next_id])
+            completed+=1
+            # Preserve the original one-sentence output format when requested.
+            if single_sentence:
+                break
+            if output and output[-1] not in {".","!","?","…"}:
+                output.append(".")
+            if max_sentences and completed>=max_sentences:
+                break
+            indexes=[]
+            has_content=False
+            new_sentence=True
+            continue
+        word=tokenizer.vocab[next_id]
+        if new_sentence and word and word[0].isalpha():
+            word=word[0].upper()+word[1:]
+            new_sentence=False
+        output.append(word)
         indexes=(indexes+[next_id])[-3:]
-    return detokenize(words+output)
+        emitted+=1
+        has_content=True
+    return detokenize(output)
 
 
 def save_model(path,model,tokenizer,stats):
@@ -261,7 +288,10 @@ def load_model(path):
 
 
 def generation_args(parser):
-    parser.add_argument("--tokens",type=int,default=60,help="maximum new tokens")
+    parser.add_argument("--tokens",type=int,default=60,help="maximum new content tokens across sentences")
+    limit=parser.add_mutually_exclusive_group()
+    limit.add_argument("--single-sentence",action="store_true",help="stop at the first end-of-sentence token")
+    limit.add_argument("--sentences",type=int,default=0,help="maximum completed sentences (0 = token limit only)")
     parser.add_argument("--min-new-tokens",type=int,default=0)
     parser.add_argument("--temperature",type=float,default=0.8,help="0 = greedy decoding")
     parser.add_argument("--top-k",type=int,default=20,help="0 = full vocabulary")
@@ -301,10 +331,10 @@ def main(argv=None):
             print(json.dumps({k:v for k,v in stats.items() if k!="training_loss"},indent=2),file=sys.stderr)
             print(f"Saved neural model: {args.model}",file=sys.stderr)
             if args.prompt is not None:
-                print(generate(model,tok,args.prompt,args.tokens,args.temperature,args.top_k,args.seed,args.min_new_tokens))
+                print(generate(model,tok,args.prompt,args.tokens,args.temperature,args.top_k,args.seed,args.min_new_tokens, single_sentence=args.single_sentence, max_sentences=args.sentences))
         else:
             model,tok,_=load_model(args.model)
-            print(generate(model,tok,args.prompt,args.tokens,args.temperature,args.top_k,args.seed,args.min_new_tokens))
+            print(generate(model,tok,args.prompt,args.tokens,args.temperature,args.top_k,args.seed,args.min_new_tokens, single_sentence=args.single_sentence, max_sentences=args.sentences))
     except (ValueError,OSError,KeyError,TypeError) as exc:
         ap.exit(2,f"Error: {exc}\n")
     return 0

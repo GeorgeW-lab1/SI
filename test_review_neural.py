@@ -38,7 +38,7 @@ class ReviewNeuralTests(unittest.TestCase):
         rows=[tokenize("spatial structure reveals properties")]*8+[tokenize("spatial structure reveals categories")]*2
         model,tok,stats=train_model(rows,epochs=90,batch_size=10,dim=12,hidden=24,lr=.3,seed=2,progress=False)
         self.assertLess(stats["training_loss"][-1],stats["training_loss"][0]*0.6)
-        result=generate(model,tok,"spatial structure reveals",max_new_tokens=4,temperature=0)
+        result=generate(model,tok,"spatial structure reveals",max_new_tokens=4,temperature=0,single_sentence=True)
         self.assertEqual(result,"spatial structure reveals properties")
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"model.npz"
@@ -46,8 +46,25 @@ class ReviewNeuralTests(unittest.TestCase):
             loaded,ltok,lstats=load_model(p)
             self.assertEqual(ltok.trigram_ids,tok.trigram_ids)
             self.assertEqual(lstats,stats)
-            self.assertEqual(generate(loaded,ltok,"spatial structure reveals",4,0),result)
+            self.assertEqual(generate(loaded,ltok,"spatial structure reveals",4,0,single_sentence=True),result)
             self.assertTrue(np.array_equal(model.params["w2"],loaded.params["w2"]))
+            passage=generate(loaded,ltok,"spatial structure reveals",20,0,max_sentences=3)
+            self.assertEqual(passage.count("."),3)
+            self.assertIn("Spatial structure reveals properties",passage)
+            unlimited=generate(loaded,ltok,"spatial structure reveals",13,0)
+            self.assertGreaterEqual(unlimited.count("."),2)
+            self.assertGreater(len(unlimited),len(result))
+
+    def test_no_empty_sentence_loop_and_exact_token_budget(self):
+        # A fake network always favours EOS, then the sole content token.
+        # EOS must be masked on a blank sentence, preventing an infinite loop.
+        class EosModel:
+            def forward(self,x,t):
+                return np.array([[0.,10.,0.,5.]]),None,None
+        tok=TrigramTokenizer(["<BOS>","<EOS>","<UNK>","word"],[])
+        text=generate(EosModel(),tok,"",5,0)
+        self.assertEqual(tokenize(text).count("word"),5)
+        self.assertEqual(text.count("."),4)
 
     def test_invalid_input_and_empty_file(self):
         with tempfile.TemporaryDirectory() as d:

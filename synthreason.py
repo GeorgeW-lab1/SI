@@ -539,6 +539,18 @@ def run_live(args, segments):
 # --------------------------------------------------------------------------
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in {"neural-predict", "neural-type", "neural-word-predict", "neural-word-type"}:
+        try:
+            if argv[0].startswith("neural-word-"):
+                from typing_predictor import main as typing_main
+            else:
+                from input_predictor import main as typing_main
+        except ModuleNotFoundError as exc:
+            if exc.name == "numpy":
+                print("Neural commands require NumPy: python -m pip install numpy", file=sys.stderr)
+                return 2
+            raise
+        return typing_main([argv[0].removeprefix("neural-").removeprefix("word-"), *argv[1:]])
     if argv and argv[0] in {"neural-train", "neural-generate"}:
         try:
             from review_neural import main as neural_main
@@ -552,6 +564,10 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("neural-train", help="train a neural trigram model on review JSONL")
     sub.add_parser("neural-generate", help="generate using a trained review trigram model")
+    sub.add_parser("neural-predict", help="predict a complete next input from the previous submitted input")
+    sub.add_parser("neural-type", help="open the complete-input prediction editor")
+    sub.add_parser("neural-word-predict", help="legacy next-word predictor")
+    sub.add_parser("neural-word-type", help="legacy predictive typing editor")
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-d", "--data-dir", default=".", help="folder holding verbs.txt, adj.txt, ... (default: .)")
