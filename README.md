@@ -11,6 +11,7 @@ Extract this ZIP into your project folder, then run:
 
 ```bat
 python -m pip install -r requirements.txt
+python synthreason.py discover xaa
 python synthreason.py neural-type
 ```
 
