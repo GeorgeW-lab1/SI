@@ -4,12 +4,13 @@ import json
 import unittest
 from pathlib import Path
 import numpy as np
+from bpe_tokenizer import ByteBPE
 from typing_predictor import PersonalPredictor,typing_context
 from review_neural import TrigramNetwork,TrigramTokenizer,save_model,SPECIAL
 
 class TypingPredictionTests(unittest.TestCase):
     def test_no_prediction_from_unobserved_dataset(self):
-        tok=TrigramTokenizer(SPECIAL+["dataset","example"],[])
+        tok=TrigramTokenizer(ByteBPE.fit(["dataset example"]*2),[])
         model=TrigramNetwork(len(tok.vocab),1,dim=8,hidden=12)
         pred=PersonalPredictor(model,tok)
         self.assertEqual(pred.predict("dataset ")["suggestions"],[])
@@ -52,12 +53,12 @@ class TypingPredictionTests(unittest.TestCase):
             pred.save(p)
             loaded=PersonalPredictor.open(p)
             self.assertEqual(loaded.predict("I type "),pred.predict("I type "))
-            original_index=loaded.tokenizer.ids["original"]
+            original_index=loaded.tokenizer.encode("original")
             loaded.observe("I type newword.")
-            self.assertIn("newword",loaded.tokenizer.ids)
-            self.assertEqual(loaded.tokenizer.ids["original"],original_index)
+            self.assertIn("newword",loaded.counts[()])
+            self.assertEqual(loaded.tokenizer.encode("original"),original_index)
             loaded.save(p)
-            self.assertIn("newword",PersonalPredictor.open(p).tokenizer.ids)
+            self.assertIn("newword",PersonalPredictor.open(p).counts[()])
 
     def test_import_dataset_trains_and_preserves_personal_priority(self):
         pred=PersonalPredictor()
@@ -74,7 +75,7 @@ class TypingPredictionTests(unittest.TestCase):
             self.assertEqual(stats["duplicate_sentences_skipped"],1)
             self.assertEqual(pred.observed_tokens,0)
             self.assertGreater(pred.dataset_tokens,0)
-            self.assertNotIn("ignorethis",pred.tokenizer.ids)
+            self.assertNotIn("ignorethis",pred.dataset_counts[()])
             self.assertEqual(pred.predict("I will type ")["suggestions"][0]["word"],"tomorrow")
             self.assertEqual(events[-1][0],3)
             pred.observe("I will type later.")
@@ -95,10 +96,10 @@ class TypingPredictionTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 updated.learn_dataset(file,cancel=lambda:True)
             self.assertEqual(pred.dataset_tokens,0)
-            self.assertNotIn("orange",pred.tokenizer.ids)
+            self.assertNotIn("orange",pred.dataset_counts[()])
             stats=pred.learn_dataset(file,epochs=2)
             self.assertEqual(stats["training_sentences"],2)
-            self.assertIn("orange",pred.tokenizer.ids)
+            self.assertIn("orange",pred.dataset_counts[()])
             self.assertEqual(pred.predict("I like ")["suggestions"][0]["word"],"blue")
 
 if __name__=="__main__":
