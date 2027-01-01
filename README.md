@@ -56,7 +56,3 @@ personal_typing.npz and review_trigram.npz checkpoints have different output
 dimensions and cannot initialise this whole-input classifier: import the
 dataset again. Legacy word prediction remains available as neural-word-type
 and neural-word-predict.
-
-Test all:
-
-    python -m unittest -v test_input_insights test_input_predictor test_typing_predictor test_review_neural test_word_reasoning test_set_discovery test_spatial_reasoning
