@@ -6,17 +6,17 @@ from input_predictor import InputPredictor,exact_trigrams
 from input_insights import InsightIndex
 
 class InsightTests(unittest.TestCase):
-    def test_reordered_concepts_with_low_bpe_trigram_overlap(self):
+    def test_reordered_concepts_without_exact_trigrams(self):
         p=InputPredictor()
         p.fit([("copper oxide laboratory","Calibrate the copper sensor."),
                ("copper oxide measurement","Measure the copper sensor.")],"dataset",epochs=2)
         q="calibration oxide copper"
-        self.assertLess(len(exact_trigrams(q,p.tokenizer)&exact_trigrams("copper oxide laboratory",p.tokenizer)),3)
-        result=p._rank_observed(q)
+        self.assertFalse(exact_trigrams(q)&exact_trigrams("copper oxide laboratory"))
+        result=p.predict(q)
         self.assertTrue(result["suggestions"])
         self.assertIn("copper",result["matched_contexts"][0]["insights"]["shared_concepts"])
-        self.assertLess(result["matched_contexts"][0]["insights"]["bpe_trigram_similarity"],.15)
-        self.assertEqual(p._rank_observed("unrelated phrase")["suggestions"],[])
+        self.assertEqual(result["matched_contexts"][0]["insights"]["trigram_similarity"],0)
+        self.assertEqual(p.predict("unrelated phrase")["suggestions"],[])
 
     def test_associations_learned_from_distinct_dataset_inputs(self):
         p=InputPredictor()
@@ -24,7 +24,7 @@ class InsightTests(unittest.TestCase):
                ("copper oxide measurement","Measure copper."),
                ("cuprous oxide electrode","Check electrode."),
                ("cuprous oxide spectroscopy","Measure spectrum.")],"dataset",epochs=2)
-        r=p._rank_observed("cuprous testing",top=5)
+        r=p.predict("cuprous testing",top=5)
         copper=[x for x in r["matched_contexts"] if x["input"].startswith("copper")]
         self.assertTrue(copper)
         self.assertIn("oxide",copper[0]["insights"]["association_bridges"])
@@ -55,15 +55,15 @@ class InsightTests(unittest.TestCase):
             self.assertEqual(note["hypotheses"],{"feel"})
             self.assertEqual(note["deduced"],set())
             self.assertEqual(note["roles"],{})
-            result=p._rank_observed("copper oxide sensor")
+            result=p.predict("copper oxide sensor")
             self.assertIn("offset:-1|role:what",result["matched_contexts"][0]["insights"]["supported_deduced_properties"])
-            analogy=p._rank_observed("semiconductor testing")
+            analogy=p.predict("semiconductor testing")
             self.assertTrue(analogy["suggestions"])
             self.assertIn("semiconductor",analogy["matched_contexts"][0]["insights"]["structural_analog_matches"])
             cp=Path(d)/"model.npz"
             p.save(cp)
             reopened=InputPredictor.open(cp)
-            self.assertEqual(reopened._rank_observed("copper oxide sensor"),result)
+            self.assertEqual(reopened.predict("copper oxide sensor"),result)
             # Only predecessor records are indexed; targets are not query features.
             self.assertNotIn("measure the sensor .",p.insights.corpus)
 

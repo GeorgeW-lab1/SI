@@ -3,7 +3,6 @@ from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
-from bpe_tokenizer import ByteBPE
 from review_neural import (read_sentences, TrigramTokenizer, train_model,
                            generate, save_model, load_model, tokenize)
 
@@ -26,13 +25,14 @@ class ReviewNeuralTests(unittest.TestCase):
         rows=[tokenize("alpha beta gamma delta"),tokenize("delta beta gamma alpha")]
         t=TrigramTokenizer.fit(rows)
         x,tri,y=t.examples(rows)
-        encoded=t.encode(rows[0])
-        self.assertEqual(tuple(x[3]),tuple(encoded[:3]))
-        self.assertEqual(y[3],encoded[3])
-        self.assertEqual(tri[3],t.trigram_ids[tuple(encoded[:3])])
-        self.assertNotEqual(t.feature(encoded[:3])[1],t.feature(list(reversed(encoded[:3])))[1])
-        self.assertEqual(y[len(encoded)],t.eos)
-        self.assertEqual(tuple(x[len(encoded)+1]),(t.bos,t.bos,t.bos))
+        a,b,c,d=t.encode(["alpha","beta","gamma","delta"])
+        i=3
+        self.assertEqual(tuple(x[i]),(a,b,c))
+        self.assertEqual(y[i],d)
+        self.assertEqual(tri[i],t.trigram_ids[(a,b,c)])
+        self.assertNotEqual(t.feature([a,b,c])[1],t.feature([d,b,c])[1])
+        self.assertEqual(y[4],t.eos)
+        self.assertEqual(tuple(x[5]),(t.bos,t.bos,t.bos))
 
     def test_training_checkpoint_and_generate(self):
         rows=[tokenize("spatial structure reveals properties")]*8+[tokenize("spatial structure reveals categories")]*2
@@ -49,27 +49,22 @@ class ReviewNeuralTests(unittest.TestCase):
             self.assertEqual(generate(loaded,ltok,"spatial structure reveals",4,0,single_sentence=True),result)
             self.assertTrue(np.array_equal(model.params["w2"],loaded.params["w2"]))
             passage=generate(loaded,ltok,"spatial structure reveals",20,0,max_sentences=3)
-            self.assertEqual(len(passage.splitlines()),1)
             self.assertEqual(passage.count("."),3)
-            self.assertIn("spatial structure reveals properties",passage)
+            self.assertIn("Spatial structure reveals properties",passage)
             unlimited=generate(loaded,ltok,"spatial structure reveals",13,0)
-            self.assertEqual(len(unlimited.splitlines()),1)
             self.assertGreaterEqual(unlimited.count("."),2)
             self.assertGreater(len(unlimited),len(result))
 
     def test_no_empty_sentence_loop_and_exact_token_budget(self):
         # A fake network always favours EOS, then the sole content token.
         # EOS must be masked on a blank sentence, preventing an infinite loop.
-        tok=TrigramTokenizer(ByteBPE.fit(["word"]*3),[])
-        wid=tok.encode("word")[0]
         class EosModel:
             def forward(self,x,t):
-                logits=np.full((1,len(tok.vocab)),-10.)
-                logits[0,tok.eos]=10.
-                logits[0,wid]=5.
-                return logits,None,None
+                return np.array([[0.,10.,0.,5.]]),None,None
+        tok=TrigramTokenizer(["<BOS>","<EOS>","<UNK>","word"],[])
         text=generate(EosModel(),tok,"",5,0)
-        self.assertEqual(text,"word. word. word. word. word")
+        self.assertEqual(tokenize(text).count("word"),5)
+        self.assertEqual(text.count("."),4)
 
     def test_invalid_input_and_empty_file(self):
         with tempfile.TemporaryDirectory() as d:

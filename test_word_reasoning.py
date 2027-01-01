@@ -33,7 +33,6 @@ class ReasoningTests(unittest.TestCase):
         self.assertEqual(r["distinct_contexts"], 1)
         self.assertEqual(r["occurrences"], 50)
 
-    @unittest.skipUnless(all((ROOT/f).is_file() for f in CATEGORY_FILES), "Original category dictionary files not supplied")
     def test_cli_learn_persist_and_live(self):
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)

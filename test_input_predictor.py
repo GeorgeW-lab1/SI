@@ -11,23 +11,23 @@ class WholeInputTests(unittest.TestCase):
         pred.fit([("explain spatial reasoning","Show me the full mathematical model."),
                   ("train a neural network","Generate a complete dataset."),
                   ("explain spatial reasoning","Show me the full mathematical model.")],"dataset")
-        self.assertEqual(pred._rank_observed("explain spatial reasoning")["suggestions"][0]["input"],"Show me the full mathematical model.")
-        self.assertEqual(pred._rank_observed("train a neural network")["suggestions"][0]["input"],"Generate a complete dataset.")
-        self.assertEqual(pred._rank_observed("unrelated phrase")["suggestions"],[])
-        self.assertEqual(pred._rank_observed("")["suggestions"],[])
+        self.assertEqual(pred.predict("explain spatial reasoning")["suggestions"][0]["input"],"Show me the full mathematical model.")
+        self.assertEqual(pred.predict("train a neural network")["suggestions"][0]["input"],"Generate a complete dataset.")
+        self.assertEqual(pred.predict("unrelated phrase")["suggestions"],[])
+        self.assertEqual(pred.predict("")["suggestions"],[])
         self.assertEqual(len(pred.network.b),2)
-        self.assertEqual(pred._rank_observed("explain spatial reasoning")["mode"],"whole_input")
+        self.assertEqual(pred.predict("explain spatial reasoning")["mode"],"whole_input")
 
     def test_submission_only_learns_actual_input_and_personal_priority(self):
         pred=InputPredictor()
         pred.fit([("explain spatial reasoning","Show a diagram.")],"dataset")
         self.assertEqual(pred.submit("explain spatial reasoning")["pairs"],0)
         self.assertEqual(pred.last_input,"explain spatial reasoning")
-        pred._rank_observed(); pred._rank_observed()
+        pred.predict(); pred.predict()
         self.assertEqual(pred.personal_pairs,0)
         pred.submit("Show the full code.")
         pred.submit("explain spatial reasoning")
-        self.assertEqual(pred._rank_observed()["suggestions"][0]["input"],"Show the full code.")
+        self.assertEqual(pred.predict()["suggestions"][0]["input"],"Show the full code.")
         self.assertEqual(pred.personal_pairs,2)
         self.assertEqual(pred.submitted,3)
 
@@ -59,7 +59,7 @@ class WholeInputTests(unittest.TestCase):
             p=Path(d)/"model.npz"
             pred.save(p)
             reloaded=InputPredictor.open(p)
-            self.assertEqual(reloaded._rank_observed(),pred._rank_observed())
+            self.assertEqual(reloaded.predict(),pred.predict())
             self.assertTrue(np.array_equal(reloaded.network.w,pred.network.w))
             reloaded.submit("A personal next input.")
             self.assertEqual(reloaded.personal_pairs,1)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Train a real, NumPy neural language model on review.jsonl sentence fields.
 
-Input: an ordered BPE-token trigram and its exact trigram ID.
-Target: the next BPE token, including EOS. No review category labels are used.
+Input: a vocabulary-indexed ordered trigram and its exact trigram ID.
+Target: the next token, including EOS. No review category labels are used.
 """
 import argparse
 from collections import Counter
@@ -12,10 +12,9 @@ from pathlib import Path
 import re
 import sys
 import numpy as np
-from bpe_tokenizer import ByteBPE, SPECIAL
-from ranked_display import one_line
 
 BOS, EOS, UNK = "<BOS>", "<EOS>", "<UNK>"
+SPECIAL = [BOS, EOS, UNK]
 TOKEN = re.compile(r"\w+(?:['’]\w+)*|[^\w\s]", re.UNICODE)
 
 
@@ -36,8 +35,8 @@ def read_sentences(path, keep_duplicates=False):
                 raise ValueError(f"{path}:{line_number}: invalid JSON: {exc.msg}") from exc
             if not isinstance(record,dict) or not isinstance(record.get("sentence"),str):
                 raise ValueError(f"{path}:{line_number}: expected a string 'sentence' field")
-            tokens = record["sentence"]
-            if not tokens.strip():
+            tokens = tuple(tokenize(record["sentence"]))
+            if not tokens:
                 continue
             valid += 1
             if tokens in seen and not keep_duplicates:
@@ -50,73 +49,59 @@ def read_sentences(path, keep_duplicates=False):
     return rows, {"valid_rows":valid,"training_sentences":len(rows),"duplicate_sentences_skipped":duplicates}
 
 
-def row_text(row):
-    return row if isinstance(row,str) else detokenize(row)
-
-
 class TrigramTokenizer:
-    """A byte-level BPE tokenizer plus exact ordered token-trigram IDs."""
-    def __init__(self, bpe, trigrams):
-        if not isinstance(bpe,ByteBPE):
-            raise ValueError("Use a trained ByteBPE tokenizer, not a word vocabulary")
-        self.bpe=bpe
-        self.vocab=bpe.vocab
-        self.ids={w:i for i,w in enumerate(self.vocab)}
-        self.trigrams=[tuple(t) for t in trigrams]
-        if any(len(t)!=3 or any(x<0 or x>=len(self.vocab) for x in t) for t in self.trigrams):
+    def __init__(self, vocab, trigrams):
+        self.vocab = list(vocab)
+        if self.vocab[:3] != SPECIAL or len(set(self.vocab)) != len(self.vocab):
+            raise ValueError("Invalid checkpoint vocabulary")
+        self.ids = {w:i for i,w in enumerate(self.vocab)}
+        self.trigrams = [tuple(t) for t in trigrams]
+        if any(len(t)!=3 or any(x<0 or x>=len(vocab) for x in t) for t in self.trigrams):
             raise ValueError("Invalid trigram index")
-        self.trigram_ids={t:i+1 for i,t in enumerate(self.trigrams)}
+        self.trigram_ids = {t:i+1 for i,t in enumerate(self.trigrams)}
         if len(self.trigram_ids)!=len(self.trigrams):
             raise ValueError("Duplicate trigram indexes")
-        self.bos,self.eos,self.unk=0,1,2
+        self.bos,self.eos,self.unk = (self.ids[w] for w in SPECIAL)
 
     @classmethod
-    def fit(cls,sentences,max_vocab=2048,max_trigrams=100000):
-        rows=[row_text(row) for row in sentences]
-        if max_trigrams<1: raise ValueError("max_trigrams must be positive")
-        bpe=ByteBPE.fit(rows,max_vocab)
-        return cls.from_bpe(bpe,rows,max_trigrams)
+    def fit(cls, sentences, max_vocab=20000,max_trigrams=100000):
+        counts = Counter(w for row in sentences for w in row)
+        if max_vocab<4 or max_trigrams<1:
+            raise ValueError("max_vocab >= 4 and max_trigrams >= 1 required")
+        voc = SPECIAL + [w for w,_ in sorted(counts.items(),key=lambda p:(-p[1],p[0]))[:max_vocab-3]]
+        ids = {w:i for i,w in enumerate(voc)}
+        counts3 = Counter()
+        for sentence in sentences:
+            seq = [0,0,0]+[ids.get(w,2) for w in sentence]+[1]
+            counts3.update(tuple(seq[i:i+3]) for i in range(len(seq)-3))
+        trigrams = [t for t,_ in sorted(counts3.items(),key=lambda p:(-p[1],p[0]))[:max_trigrams]]
+        return cls(voc,trigrams)
 
-    @classmethod
-    def from_bpe(cls,bpe,rows,max_trigrams=100000,existing=()):
-        counts=Counter()
-        for row in rows:
-            seq=[0,0,0]+bpe.encode(row_text(row))+[1]
-            counts.update(tuple(seq[i:i+3]) for i in range(len(seq)-3))
-        trigrams=list(existing)
-        seen=set(trigrams)
-        trigrams.extend(t for t,_ in sorted(counts.items(),key=lambda p:(-p[1],p[0]))
-                        if t not in seen)
-        return cls(bpe,trigrams[:max_trigrams])
+    def encode(self, words):
+        return [self.ids.get(w,self.unk) for w in words]
 
-    def encode(self,row):
-        return self.bpe.encode(row_text(row))
-
-    def decode(self,ids,errors="strict"):
-        return self.bpe.decode(ids,errors)
-
-    def feature(self,indexes):
-        triple=tuple(([self.bos]*3+list(indexes))[-3:])
+    def feature(self, indexes):
+        triple = tuple(([self.bos]*3+list(indexes))[-3:])
         return triple,self.trigram_ids.get(triple,0)
 
     def examples(self,sentences):
-        encoded=[self.encode(row) for row in sentences]
-        total=sum(len(row)+1 for row in encoded)
-        x=np.empty((total,3),dtype=np.int32)
-        t=np.empty(total,dtype=np.int32)
-        y=np.empty(total,dtype=np.int32)
+        # One example for each next-token position; no crossing sentence boundaries.
+        total = sum(len(row)+1 for row in sentences)
+        x = np.empty((total,3),dtype=np.int32)
+        t = np.empty(total,dtype=np.int32)
+        y = np.empty(total,dtype=np.int32)
         i=0
-        for row in encoded:
-            seq=[self.bos]*3+row+[self.eos]
+        for row in sentences:
+            seq = [self.bos]*3+self.encode(row)+[self.eos]
             for j in range(len(seq)-3):
-                triple=tuple(seq[j:j+3])
-                x[i],t[i],y[i]=triple,self.trigram_ids.get(triple,0),seq[j+3]
+                triple = tuple(seq[j:j+3])
+                x[i],t[i],y[i] = triple,self.trigram_ids.get(triple,0),seq[j+3]
                 i+=1
         return x,t,y
 
 
 class TrigramNetwork:
-    """Ordered BPE token embeddings + exact trigram embedding -> tanh MLP -> vocabulary."""
+    """Ordered word embeddings + exact trigram embedding -> tanh MLP -> vocabulary."""
     def __init__(self,vocab_size,trigram_size,dim=48,hidden=128,seed=42):
         if min(vocab_size,trigram_size,dim,hidden)<1:
             raise ValueError("Network dimensions must be positive")
@@ -132,7 +117,7 @@ class TrigramNetwork:
             "w2":normal((hidden,vocab_size),math.sqrt(1/hidden)),
             "b2":np.zeros(vocab_size,np.float32),
         }
-        self.params["trigram_embedding"][0] = 0 # unseen triple: ordered BPE fallback
+        self.params["trigram_embedding"][0] = 0 # unseen triple: ordered word fallback
 
     def forward(self,x,t):
         p=self.params
@@ -178,7 +163,7 @@ class TrigramNetwork:
 
 
 def train_model(sentences,*,epochs=30,batch_size=128,dim=48,hidden=128,
-                lr=0.15,max_vocab=2048,max_trigrams=100000,seed=42,
+                lr=0.15,max_vocab=20000,max_trigrams=100000,seed=42,
                 trigram_dropout=0.15,progress=True):
     if epochs<1 or batch_size<1 or not math.isfinite(lr) or lr<=0:
         raise ValueError("epochs, batch size and finite learning rate must be positive")
@@ -195,7 +180,7 @@ def train_model(sentences,*,epochs=30,batch_size=128,dim=48,hidden=128,
         for start in range(0,len(order),batch_size):
             idx=order[start:start+batch_size]
             tri=t[idx].copy()
-            # Force ordered BPE embeddings to learn unseen-trigram generalisation.
+            # Force ordered-word embeddings to learn unseen-trigram generalisation.
             tri[rng.random(len(idx))<trigram_dropout]=0
             total+=model.step(x[idx],tri,y[idx],lr)*len(idx)
         loss=total/len(x)
@@ -205,7 +190,7 @@ def train_model(sentences,*,epochs=30,batch_size=128,dim=48,hidden=128,
         if progress:
             print(f"Epoch {epoch:03d}/{epochs} | loss {loss:.4f} | train perplexity {math.exp(min(loss,50)):.3f}",file=sys.stderr)
     return model,tokenizer,{"examples":len(x),"vocabulary":len(tokenizer.vocab),
-                            "tokenizer":"BPE","bpe_merges":len(tokenizer.bpe.merges),"distinct_trigram_indexes":len(tokenizer.trigrams),"training_loss":history}
+                            "distinct_trigram_indexes":len(tokenizer.trigrams),"training_loss":history}
 
 
 def detokenize(words):
@@ -228,15 +213,19 @@ def generate(model,tokenizer,prompt="",max_new_tokens=60,temperature=0.8,top_k=2
     if single_sentence:
         max_sentences=1
     rng=np.random.default_rng(seed)
-    indexes=tokenizer.encode(prompt)[-3:]
-    current=tokenizer.encode(prompt)
-    sentences=[]
+    words=tokenize(prompt)
+    # Maintain only the causal trigram; output accumulation is independent.
+    indexes=tokenizer.encode(words)[-3:]
+    output=list(words)
     emitted=completed=0
+    has_content=bool(words)
+    new_sentence=False
     while emitted<max_new_tokens:
         triple,tri=tokenizer.feature(indexes)
         logits=model.forward(np.asarray([triple],np.int32),np.asarray([tri],np.int32))[0][0].astype(np.float64)
         logits[tokenizer.bos]=logits[tokenizer.unk]=-np.inf
-        if not current or emitted<min_new_tokens:
+        # No empty-sentence loop at BOS, even if the model favours EOS.
+        if not has_content or emitted<min_new_tokens:
             logits[tokenizer.eos]=-np.inf
         if temperature==0:
             next_id=int(np.argmax(logits))
@@ -246,29 +235,35 @@ def generate(model,tokenizer,prompt="",max_new_tokens=60,temperature=0.8,top_k=2
                 keep=np.argpartition(logits,-top_k)[-top_k:]
                 mask=np.ones(len(logits),dtype=bool); mask[keep]=False
                 logits[mask]=-np.inf
-            prob=np.exp(logits); prob/=prob.sum()
+            prob=np.exp(logits)
+            prob/=prob.sum()
             next_id=int(rng.choice(len(prob),p=prob))
         if next_id==tokenizer.eos:
             completed+=1
-            sentence=one_line(tokenizer.decode(current,errors="replace"))
-            if not single_sentence and sentence and sentence[-1] not in ".!?…":
-                sentence+="."
-            sentences.append(sentence)
-            current=[]; indexes=[]
-            if single_sentence or (max_sentences and completed>=max_sentences):
+            # Preserve the original one-sentence output format when requested.
+            if single_sentence:
                 break
+            if output and output[-1] not in {".","!","?","…"}:
+                output.append(".")
+            if max_sentences and completed>=max_sentences:
+                break
+            indexes=[]
+            has_content=False
+            new_sentence=True
             continue
-        current.append(next_id)
+        word=tokenizer.vocab[next_id]
+        if new_sentence and word and word[0].isalpha():
+            word=word[0].upper()+word[1:]
+            new_sentence=False
+        output.append(word)
         indexes=(indexes+[next_id])[-3:]
         emitted+=1
-    if current: sentences.append(one_line(tokenizer.decode(current,errors="replace")))
-    # Restore continuous display: completed EOS boundaries become punctuation
-    # instead of line breaks. The token budget is unchanged.
-    return " ".join(s for s in sentences if s)
+        has_content=True
+    return detokenize(output)
 
 
 def save_model(path,model,tokenizer,stats):
-    metadata={"format":2,"bpe":tokenizer.bpe.record(),"trigrams":tokenizer.trigrams,
+    metadata={"format":1,"vocab":tokenizer.vocab,"trigrams":tokenizer.trigrams,
               "dim":model.dim,"hidden":model.hidden,"training":stats}
     path=Path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -280,9 +275,9 @@ def save_model(path,model,tokenizer,stats):
 def load_model(path):
     with np.load(path,allow_pickle=False) as data:
         meta=json.loads(str(data["metadata"].item()))
-        if meta["format"]!=2:
-            raise ValueError("Word-level checkpoint is incompatible: train a new BPE model")
-        tok=TrigramTokenizer(ByteBPE.restore(meta["bpe"]),meta["trigrams"])
+        if meta["format"]!=1:
+            raise ValueError("Unsupported checkpoint version")
+        tok=TrigramTokenizer(meta["vocab"],meta["trigrams"])
         model=TrigramNetwork(len(tok.vocab),len(tok.trigrams)+1,int(meta["dim"]),int(meta["hidden"]))
         for key,v in model.params.items():
             arr=data[key]
@@ -308,13 +303,13 @@ def main(argv=None):
     sub=ap.add_subparsers(dest="cmd",required=True)
     tr=sub.add_parser("train",help="train from sentence fields of review.jsonl")
     tr.add_argument("review")
-    tr.add_argument("-o","--model",default="review_bpe.npz")
-    tr.add_argument("--epochs",type=int,default=30)
+    tr.add_argument("-o","--model",default="review_trigram.npz")
+    tr.add_argument("--epochs",type=int,default=2)
     tr.add_argument("--batch-size",type=int,default=128)
     tr.add_argument("--dim",type=int,default=48)
     tr.add_argument("--hidden",type=int,default=128)
     tr.add_argument("--lr",type=float,default=0.15)
-    tr.add_argument("--max-vocab",type=int,default=2048)
+    tr.add_argument("--max-vocab",type=int,default=20000)
     tr.add_argument("--max-trigrams",type=int,default=100000)
     tr.add_argument("--trigram-dropout",type=float,default=0.15)
     tr.add_argument("--keep-duplicates",action="store_true")
@@ -322,7 +317,7 @@ def main(argv=None):
     generation_args(tr)
     ge=sub.add_parser("generate",help="generate from saved neural weights")
     ge.add_argument("prompt",nargs="?",default="")
-    ge.add_argument("-m","--model",default="review_bpe.npz")
+    ge.add_argument("-m","--model",default="review_trigram.npz")
     generation_args(ge)
     args=ap.parse_args(argv)
     try:

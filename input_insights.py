@@ -23,7 +23,7 @@ FILES={"verbs.txt":"desverb","adj.txt":"desadj","adjpeople.txt":"desadjp","adv.t
 
 
 def normal(text):
-    return " ".join(text.casefold().split())
+    return " ".join(tokenize(text))
 
 
 def concepts(text):

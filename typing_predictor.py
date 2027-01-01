@@ -15,10 +15,7 @@ import tempfile
 
 import numpy as np
 from review_neural import (SPECIAL, TrigramTokenizer, TrigramNetwork,
-                           tokenize, save_model, load_model, read_sentences, row_text, detokenize)
-from bpe_tokenizer import ByteBPE
-from ranked_display import ranked_line
-from gui_widgets import vertical_text
+                           tokenize, save_model, load_model, read_sentences)
 
 WORD = re.compile(r"\w+(?:['’]\w+)*\Z",re.UNICODE)
 PARTIAL = re.compile(r"\w+(?:['’]\w*)*\Z",re.UNICODE)
@@ -36,9 +33,8 @@ def typing_context(text):
 
 
 class PersonalPredictor:
-    def __init__(self,model=None,tokenizer=None,*,seed=42,max_vocab=2048,max_trigrams=100000):
-        self.tokenizer=tokenizer or TrigramTokenizer(ByteBPE(),[])
-        self.bpe_trained=tokenizer is not None
+    def __init__(self,model=None,tokenizer=None,*,seed=42,max_vocab=20000,max_trigrams=100000):
+        self.tokenizer=tokenizer or TrigramTokenizer(SPECIAL,[])
         self.model=model or TrigramNetwork(len(self.tokenizer.vocab),len(self.tokenizer.trigrams)+1,dim=32,hidden=64,seed=seed)
         self.rng=np.random.default_rng(seed)
         self.max_vocab=max(max_vocab,len(self.tokenizer.vocab))
@@ -62,7 +58,6 @@ class PersonalPredictor:
             if data is None:
                 raise ValueError("This is a review checkpoint, not a personal model. Use --base-model to initialise a new personal checkpoint.")
             obj=cls(model,tok)
-            obj.bpe_trained=bool(data.get("bpe_trained",True))
             obj.submissions=int(data["submissions"])
             obj.observed_tokens=int(data["observed_tokens"])
             obj.dataset_tokens=int(data.get("dataset_tokens",0))
@@ -70,7 +65,7 @@ class PersonalPredictor:
             obj.dataset_imports=int(data.get("dataset_imports",0))
             for field, target in (("counts",obj.counts),("dataset_counts",obj.dataset_counts)):
                 for ctx,word,count in data.get(field,[]):
-                    if len(ctx)>3 or any(not 0<=i<len(tok.vocab) for i in ctx) or not isinstance(word,str) or not WORD.fullmatch(word) or count<1:
+                    if len(ctx)>3 or any(not 0<=i<len(tok.vocab) for i in ctx) or not 0<=word<len(tok.vocab) or count<1:
                         raise ValueError("Invalid feedback count")
                     target[tuple(ctx)][word]=count
             return obj
@@ -79,20 +74,35 @@ class PersonalPredictor:
             return cls(model,tok)
         return cls()
 
-    def _expand(self,rows,cancel=None):
-        """Learn BPE on the first training batch, then keep IDs stable."""
+    def _expand(self,rows):
+        """Append new personal tokens and trigram IDs, preserving old parameters."""
         old=self.tokenizer
-        if not self.bpe_trained:
-            bpe=ByteBPE.fit(rows,self.max_vocab,cancel=cancel)
-            self.tokenizer=TrigramTokenizer.from_bpe(bpe,rows,self.max_trigrams)
-            self.model=TrigramNetwork(len(self.tokenizer.vocab),len(self.tokenizer.trigrams)+1,dim=self.model.dim,hidden=self.model.hidden)
-            self.bpe_trained=True
-            return
-        self.tokenizer=TrigramTokenizer.from_bpe(old.bpe,rows,self.max_trigrams,old.trigrams)
-        nt=len(self.tokenizer.trigrams)-len(old.trigrams)
+        vocab=list(old.vocab)
+        known=set(vocab)
+        for row in rows:
+            for w in row:
+                if w not in known and len(vocab)<self.max_vocab:
+                    known.add(w); vocab.append(w)
+        ids={w:i for i,w in enumerate(vocab)}
+        trigrams=list(old.trigrams)
+        seen=set(trigrams)
+        for row in rows:
+            seq=[old.bos]*3+[ids.get(w,old.unk) for w in row]+[old.eos]
+            for i in range(len(seq)-3):
+                t=tuple(seq[i:i+3])
+                if t not in seen and len(trigrams)<self.max_trigrams:
+                    seen.add(t); trigrams.append(t)
+        p=self.model.params
+        nv,nt=len(vocab)-len(old.vocab),len(trigrams)-len(old.trigrams)
+        def rand(shape,scale=.12):
+            return self.rng.normal(0,scale,shape).astype(np.float32)
+        if nv:
+            p["word_embedding"]=np.concatenate([p["word_embedding"],rand((nv,self.model.dim))])
+            p["w2"]=np.concatenate([p["w2"],rand((self.model.hidden,nv),math.sqrt(1/self.model.hidden))],axis=1)
+            p["b2"]=np.concatenate([p["b2"],np.zeros(nv,np.float32)])
         if nt:
-            p=self.model.params
-            p["trigram_embedding"]=np.concatenate([p["trigram_embedding"],self.rng.normal(0,.12,(nt,self.model.dim)).astype(np.float32)])
+            p["trigram_embedding"]=np.concatenate([p["trigram_embedding"],rand((nt,self.model.dim))])
+        self.tokenizer=TrigramTokenizer(vocab,trigrams)
 
     def _fit_rows(self,rows,counts,epochs,lr,progress=None,cancel=None):
         if epochs<1 or not math.isfinite(lr) or lr<=0:
@@ -103,17 +113,17 @@ class PersonalPredictor:
             if cancel and cancel():
                 raise InterruptedError("Dataset training cancelled")
         check_cancel()
-        rows=[row_text(row).casefold().strip() for row in rows]
-        self._expand(rows,cancel)
+        self._expand(rows)
         tok=self.tokenizer
         for row in rows:
             check_cancel()
-            for match in re.finditer(r"\w+(?:['’]\w+)*",row,re.UNICODE):
-                word=match.group()
-                history=tok.feature(tok.encode(row[:match.start()]))[0]
-                for width in range(4):
-                    ctx=tuple(history[-width:]) if width else ()
-                    counts[ctx][word]+=1
+            history=[tok.bos]*3
+            for word in tok.encode(row):
+                if word!=tok.unk and WORD.fullmatch(tok.vocab[word]):
+                    for width in range(4):
+                        ctx=tuple(history[-width:]) if width else ()
+                        counts[ctx][word]+=1
+                history=(history+[word])[-3:]
         x,t,y=tok.examples(rows)
         loss=0.
         for epoch in range(epochs):
@@ -130,12 +140,12 @@ class PersonalPredictor:
                     progress(epoch+1,epochs,done,len(x),loss/done)
             if not math.isfinite(loss):
                 raise ValueError("Training diverged; lower the learning rate")
-        tokens=sum(len(tok.encode(row)) for row in rows)
+        tokens=sum(len(row) for row in rows)
         return {"tokens":tokens,"loss":loss/len(x)}
 
     def observe(self,text,epochs=4,lr=.15):
         """Train on a user-confirmed submission, never on a suggestion alone."""
-        rows=[part.strip() for part in BOUNDARY.split(text)]
+        rows=[tokenize(part) for part in BOUNDARY.split(text)]
         rows=[row for row in rows if row]
         result=self._fit_rows(rows,self.counts,epochs,lr)
         if rows:
@@ -147,7 +157,7 @@ class PersonalPredictor:
         """Explicit opt-in dataset training; keep source counts separate from personal feedback."""
         file=Path(path)
         if file.suffix.lower()==".txt":
-            rows=[part.strip() for part in BOUNDARY.split(file.read_text(encoding="utf-8-sig"))]
+            rows=[tuple(tokenize(part)) for part in BOUNDARY.split(file.read_text(encoding="utf-8-sig"))]
             rows=list(dict.fromkeys(row for row in rows if row))
             stats={"training_sentences":len(rows)}
             if not rows:
@@ -171,36 +181,12 @@ class PersonalPredictor:
         words,prefix,replace_chars=typing_context(text)
         tok=self.tokenizer
         known=set(self.counts.get((),{})) | set(self.dataset_counts.get((),{}))
-        candidates=[w for w in sorted(known) if w.startswith(prefix)]
+        candidates=[i for i in sorted(known) if tok.vocab[i].startswith(prefix)]
         if not candidates:
             return {"context":words,"prefix":prefix,"replace_chars":replace_chars,"suggestions":[]}
-        # BPE is used for the causal context and for scoring each candidate
-        # whole word as a sequence of subword IDs.
-        previous=text[:-replace_chars] if replace_chars else text
-        context=BOUNDARY.split(previous)[-1].casefold().lstrip()
-        triple,tri=tok.feature(tok.encode(context))
-        def evidence_rank(word):
-            for width in (3,2,1,0):
-                key=tuple(triple[-width:]) if width else ()
-                n=3*self.counts.get(key,{}).get(word,0)+self.dataset_counts.get(key,{}).get(word,0)
-                if n: return (-width,-n,word)
-            return (1,0,word)
-        candidates=sorted(candidates,key=evidence_rank)[:256]
-        sequences=[tok.encode(w) for w in candidates]
-        histories=[list(triple) for _ in candidates]
-        scores=np.zeros(len(candidates),np.float64)
-        for pos in range(max(map(len,sequences))):
-            active=[j for j,seq in enumerate(sequences) if pos<len(seq)]
-            feats=[tok.feature(histories[j]) for j in active]
-            logits=self.model.forward(np.asarray([f[0] for f in feats],np.int32),np.asarray([f[1] for f in feats],np.int32))[0].astype(np.float64)
-            logits-=logits.max(axis=1,keepdims=True)
-            logp=logits-np.log(np.exp(logits).sum(axis=1,keepdims=True))
-            for k,j in enumerate(active):
-                tid=sequences[j][pos]
-                scores[j]+=logp[k,tid]
-                histories[j]=(histories[j]+[tid])[-3:]
-        scores/=np.asarray([len(seq) for seq in sequences])
-        neural=np.exp(scores-scores.max()); neural/=neural.sum()
+        triple,tri=tok.feature(tok.encode(words))
+        logits=self.model.forward(np.asarray([triple],np.int32),np.asarray([tri],np.int32))[0][0][candidates].astype(np.float64)
+        neural=np.exp(logits-logits.max()); neural/=neural.sum()
         def distribution(counts):
             for width in (3,2,1,0):
                 key=tuple(triple[-width:]) if width else ()
@@ -225,18 +211,18 @@ class PersonalPredictor:
         return {"context":words,"prefix":prefix,"replace_chars":replace_chars,
                 "matched_context_length":max(pwidth,dwidth),
                 "personal_context_length":pwidth,"dataset_context_length":dwidth,
-                "suggestions":[{"word":candidates[j],"score":round(float(combined[j]),6)}
+                "suggestions":[{"word":tok.vocab[candidates[j]],"score":round(float(combined[j]),6)}
                                for j in indexes]}
 
     def save(self,path):
         path=Path(path)
         path.parent.mkdir(parents=True,exist_ok=True)
         stats={"personal_typing":{"submissions":self.submissions,
-               "observed_tokens":self.observed_tokens,"bpe_trained":self.bpe_trained,
+               "observed_tokens":self.observed_tokens,
                "dataset_tokens":self.dataset_tokens,"dataset_sentences":self.dataset_sentences,
                "dataset_imports":self.dataset_imports,
-               "dataset_counts":[[list(ctx),w,int(n)] for ctx,words in self.dataset_counts.items() for w,n in words.items()],
-               "counts":[[list(ctx),w,int(n)] for ctx,words in self.counts.items() for w,n in words.items()]}}
+               "dataset_counts":[[list(ctx),int(w),int(n)] for ctx,words in self.dataset_counts.items() for w,n in words.items()],
+               "counts":[[list(ctx),int(w),int(n)] for ctx,words in self.counts.items() for w,n in words.items()]}}
         fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=path.name+".",suffix=".npz")
         os.close(fd)
         try:
@@ -261,8 +247,8 @@ def run_editor(predictor,path,top=5,epochs=4,lr=.15,dataset_epochs=4,dataset_pat
     main=ttk.Frame(root,padding=16)
     main.pack(fill="both",expand=True)
     ttk.Label(main,text="Type here. Tab accepts the first suggestion; Ctrl+Enter learns your text.",wraplength=750).pack(anchor="w")
-    editor_frame,editor=vertical_text(main,wrap="word",font=("Segoe UI",13),undo=True,padx=10,pady=10)
-    editor_frame.pack(fill="both",expand=True,pady=(10,8))
+    editor=tk.Text(main,wrap="word",font=("Segoe UI",13),undo=True,padx=10,pady=10)
+    editor.pack(fill="both",expand=True,pady=(10,8))
     suggestions=ttk.Frame(main); suggestions.pack(fill="x")
     status=tk.StringVar()
     ttk.Label(main,textvariable=status,wraplength=760).pack(anchor="w",pady=(8,4))
@@ -431,7 +417,7 @@ def main(argv=None):
     sub=ap.add_subparsers(dest="cmd",required=True)
     for name in ("predict","type"):
         p=sub.add_parser(name,help="rank next word" if name=="predict" else "open local typing editor")
-        p.add_argument("--model",default="personal_typing_bpe.npz")
+        p.add_argument("--model",default="personal_typing.npz")
         p.add_argument("--base-model",help="optional review checkpoint as initial neural weights; suggestions use explicitly learned vocabulary only")
         p.add_argument("--top",type=int,default=5)
         p.add_argument("--epochs-per-update",type=int,default=4)
@@ -441,7 +427,6 @@ def main(argv=None):
         if name=="predict":
             p.add_argument("context",nargs="?",default="")
             p.add_argument("--next-word",action="store_true",help="treat final word as complete even without a trailing space")
-            p.add_argument("--json",action="store_true",help="output compact JSON instead of the one-line ranking")
             p.add_argument("--learn",action="append",default=[],help="explicitly learn a typed text; repeat to submit more")
     args=ap.parse_args(argv)
     try:
@@ -457,8 +442,7 @@ def main(argv=None):
                 pred.observe(text,args.epochs_per_update,args.lr)
             if args.learn or args.dataset:
                 pred.save(args.model)
-            result=pred.predict(args.context+" " if args.next_word else args.context,args.top)
-            print(json.dumps(result,ensure_ascii=False,separators=(",",":")) if args.json else ranked_line(result["suggestions"],"word"))
+            print(json.dumps(pred.predict(args.context+" " if args.next_word else args.context,args.top),indent=2,ensure_ascii=False))
         else:
             run_editor(pred,args.model,args.top,args.epochs_per_update,args.lr,args.dataset_epochs,args.dataset)
     except (ValueError,OSError,KeyError,ImportError,RuntimeError) as exc:

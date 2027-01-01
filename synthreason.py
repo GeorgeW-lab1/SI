@@ -47,7 +47,6 @@ from itertools import groupby
 from pathlib import Path
 from word_reasoning import WordReasoner, update_categories, write_report, UNKNOWN
 from dataset_discovery import discover
-from bpe_tokenizer import ByteBPE
 
 # category file  ->  descriptor used inside the knowledgebase
 CATEGORY_FILES = {
@@ -292,57 +291,46 @@ def write_lists(lists, context, out_dir, top=None):
 # Markov model + live generation (text and new lists are made together)
 # --------------------------------------------------------------------------
 class MarkovModel:
-    """BPE order-2 Markov model; displays complete observed candidate words.
-
-    Word lists are symbolic constraints. All transition likelihoods use
-    ordered BPE token IDs, including the space ending each candidate.
-    """
+    """Order-2 word Markov chain (backs off to order-1), steered by the lists."""
 
     def __init__(self):
-        self.tokenizer=ByteBPE()
-        self.order1=defaultdict(Counter)
-        self.order2=defaultdict(Counter)
-        self.unigrams=Counter()
-        self.words=set()
+        self.order1 = defaultdict(Counter)
+        self.order2 = defaultdict(Counter)
 
     def train(self, words):
-        seq=[w for i,w in enumerate(words) if i==0 or w!=words[i-1]]
-        if not seq: return
-        self.words.update(seq)
-        ids=[0,0]+self.tokenizer.encode(" ".join(seq)+" ")
-        self.unigrams.update(ids[2:])
-        for a,b in zip(ids,ids[1:]): self.order1[a][b]+=1
-        for a,b,c in zip(ids,ids[1:],ids[2:]): self.order2[a,b][c]+=1
+        seq = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
+        for a, b in zip(seq, seq[1:]):
+            self.order1[a][b] += 1
+        for a, b, c in zip(seq, seq[1:], seq[2:]):
+            self.order2[(a, b)][c] += 1
 
-    def train_segments(self,segments):
-        rows=kb_sequences(segments)
-        self.tokenizer=ByteBPE.fit((" ".join(row) for row in rows))
-        for row in rows: self.train(row)
+    def train_segments(self, segments):
+        for seg in segments:
+            self.train([w for _, w in seg])
 
     def next_word(self, history, boost, rng):
-        pool=sorted((self.words & set(boost)) - set(history[-3:]))
-        if not pool: return None
-        # Bound scoring for large dictionaries, prioritising current lists.
-        pool=sorted(pool,key=lambda w:(-boost[w],w))[:256]
-        context=([0,0]+self.tokenizer.encode(" ".join(history)+" "))[-2:]
-        total=sum(self.unigrams.values())
-        if not total: return None
-        scores=[]
-        for word in pool:
-            ids=self.tokenizer.encode(word+" ")
-            hist=list(context)
-            logp=0.
-            for token in ids:
-                c2=self.order2.get(tuple(hist),{})
-                c1=self.order1.get(hist[-1],{})
-                p0=(self.unigrams[token]+.01)/(total+.01*self.tokenizer.vocab_size)
-                p1=(c1.get(token,0)+2*p0)/(sum(c1.values())+2)
-                p2=(c2.get(token,0)+2*p1)/(sum(c2.values())+2)
-                logp+=math.log(p2)
-                hist=[hist[-1],token]
-            scores.append(logp/max(1,len(ids))+math.log1p(boost[word]))
-        peak=max(scores)
-        return rng.choices(pool,weights=[math.exp(v-peak) for v in scores])[0]
+        counts = None
+        if len(history) >= 2:
+            counts = self.order2.get((history[-2], history[-1]))
+        if not counts:
+            # back off; an invented word has no transitions, so use the
+            # most recent word the model does know
+            for h in reversed(history[-4:]):
+                if h in self.order1:
+                    counts = self.order1[h]
+                    break
+        if counts:
+            # never pick a word that was just used; if nothing else is
+            # left the caller falls back to the lists
+            counts = {w: c for w, c in counts.items() if w not in history[-3:]}
+        if not counts:
+            return None
+        words, weights = list(counts), []
+        for w in words:
+            # words that are in the current lists are strongly favoured
+            wt = counts[w] * (1.0 + boost[w]) if w in boost else counts[w] * 0.05
+            weights.append(wt)
+        return rng.choices(words, weights=weights)[0]
 
 
 def pick_new_words(n, kb_words, cat_words, listed, rng):
@@ -574,12 +562,12 @@ def main(argv=None):
         return neural_main([argv[0].removeprefix("neural-"), *argv[1:]])
     ap = argparse.ArgumentParser(description="SynthReason in Python: builds new word lists.")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("neural-train", help="train a neural BPE trigram model on review JSONL")
-    sub.add_parser("neural-generate", help="generate using a trained review BPE trigram model")
+    sub.add_parser("neural-train", help="train a neural trigram model on review JSONL")
+    sub.add_parser("neural-generate", help="generate using a trained review trigram model")
     sub.add_parser("neural-predict", help="predict a complete next input from the previous submitted input")
     sub.add_parser("neural-type", help="open the complete-input prediction editor")
-    sub.add_parser("neural-word-predict", help="BPE-based whole-word predictor")
-    sub.add_parser("neural-word-type", help="BPE-based predictive typing editor")
+    sub.add_parser("neural-word-predict", help="legacy next-word predictor")
+    sub.add_parser("neural-word-type", help="legacy predictive typing editor")
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-d", "--data-dir", default=".", help="folder holding verbs.txt, adj.txt, ... (default: .)")
@@ -618,7 +606,7 @@ def main(argv=None):
     ps.add_argument("-n", "--sentences", type=int, default=5)
 
     pv = sub.add_parser("live", parents=[common],
-                        help="BPE Markov text in the prompt + new lists generated as it goes")
+                        help="Markov text in the prompt + new lists generated as it goes")
     pv.add_argument("context", nargs="?", help="starting context (asked for if omitted)")
     pv.add_argument("-o", "--out", default="live_lists", help="folder for the round_NNN list folders")
     pv.add_argument("-w", "--words", type=int, default=300, help="total words to write (0 = until Ctrl+C)")

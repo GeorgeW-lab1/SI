@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Predict the next complete user input from a previously submitted input.
 
-Internal full-message ranker conditions novel BPE-trigram synthesis.
-Observed training messages are not public output classes.
+No next-token generation: output classes are complete observed messages.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -18,27 +17,22 @@ import tempfile
 import threading
 
 import numpy as np
-from bpe_tokenizer import ByteBPE
+from review_neural import tokenize
 from input_insights import InsightIndex
-from ranked_display import ranked_label, ranked_line
-from gui_widgets import vertical_text
-from novel_input import NovelTrigramGenerator, OriginalityGuard, MAX_RESULTS, MAX_ATTEMPTS, MAX_POOL
-from reinforcement import FeedbackMemory, curve
 
 BUCKETS=8192
 HIDDEN=48
-BASE_BPE=ByteBPE()
 
 
 def normalise(text):
-    return " ".join(text.casefold().split())
+    return " ".join(tokenize(text))
 
 
-def trigram_features(text,tokenizer=None):
-    # Preexisting trigram and relative-position indexing, now over BPE IDs.
-    tok=tokenizer or BASE_BPE
-    tokens=[-1,-1]+tok.encode(normalise(text))+[-2,-2]
+def trigram_features(text):
+    tokens=["<START>","<START>"]+tokenize(text)+["<END>","<END>"]
     triples=[tuple(tokens[i:i+3]) for i in range(len(tokens)-2)]
+    # Global trigram and positional-bin trigram indexes preserve the relative
+    # topology of the entire previous input; no target content enters here.
     features=[]
     for i,t in enumerate(triples):
         features.append(("tri",*t))
@@ -46,26 +40,16 @@ def trigram_features(text,tokenizer=None):
     return features
 
 
-def feature_ids(text,buckets=BUCKETS,insight_features=(),tokenizer=None):
+def feature_ids(text,buckets=BUCKETS,insight_features=()):
     ids=[]
-    tok=tokenizer or BASE_BPE
-    encoded_insights=[]
-    for family,kind,value in insight_features:
-        if kind in ("core","expanded","analogs"):
-            pieces=tok.encode(value)
-            encoded_insights.extend((family,kind,"piece",i) for i in pieces)
-            encoded_insights.append((family,kind,"sequence",*pieces))
-        else:
-            # Spatial offsets and accepted category roles are symbolic.
-            encoded_insights.append((family,kind,value))
-    for feature in [*trigram_features(text,tok),*encoded_insights]:
+    for feature in [*trigram_features(text),*insight_features]:
         raw=json.dumps(feature,ensure_ascii=False,separators=(",",":")).encode("utf-8")
         ids.append(int.from_bytes(hashlib.blake2b(raw,digest_size=8).digest(),"little")%buckets)
     return np.asarray(ids,np.int32)
 
 
-def exact_trigrams(text,tokenizer=None):
-    return frozenset(f[1:] for f in trigram_features(text,tokenizer) if f[0]=="tri")
+def exact_trigrams(text):
+    return frozenset(f[1:] for f in trigram_features(text) if f[0]=="tri")
 
 
 def read_pairs(path):
@@ -118,7 +102,7 @@ def read_pairs(path):
 
 
 class InputNetwork:
-    """Mean pooled whole-input BPE n-gram embeddings -> tanh -> full-input class."""
+    """Mean pooled whole-input trigram embeddings -> tanh -> full-input class."""
     def __init__(self,seed=42,buckets=BUCKETS,hidden=HIDDEN):
         self.buckets,self.hidden=buckets,hidden
         self.rng=np.random.default_rng(seed)
@@ -159,12 +143,8 @@ class InputNetwork:
 
 
 class InputPredictor:
-    def __init__(self,max_outputs=10000,seed=42,bpe_vocab=2048):
+    def __init__(self,max_outputs=10000,seed=42):
         self.network=InputNetwork(seed)
-        if bpe_vocab<259: raise ValueError("BPE vocabulary must be at least 259")
-        self.bpe_vocab=bpe_vocab
-        self.tokenizer=ByteBPE()
-        self.bpe_trained=False
         self.labels=[]
         self.label_ids={}
         self.dataset=defaultdict(Counter)
@@ -178,12 +158,10 @@ class InputPredictor:
         self.personal_pairs=0
         self.max_outputs=max_outputs
         self.rng=np.random.default_rng(seed)
-        self._originality_guard=None
-        self.feedback_memory=FeedbackMemory()
 
     def _index(self,context):
         if context not in self.history_features:
-            features=exact_trigrams(context,self.tokenizer)
+            features=exact_trigrams(context)
             self.history_features[context]=features
             for feature in features: self.trigram_index[feature].add(context)
 
@@ -195,27 +173,12 @@ class InputPredictor:
         new=list(dict.fromkeys(b for _,b in pairs if b not in self.label_ids))
         if len(self.labels)+len(new)>self.max_outputs:
             raise ValueError(f"Dataset exceeds {self.max_outputs:,} distinct full-input output classes; use a smaller dataset or increase --max-outputs")
-        # Learn a vocabulary on the first explicit dataset. If personal
-        # transitions already exist, re-encode and replay those transitions,
-        # rather than using weights tied to a different token segmentation.
-        if source=="dataset" and not self.bpe_trained:
-            self.tokenizer=ByteBPE.fit((a for a,_ in pairs),self.bpe_vocab,cancel=cancel)
-            self.bpe_trained=True
-            self.network=InputNetwork(buckets=self.network.buckets,hidden=self.network.hidden)
-            self.network.expand(len(self.labels))
-            self.trigram_index.clear(); self.history_features.clear()
-            old=[(a,i,n) for table in (self.dataset,self.personal) for a,c in table.items() for i,n in c.items()]
-            for a,i,n in old:
-                self._index(a)
-                features=feature_ids(a,self.network.buckets,self.insights.features(a),self.tokenizer)
-                for _ in range(min(n,32)):
-                    self.network.step([features],np.asarray([i],np.int32),lr)
         table=self.dataset if source=="dataset" else self.personal
         for label in new:
             self.label_ids[label]=len(self.labels); self.labels.append(label)
         self.network.expand(len(self.labels))
         self.insights.register((a for a,_ in pairs),corpus=source=="dataset")
-        x=[feature_ids(a,self.network.buckets,self.insights.features(a),self.tokenizer) for a,_ in pairs]
+        x=[feature_ids(a,self.network.buckets,self.insights.features(a)) for a,_ in pairs]
         y=np.asarray([self.label_ids[b] for _,b in pairs],dtype=np.int32)
         loss=0.
         for epoch in range(epochs):
@@ -230,8 +193,6 @@ class InputPredictor:
         for (a,_),label in zip(pairs,y):
             table[a][int(label)]+=1
             self._index(a)
-        if self._originality_guard is not None:
-            self._originality_guard.add(text for pair in pairs for text in pair)
         if source=="dataset": self.dataset_pairs+=len(pairs)
         else: self.personal_pairs+=len(pairs)
         return {"pairs":len(pairs),"loss":loss/len(pairs)}
@@ -241,7 +202,7 @@ class InputPredictor:
         annotated=self.insights.read_annotations(path,[a for a,_ in pairs])
         result=self.fit(pairs,"dataset",epochs,lr,progress,cancel)
         return {**result,**stats,"insight_rows":annotated,"insight_contexts":len(self.insights.corpus),
-                "association_terms":sum(bool(v) for v in self.insights.neighbours.values()),"bpe_vocab_size":self.tokenizer.vocab_size,"bpe_merges":len(self.tokenizer.merges)}
+                "association_terms":sum(bool(v) for v in self.insights.neighbours.values())}
 
     def submit(self,text,epochs=8,lr=.15):
         """Only an explicitly submitted whole input creates a personal transition."""
@@ -252,24 +213,23 @@ class InputPredictor:
         self.submitted+=1
         return result
 
-    def _rank_observed(self,previous_input=None,top=0,include_related=False):
-        if top<0: raise ValueError("top must be nonnegative (0 = all eligible predictions)")
+    def predict(self,previous_input=None,top=3):
+        if top<1: raise ValueError("top must be positive")
         previous=self.last_input if previous_input is None else previous_input
         ctx=normalise(previous)
-        answer={"previous_input":previous,"suggestions":[],"mode":"whole_input","tokenizer":"BPE","ranking":"original_trigram","bpe_vocab_size":self.tokenizer.vocab_size}
+        answer={"previous_input":previous,"suggestions":[],"mode":"whole_input"}
         if not ctx or not self.labels: return answer
         personal=self.personal.get(ctx,{})
         dataset=self.dataset.get(ctx,{})
         # Exact transitions retain priority. Otherwise compare the entire
         # previous input using lexical trigrams AND corpus-grounded insights.
         explanations={}
-        if (personal or dataset) and not include_related:
+        if personal or dataset:
             related=[(ctx,1.)]
             explanations[ctx]=self.insights.compare(ctx,ctx)
         else:
-            fs=exact_trigrams(ctx,self.tokenizer)
+            fs=exact_trigrams(ctx)
             found=set(self.insights.candidates(ctx))
-            if personal or dataset: found.add(ctx)
             for t in sorted(fs,key=lambda t:(len(self.trigram_index.get(t,())),t)):
                 found.update(sorted(self.trigram_index.get(t,()))[:500])
                 if len(found)>4000: break
@@ -279,10 +239,10 @@ class InputPredictor:
                 af=self.history_features[a]
                 j=len(fs&af)/len(fs|af) if fs|af else 0
                 insight=self.insights.compare(ctx,a)
-                if a==ctx or j>=.15 or insight["eligible"]:
-                    combined=1. if a==ctx else max(j,insight["score"])*.85+min(j,insight["score"])*.15
+                if j>=.15 or insight["eligible"]:
+                    combined=max(j,insight["score"])*.85+min(j,insight["score"])*.15
                     related.append((a,combined))
-                    explanations[a]={**insight,"trigram_similarity":round(j,4),"bpe_trigram_similarity":round(j,4)}
+                    explanations[a]={**insight,"trigram_similarity":round(j,4)}
             related=sorted(related,key=lambda v:(-v[1],v[0]))[:24]
         if not related: return answer
         p,d=Counter(),Counter()
@@ -291,7 +251,7 @@ class InputPredictor:
             for i,n in self.dataset.get(a,{}).items(): d[i]+=n*similarity
         candidates=sorted(p.keys()|d.keys())
         if not candidates: return answer
-        neural=self.network.forward([feature_ids(ctx,self.network.buckets,self.insights.features(ctx),self.tokenizer)])[0][0][candidates].astype(np.float64)
+        neural=self.network.forward([feature_ids(ctx,self.network.buckets,self.insights.features(ctx))])[0][0][candidates].astype(np.float64)
         neural=np.exp(neural-neural.max()); neural/=neural.sum()
         pp=np.asarray([p[i] for i in candidates],np.float64); dd=np.asarray([d[i] for i in candidates],np.float64)
         if pp.sum() and dd.sum():
@@ -300,8 +260,7 @@ class InputPredictor:
             combined=.85*pp/pp.sum()+.15*neural
         else:
             combined=.85*dd/dd.sum()+.15*neural
-        order=np.argsort(-combined,kind="stable")
-        if top: order=order[:top]
+        order=np.argsort(-combined,kind="stable")[:top]
         answer["matched_contexts"]=[{"input":a,"similarity":round(s,4),"insights":explanations[a]} for a,s in related[:5]]
         for a,s in related[:5]:
             explanations[a]["matched_context"] = a
@@ -316,67 +275,13 @@ class InputPredictor:
                                for i in order]
         return answer
 
-    def predict(self,previous_input=None,top=0,max_attempts=MAX_ATTEMPTS,progress=None):
-        """Public output: newly synthesized complete texts only.
-        
-        Never expose matched training inputs, target labels or per-source
-        evidence in the result. The internal ranking stays unchanged and
-        exact contexts keep priority; related contexts provide diversity.
-        """
-        if top<0: raise ValueError("top must be nonnegative")
-        if not 1<=max_attempts<=MAX_ATTEMPTS: raise ValueError(f"max_attempts must be between 1 and {MAX_ATTEMPTS}")
-        previous=self.last_input if previous_input is None else previous_input
-        answer={"suggestions":[],"mode":"whole_input","tokenizer":"BPE",
-                "ranking":"original_trigram","generation":"novel_bpe_trigrams",
-                "bpe_vocab_size":self.tokenizer.vocab_size}
-        ctx=normalise(previous)
-        stage=self.feedback_memory.stages.get(ctx,0)
-        answer["attempts"]=0
-        answer["reinforcement_stage"]=stage
-        ranked=self._rank_observed(previous,top=MAX_POOL,include_related=True)["suggestions"]
-        if len(ranked)<2:
-            answer["status"]="insufficient_distinct_evidence"
-            return answer
-        if self._originality_guard is None:
-            self._originality_guard=OriginalityGuard([*self.history_features,*self.labels])
-        # Do not output the live input itself either, even before submission.
-        seed=int.from_bytes(hashlib.blake2b(ctx.encode("utf-8"),digest_size=8).digest(),"little")
-        generator=NovelTrigramGenerator(self.tokenizer,ranked,self._originality_guard)
-        generator.extra_excluded=previous
-        generator.rewards=self.feedback_memory.reward_map(ctx,self.tokenizer)
-        generator.rejected=self.feedback_memory.rejected(ctx)
-        # Grow the search budget in curved stages until the originality
-        # filter accepts a candidate or the configured ceiling is reached.
-        total=0; current_stage=stage
-        while total<max_attempts and generator.doc_count>=2:
-            budget=min(curve(current_stage),max_attempts-total)
-            if progress: progress(current_stage,total,budget,max_attempts)
-            results=generator.generate(seed+current_stage*104729+len(self.feedback_memory.events)*997,
-                                       top or MAX_RESULTS,budget)
-            total+=budget
-            if results:
-                answer["suggestions"]=results
-                break
-            current_stage+=1
-        answer["attempts"]=total
-        answer["search_stage"]=current_stage
-        answer["status"]="ok" if answer["suggestions"] else "no_novel_prediction"
-        return answer
-
-    def feedback(self,text,reward,previous_input=None,search_stage=None):
-        context=normalise(self.last_input if previous_input is None else previous_input)
-        if search_stage is not None and reward<0:
-            self.feedback_memory.stages[context]=max(self.feedback_memory.stages.get(context,0),
-                                                     min(16,int(search_stage)))
-        self.feedback_memory.update(context,text,reward)
-
     def save(self,path):
         path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
-        meta={"format":"whole_input_bpe_trigram_v3","bpe":self.tokenizer.record(),"bpe_vocab":self.bpe_vocab,"bpe_trained":self.bpe_trained,"labels":self.labels,"buckets":self.network.buckets,"hidden":self.network.hidden,
+        meta={"format":"whole_input_v1","labels":self.labels,"buckets":self.network.buckets,"hidden":self.network.hidden,
               "dataset":[[a,i,n] for a,c in self.dataset.items() for i,n in c.items()],
               "personal":[[a,i,n] for a,c in self.personal.items() for i,n in c.items()],
               "last_input":self.last_input,"submitted":self.submitted,"dataset_pairs":self.dataset_pairs,
-              "personal_pairs":self.personal_pairs,"max_outputs":self.max_outputs,"insights":self.insights.record(),"reinforcement":self.feedback_memory.record()}
+              "personal_pairs":self.personal_pairs,"max_outputs":self.max_outputs,"insights":self.insights.record()}
         fd,temp=tempfile.mkstemp(dir=path.parent,suffix=".npz"); os.close(fd)
         try:
             with open(temp,"wb") as f:
@@ -387,163 +292,99 @@ class InputPredictor:
             if os.path.exists(temp): os.unlink(temp)
 
     @classmethod
-    def open(cls,path,max_outputs=10000,bpe_vocab=2048):
+    def open(cls,path,max_outputs=10000):
         path=Path(path)
-        obj=cls(max_outputs,bpe_vocab=bpe_vocab)
+        obj=cls(max_outputs)
         if not path.exists(): return obj
         with np.load(path,allow_pickle=False) as z:
             meta=json.loads(str(z["metadata"].item()))
-            if meta.get("format") not in ("whole_input_bpe_v2","whole_input_bpe_trigram_v3"):
+            if meta.get("format")!="whole_input_v1":
                 raise ValueError("Old word-level checkpoint is incompatible. Choose a new model file and learn the dataset again.")
-            obj.tokenizer=ByteBPE.restore(meta["bpe"])
-            obj.bpe_trained=bool(meta["bpe_trained"]); obj.bpe_vocab=int(meta["bpe_vocab"])
             obj.labels=list(meta["labels"])
             obj.label_ids={label:i for i,label in enumerate(obj.labels)}
             obj.max_outputs=max(max_outputs,meta["max_outputs"],len(obj.labels))
             obj.network=InputNetwork(buckets=meta["buckets"],hidden=meta["hidden"])
             obj.network.expand(len(obj.labels))
-            migrating=meta["format"]=="whole_input_bpe_v2"
-            if not migrating:
-                for k in ("embedding","w","b"):
-                    value=z[k]
-                    if value.shape!=getattr(obj.network,k).shape or not np.isfinite(value).all():
-                        raise ValueError("Invalid checkpoint dimensions or values")
-                    setattr(obj.network,k,value.astype(np.float32))
+            for k in ("embedding","w","b"):
+                value=z[k]
+                if value.shape!=getattr(obj.network,k).shape or not np.isfinite(value).all():
+                    raise ValueError("Invalid checkpoint dimensions or values")
+                setattr(obj.network,k,value.astype(np.float32))
             for name in ("dataset","personal"):
                 table=getattr(obj,name)
                 for a,i,n in meta[name]:
                     if not 0<=i<len(obj.labels) or n<1: raise ValueError("Invalid transition")
                     table[a][i]=n; obj._index(a)
             obj.insights.restore(meta.get("insights",{"corpus":list(obj.dataset)}),obj.history_features.keys())
-            obj.feedback_memory=FeedbackMemory.restore(meta.get("reinforcement",{}))
             for k in ("last_input","submitted","dataset_pairs","personal_pairs"):
                 setattr(obj,k,meta[k])
-        if migrating:
-            # V2 also used uni/bigram features with different hash keys. Its
-            # saved observed transitions are sufficient to rebuild the neural
-            # ranker with original trigram inputs without duplicating evidence.
-            print("Upgrading old mixed-n-gram BPE ranker from saved transitions...",file=sys.stderr)
-            obj._replay_trigram_model()
         return obj
 
-    def _replay_trigram_model(self,epochs=4):
-        rows=[(a,i,n) for table in (self.dataset,self.personal)
-              for a,c in table.items() for i,n in c.items()]
-        if not rows: return
-        features={a:feature_ids(a,self.network.buckets,self.insights.features(a),self.tokenizer)
-                  for a in self.history_features}
-        # Replay no more than 32 examples per distinct observed transition.
-        # Exact counts remain unchanged for evidence-based ranking.
-        indexes=np.repeat(np.arange(len(rows)),[min(n,32) for _,_,n in rows])
-        for _ in range(epochs):
-            order=self.rng.permutation(indexes)
-            for start in range(0,len(order),64):
-                batch=[rows[i] for i in order[start:start+64]]
-                x=[features[a] for a,_,_ in batch]
-                y=np.asarray([i for _,i,_ in batch],np.int32)
-                self.network.step(x,y,.15)
 
-
-def run_editor(predictor,path,top=0,epochs=8,lr=.15,dataset_epochs=8,dataset_path=None,max_attempts=MAX_ATTEMPTS):
+def run_editor(predictor,path,top=3,epochs=8,lr=.15,dataset_epochs=8,dataset_path=None):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     try: root=tk.Tk()
     except tk.TclError as exc:
         raise RuntimeError("Desktop display required; use neural-predict in a terminal.") from exc
-    root.title("SynthReason · BPE trigram input prediction")
-    root.geometry("850x750"); root.minsize(650,630)
+    root.title("SynthReason · Predict next complete input")
+    root.geometry("850x650"); root.minsize(600,500)
     frame=ttk.Frame(root,padding=16); frame.pack(fill="both",expand=True)
     ttk.Label(frame,text="Previous submitted input").pack(anchor="w")
-    previous_frame,previous=vertical_text(frame,height=3,font=("Segoe UI",11),
-                                         state="disabled",padx=5,pady=5)
-    previous_frame.pack(fill="x",pady=(2,8))
-    ttk.Label(frame,text="Synthesized next inputs — select a prediction").pack(anchor="w")
-    ranking,options=vertical_text(frame,height=6,font=("Segoe UI",11),
-                                  state="disabled",cursor="hand2",padx=5,pady=5)
-    ranking.pack(fill="x",pady=(3,6))
+    previous=tk.StringVar()
+    ttk.Label(frame,textvariable=previous,wraplength=780).pack(anchor="w",fill="x",pady=(2,8))
+    ttk.Label(frame,text="Predicted next complete input").pack(anchor="w")
+    options=tk.Listbox(frame,height=min(top,4),exportselection=False,font=("Segoe UI",11))
+    options.pack(fill="x",pady=(3,6))
+    preview=tk.Text(frame,height=4,wrap="word",font=("Segoe UI",11),state="disabled")
+    preview.pack(fill="x")
+    insight_text=tk.StringVar()
+    ttk.Label(frame,textvariable=insight_text,wraplength=780).pack(anchor="w",pady=(4,0))
     ttk.Label(frame,text="Your actual next input").pack(anchor="w",pady=(12,3))
-    draft_frame,draft=vertical_text(frame,wrap="word",font=("Segoe UI",12),undo=True,height=5)
-    draft_frame.pack(fill="both",expand=True)
+    draft=tk.Text(frame,wrap="word",font=("Segoe UI",12),undo=True)
+    draft.pack(fill="both",expand=True)
     status=tk.StringVar()
     ttk.Label(frame,textvariable=status,wraplength=780).pack(anchor="w",pady=(6,4))
     actions=ttk.Frame(frame); actions.pack(fill="x")
     training=ttk.Frame(frame); training.pack(fill="x",pady=(5,0))
     progress=ttk.Progressbar(frame,mode="determinate",maximum=100); progress.pack(fill="x",pady=(6,0))
     predicted=[]
-    latest_result={}
-    selected_index=None
     busy=False
     messages=queue.Queue()
     cancel=threading.Event()
 
-    def select_prediction(index):
-        nonlocal selected_index
-        if selected_index is not None:
-            options.tag_configure(f"prediction_{selected_index}",background="",foreground="")
-        selected_index=index if index is not None and 0<=index<len(predicted) else None
-        if selected_index is not None:
-            options.tag_configure(f"prediction_{selected_index}",background="#245aa8",foreground="#ffffff")
+    def update_preview(event=None):
+        selected=options.curselection()
+        text=predicted[selected[0]]["input"] if selected and selected[0]<len(predicted) else ""
+        preview.configure(state="normal"); preview.delete("1.0","end"); preview.insert("1.0",text); preview.configure(state="disabled")
+        evidence=predicted[selected[0]].get("insight_evidence",[]) if selected and selected[0]<len(predicted) else []
+        pieces=[]
+        for item in evidence[:2]:
+            words=item["shared_concepts"]+item["association_bridges"]+item.get("structural_analog_matches",[])
+            if words: pieces.append("concepts: "+", ".join(dict.fromkeys(words)))
+            props=item["supported_deduced_properties"]
+            if props: pieces.append("properties: "+", ".join(props[:3]))
+        insight_text.set("Dataset insights: "+" | ".join(pieces) if pieces else "")
     def refresh():
-        nonlocal predicted,selected_index,latest_result
-        previous.configure(state="normal")
-        previous.delete("1.0","end")
-        previous.insert("1.0",predictor.last_input or "No input submitted yet.")
-        previous.configure(state="disabled")
-        previous.yview_moveto(0)
-        def searching(stage,done,budget,ceiling):
-            status.set(f"Searching stage {stage+1}: {done:,} + {budget:,} attempts (limit {ceiling:,})")
-            root.update_idletasks()
-        result=predictor.predict(top=top,max_attempts=max_attempts,progress=searching)
-        latest_result=result
+        nonlocal predicted
+        previous.set(predictor.last_input or "No input submitted yet.")
+        result=predictor.predict(top=top)
         predicted=result["suggestions"]
-        selected_index=None
-        options.configure(state="normal")
-        options.delete("1.0","end")
-        for tag in options.tag_names():
-            if tag.startswith("prediction_"): options.tag_delete(tag)
-        for i,item in enumerate(predicted):
-            if i: options.insert("end","  |  ")
-            tag=f"prediction_{i}"
-            options.insert("end",ranked_label(item,i),tag)
-            options.tag_bind(tag,"<Button-1>",lambda event,n=i:select_prediction(n))
-        if not predicted: options.insert("end","No distinct prediction available.")
-        options.configure(state="disabled")
-        options.yview_moveto(0)
-        select_prediction(0 if predicted else None)
-        status.set(f"{len(predicted):,} predictions | {result.get('attempts',0):,} attempts | feedback: {len(predictor.feedback_memory.events):,}"
-                   if predicted else f"No distinct prediction passed the checks after {result.get('attempts',0):,} attempts. Learn more varied inputs.")
+        options.delete(0,"end")
+        for item in predicted:
+            summary=" ".join(item["input"].split())
+            options.insert("end",summary[:150]+("…" if len(summary)>150 else ""))
+        if predicted: options.selection_set(0)
+        update_preview()
+        status.set(f"Dataset transitions: {predictor.dataset_pairs:,} | Personal transitions: {predictor.personal_pairs:,}"
+                   if predicted else "No comparable previous input yet. Submit an actual input or learn a dataset.")
     def use():
-        nonlocal predictor
-        if busy or selected_index is None: return
+        if busy: return
+        selected=options.curselection()
+        if not selected: return
         if draft.get("1.0","end-1c").strip() and not messagebox.askyesno("Replace draft","Replace your unsubmitted draft with the selected prediction?"):
             return
-        text=predicted[selected_index]["input"]
-        try:
-            memory=copy.deepcopy(predictor.feedback_memory)
-            try:
-                predictor.feedback(text,1); predictor.save(path)
-            except (ValueError,OSError):
-                predictor.feedback_memory=memory
-                raise
-        except (ValueError,OSError) as exc:
-            messagebox.showerror("Unable to save feedback",str(exc)); return
-        draft.delete("1.0","end"); draft.insert("1.0",text); draft.focus_set()
-        status.set("Approved prediction: positive reinforcement saved. Submit your actual input when ready.")
-    def reject():
-        nonlocal predictor
-        if busy or selected_index is None: return
-        text=predicted[selected_index]["input"]
-        try:
-            memory=copy.deepcopy(predictor.feedback_memory)
-            try:
-                predictor.feedback(text,-1,search_stage=latest_result.get("search_stage",0))
-                predictor.save(path)
-            except (ValueError,OSError):
-                predictor.feedback_memory=memory
-                raise
-        except (ValueError,OSError) as exc:
-            messagebox.showerror("Unable to save feedback",str(exc)); return
-        refresh()
+        draft.delete("1.0","end"); draft.insert("1.0",predicted[selected[0]]["input"]); draft.focus_set()
     def submit(event=None):
         nonlocal predictor
         if busy: return "break"
@@ -567,7 +408,7 @@ def run_editor(predictor,path,top=0,epochs=8,lr=.15,dataset_epochs=8,dataset_pat
         nonlocal busy
         busy=value
         draft.configure(state="disabled" if value else "normal")
-        for b in (submit_button,use_button,reject_button,reset_button,learn_button,epoch_spin):
+        for b in (submit_button,use_button,reset_button,learn_button,epoch_spin):
             b.configure(state="disabled" if value else "normal")
         cancel_button.configure(state="normal" if value else "disabled")
         if value: progress["value"]=0
@@ -614,14 +455,14 @@ def run_editor(predictor,path,top=0,epochs=8,lr=.15,dataset_epochs=8,dataset_pat
         if busy: messagebox.showinfo("Training","Cancel training or wait for it to finish.")
         else: root.destroy()
     submit_button=ttk.Button(actions,text="Submit actual input",command=submit); submit_button.pack(side="left")
-    use_button=ttk.Button(actions,text="Approve & use (+1)",command=use); use_button.pack(side="left",padx=8)
-    reject_button=ttk.Button(actions,text="Reject & retry (-1)",command=reject); reject_button.pack(side="left",padx=(0,8))
+    use_button=ttk.Button(actions,text="Use selected prediction",command=use); use_button.pack(side="left",padx=8)
     reset_button=ttk.Button(actions,text="New session",command=reset); reset_button.pack(side="left")
     learn_button=ttk.Button(training,text="Learn dataset…",command=learn); learn_button.pack(side="left")
     ttk.Label(training,text="Epochs").pack(side="left",padx=(8,3))
     epoch_value=tk.StringVar(value=str(dataset_epochs))
     epoch_spin=ttk.Spinbox(training,from_=1,to=10000,textvariable=epoch_value,width=6); epoch_spin.pack(side="left")
     cancel_button=ttk.Button(training,text="Cancel training",command=cancel.set,state="disabled"); cancel_button.pack(side="left",padx=8)
+    options.bind("<<ListboxSelect>>",update_preview)
     draft.bind("<Control-Return>",submit)
     root.protocol("WM_DELETE_WINDOW",close)
     refresh(); draft.focus_set(); root.mainloop()
@@ -632,28 +473,21 @@ def main(argv=None):
     sub=ap.add_subparsers(dest="cmd",required=True)
     for name in ("predict","type"):
         p=sub.add_parser(name)
-        p.add_argument("--model",default="personal_inputs_bpe.npz")
-        p.add_argument("--top",type=int,default=0,help="maximum synthesized inputs (0 = all accepted, up to 24)")
+        p.add_argument("--model",default="personal_inputs.npz")
+        p.add_argument("--top",type=int,default=3)
         p.add_argument("--epochs-per-update",type=int,default=8)
         p.add_argument("--lr",type=float,default=.15)
         p.add_argument("--dataset",help="ordered JSONL or TXT; GUI file-picker default or terminal training source")
         p.add_argument("--dataset-epochs",type=int,default=8)
-        p.add_argument("--max-outputs",type=int,default=10000)
-        p.add_argument("--max-attempts",type=int,default=MAX_ATTEMPTS,help="per-search ceiling for the curved reinforcement retry budget")
-        p.add_argument("--bpe-vocab",type=int,default=2048,help="maximum byte-level BPE vocabulary, learned on first dataset import")
+        p.add_argument("--max-outputs",type=int,default=10000000000)
         if name=="predict":
             p.add_argument("previous_input",nargs="?",default=None)
             p.add_argument("--learn",action="append",default=[],help="submit an actual input; repeat in chronological order")
             p.add_argument("--reset-context",action="store_true",help="clear previous input without deleting learned transitions")
-            p.add_argument("--json",action="store_true",help="output compact JSON instead of the ranked one-line display")
-            p.add_argument("--upgrade-model",action="store_true",help="save an upgraded older BPE checkpoint")
-            feedback=p.add_mutually_exclusive_group()
-            feedback.add_argument("--approve",help="give +1 reward to a generated prediction for this context")
-            feedback.add_argument("--reject",help="give -1 reward and raise the retry stage for this context")
     args=ap.parse_args(argv)
     try:
-        if not 1<=args.max_attempts<=MAX_ATTEMPTS or args.top<0 or min(args.epochs_per_update,args.dataset_epochs,args.max_outputs)<1 or not math.isfinite(args.lr) or args.lr<=0: raise ValueError("Invalid training settings")
-        predictor=InputPredictor.open(args.model,args.max_outputs,args.bpe_vocab)
+        if min(args.top,args.epochs_per_update,args.dataset_epochs,args.max_outputs)<1 or not math.isfinite(args.lr) or args.lr<=0: raise ValueError("Invalid training settings")
+        predictor=InputPredictor.open(args.model,args.max_outputs)
         if args.cmd=="predict":
             if args.reset_context: predictor.last_input=""
             if args.dataset:
@@ -661,17 +495,10 @@ def main(argv=None):
                     lambda e,n,d,t,l:print(f"Epoch {e}/{n} | {d}/{t} pairs | loss {l:.4f}",file=sys.stderr))
                 print(json.dumps(stats),file=sys.stderr)
             for text in args.learn: predictor.submit(text,args.epochs_per_update,args.lr)
-            if args.approve is not None or args.reject is not None:
-                txt=args.approve if args.approve is not None else args.reject
-                previous_result=predictor.predict(args.previous_input,args.top,args.max_attempts) if args.reject is not None else {}
-                predictor.feedback(txt,1 if args.approve is not None else -1,args.previous_input,
-                                   previous_result.get("search_stage"))
-            if args.dataset or args.learn or args.reset_context or args.upgrade_model or args.approve is not None or args.reject is not None: predictor.save(args.model)
-            result=predictor.predict(args.previous_input,args.top,args.max_attempts,
-                progress=lambda stage,done,budget,ceiling:print(f"Search stage {stage+1}: {done:,} + {budget:,} attempts (limit {ceiling:,})",file=sys.stderr))
-            print(json.dumps(result,ensure_ascii=False,separators=(",",":")) if args.json else (ranked_line(result["suggestions"]) if result["suggestions"] else "No distinct prediction available."))
+            if args.dataset or args.learn or args.reset_context: predictor.save(args.model)
+            print(json.dumps(predictor.predict(args.previous_input,args.top),indent=2,ensure_ascii=False))
         else:
-            run_editor(predictor,args.model,args.top,args.epochs_per_update,args.lr,args.dataset_epochs,args.dataset,args.max_attempts)
+            run_editor(predictor,args.model,args.top,args.epochs_per_update,args.lr,args.dataset_epochs,args.dataset)
     except (ValueError,OSError,KeyError,ImportError,RuntimeError) as exc:
         ap.exit(2,f"Error: {exc}\n")
     return 0
