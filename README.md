@@ -1,8 +1,5 @@
 Extract all files into one folder. Run from that folder.
 
-python synthreason.py learn your_document.txt -k knowledgebase.txt
-python synthreason.py live human -k knowledgebase.txt --delay 0
-
 Use a context present in your document. Category lists are derived from the TextBlob English POS lexicon and manually curated semantic seed lists. POS labels are approximate; categories overlap intentionally. No training document or knowledgebase was supplied.
 
 verbs.txt: 11467 entries
